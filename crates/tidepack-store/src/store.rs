@@ -1,11 +1,13 @@
 //! `Store`: one repository's folder, keys and index, opened together.
 
 use std::fs;
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use lru::LruCache;
 use tidepack_chunk::ChunkParams;
-use tidepack_core::Paths;
+use tidepack_core::{Decode, ObjectId, ObjectKind, Paths, Snapshot, Tree};
 
 use crate::config::RepoConfig;
 use crate::crypto::RepoCrypto;
@@ -13,6 +15,15 @@ use crate::db::{DbInit, MetaDb};
 use crate::dirs::{StoreDirs, create_private_dir, fsync_dir};
 use crate::error::{Result, StoreError};
 use crate::keys::{MasterKey, RepoId, RepoKeys, unlock, write_key_file};
+use crate::lock::{LOCK_TIMEOUT, StoreLock};
+use crate::pack::{PackEntry, PackId, PackReader};
+use crate::writer::{WriteOptions, WriteTxn};
+
+/// Open pack files kept for reads.
+const READER_CACHE: usize = 64;
+/// Decoded trees kept for reads: unchanged folders are read again and again
+/// by diff and restore.
+const TREE_CACHE: usize = 4096;
 
 /// What `tidepack init` decides for a new repository.
 pub struct InitParams {
@@ -35,12 +46,23 @@ pub fn now_ms() -> u64 {
 }
 
 /// An open repository: its folders, its keys and a read connection.
-#[derive(Debug)]
+/// Shareable between threads; writes go through [`Store::begin_write`].
 pub struct Store {
     dirs: StoreDirs,
-    db: MetaDb,
+    db: Mutex<MetaDb>,
     crypto: Arc<RepoCrypto>,
     config: RepoConfig,
+    readers: Mutex<LruCache<PackId, Arc<PackReader>>>,
+    trees: Mutex<LruCache<ObjectId, Arc<Tree>>>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("root", &self.dirs.root())
+            .field("repo_id", &self.crypto.repo_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Store {
@@ -79,15 +101,15 @@ impl Store {
             return Err(error);
         }
         let db = MetaDb::open(&final_dirs.meta_db())?;
-        Ok(Self {
-            dirs: final_dirs,
+        Ok(Self::assemble(
+            final_dirs,
             db,
-            crypto: Arc::new(crypto),
-            config: RepoConfig {
+            crypto,
+            RepoConfig {
                 workspace_name: params.workspace_name,
                 chunk: params.chunk,
             },
-        })
+        ))
     }
 
     /// Open an existing repository with the given age identities.
@@ -120,20 +142,28 @@ impl Store {
         let keys = unlock(&dirs.keys(), repo_id, identities)?;
         let crypto = RepoCrypto { repo_id, keys };
         let config = RepoConfig::open(&crypto, &db.meta().sealed_config)?;
-        Ok(Self {
+        Ok(Self::assemble(dirs, db, crypto, config))
+    }
+
+    fn assemble(dirs: StoreDirs, db: MetaDb, crypto: RepoCrypto, config: RepoConfig) -> Self {
+        let cache = |size: usize| NonZeroUsize::new(size).unwrap_or(NonZeroUsize::MIN);
+        Self {
             dirs,
-            db,
+            db: Mutex::new(db),
             crypto: Arc::new(crypto),
             config,
-        })
+            readers: Mutex::new(LruCache::new(cache(READER_CACHE))),
+            trees: Mutex::new(LruCache::new(cache(TREE_CACHE))),
+        }
     }
 
     pub fn dirs(&self) -> &StoreDirs {
         &self.dirs
     }
 
-    pub fn db(&self) -> &MetaDb {
-        &self.db
+    /// The read connection. Never used for writes.
+    pub fn db(&self) -> MutexGuard<'_, MetaDb> {
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn crypto(&self) -> &Arc<RepoCrypto> {
@@ -146,6 +176,87 @@ impl Store {
 
     pub fn config(&self) -> &RepoConfig {
         &self.config
+    }
+
+    /// Whether a committed object with this id exists.
+    pub fn has(&self, id: &ObjectId) -> Result<bool> {
+        Ok(self.db().lookup(id)?.is_some())
+    }
+
+    /// The object's checked plaintext and kind.
+    pub fn get_with_kind(&self, id: &ObjectId) -> Result<(ObjectKind, Vec<u8>)> {
+        let location = self.db().lookup(id)?.ok_or(StoreError::NotFound(*id))?;
+        let reader = self.reader(&location.pack_id)?;
+        let entry = PackEntry {
+            id: *id,
+            kind: location.kind,
+            offset: location.pack_offset,
+            stored_len: location.stored_len,
+        };
+        Ok((location.kind, reader.read(&entry)?))
+    }
+
+    /// The object's plaintext, decrypted and checked against its id.
+    pub fn get(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        Ok(self.get_with_kind(id)?.1)
+    }
+
+    pub fn get_tree(&self, id: &ObjectId) -> Result<Arc<Tree>> {
+        let cached = self
+            .trees
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        if let Some(tree) = cached {
+            return Ok(tree);
+        }
+        let tree = Arc::new(Tree::decode(&self.get_kind(id, ObjectKind::Tree)?)?);
+        self.trees
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .put(*id, tree.clone());
+        Ok(tree)
+    }
+
+    pub fn get_snapshot(&self, id: &ObjectId) -> Result<Snapshot> {
+        Ok(Snapshot::decode(&self.get_kind(id, ObjectKind::Snapshot)?)?)
+    }
+
+    fn get_kind(&self, id: &ObjectId, kind: ObjectKind) -> Result<Vec<u8>> {
+        let (found, bytes) = self.get_with_kind(id)?;
+        if found != kind {
+            return Err(StoreError::corrupt(
+                None,
+                Some(*id),
+                format!("expected a {kind:?}, found a {found:?}"),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn reader(&self, pack: &PackId) -> Result<Arc<PackReader>> {
+        let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(reader) = readers.get(pack) {
+            return Ok(reader.clone());
+        }
+        let reader = Arc::new(PackReader::open(
+            &self.dirs.pack_path(pack),
+            self.crypto.clone(),
+        )?);
+        readers.put(*pack, reader.clone());
+        Ok(reader)
+    }
+
+    /// Take the store lock and start the writer thread.
+    pub fn begin_write(&self) -> Result<WriteTxn> {
+        self.begin_write_with(WriteOptions::default())
+    }
+
+    pub fn begin_write_with(&self, options: WriteOptions) -> Result<WriteTxn> {
+        self.db().check_writable()?;
+        let lock = StoreLock::acquire(&self.dirs.lock_file(), LOCK_TIMEOUT)?;
+        WriteTxn::start(self.dirs.clone(), self.crypto.clone(), lock, options)
     }
 }
 

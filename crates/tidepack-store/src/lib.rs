@@ -13,6 +13,7 @@ pub mod lock;
 pub mod pack;
 pub mod refs;
 pub mod store;
+pub mod writer;
 
 pub use config::RepoConfig;
 pub use crypto::{
@@ -33,3 +34,4 @@ pub use pack::{
 };
 pub use refs::RefState;
 pub use store::{InitParams, Store};
+pub use writer::{CommitOutcome, CommitRequest, RefUpdate, StoredEntry, WriteOptions, WriteTxn};

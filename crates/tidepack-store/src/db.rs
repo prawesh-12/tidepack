@@ -297,6 +297,10 @@ impl MetaDb {
         }
     }
 
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     pub fn lookup(&self, id: &ObjectId) -> Result<Option<ObjectLocation>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT pack_id, kind, pack_offset, stored_len FROM objects WHERE id = ?1",
@@ -586,6 +590,12 @@ pub(crate) fn split_ids(bytes: &[u8]) -> Result<Vec<ObjectId>> {
         ));
     }
     Ok(ids.iter().map(|id| ObjectId::from_bytes(*id)).collect())
+}
+
+pub(crate) fn join_ids(ids: &[ObjectId]) -> Vec<u8> {
+    ids.iter()
+        .flat_map(|id| id.as_bytes().iter().copied())
+        .collect()
 }
 
 type RowResult<T> = rusqlite::Result<Result<T>>;

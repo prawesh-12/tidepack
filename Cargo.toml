@@ -39,6 +39,8 @@ rand = "0.10"
 rand_chacha = "0.10"
 insta = "1.49"
 tracing = "0.1"
+crossbeam-channel = "0.5"
+lru = "0.19"
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 [workspace.lints.rust]
