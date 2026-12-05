@@ -8,7 +8,7 @@ Exact, versioned specifications of everything another program or another Tidepac
 | `chunking.md` | Size rule and the keyed Chk-PHTE chunker's parameters (stored per repository) | [Written](chunking.md) |
 | `encryption.md` | Key derivation, key files, recovery keys, Padmé padding, sealing objects, pack footers and records | [Written](encryption.md) |
 | `pack.md` | Pack header, entries, footer and trailer | [Written](pack.md) |
-| `meta-db.md` | `meta.db` schema and pragmas | Not written yet |
+| `meta-db.md` | `meta.db` schema and pragmas | [Written](meta-db.md) |
 | `wire-protocol.md` | Frames and messages of `tidepack serve --stdio`, hidden ref names, sealed ref records | Not written yet |
 | `s3-layout.md` | Bucket layout: packs, `.idx` files, refs, leases | Not written yet |
 | `cli-exit-codes.md` | Exit codes and machine-readable output | Not written yet |

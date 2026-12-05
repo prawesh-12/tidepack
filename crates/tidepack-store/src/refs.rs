@@ -1,0 +1,122 @@
+//! Refs: a hidden name (keyed hash) plus a sealed `RefRecord`, so a store's
+//! `refs` table, local or remote, never shows a ref's real name.
+
+use serde::{Deserialize, Serialize};
+use tidepack_core::{ObjectId, RefName};
+
+use crate::crypto::{RepoCrypto, open_record, seal_record};
+use crate::error::{Result, StoreError};
+use crate::keys::RepoKeys;
+
+/// Record type 1 (see `docs/formats/encryption.md`).
+pub const REF_RECORD_TYPE: u8 = 1;
+const REF_RECORD_VERSION: u8 = 1;
+/// Default ownership lease: seven days.
+pub const DEFAULT_LEASE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// `blake3::keyed_hash(name_key, name)`.
+pub fn hidden_ref_name(keys: &RepoKeys, name: &RefName) -> [u8; 32] {
+    *blake3::keyed_hash(keys.name_key(), name.as_str().as_bytes()).as_bytes()
+}
+
+/// The opened, checked state of one ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefState {
+    pub name: RefName,
+    pub snapshot: ObjectId,
+    pub version: u64,
+    pub fence: u64,
+    pub owner: Option<String>,
+    pub owner_name: Option<String>,
+    pub lease_ms: u64,
+}
+
+/// The JSON body of a sealed ref record. Field order is the wire order.
+#[derive(Serialize, Deserialize)]
+struct RefRecord {
+    v: u8,
+    repo_id: String,
+    name: String,
+    snapshot: String,
+    version: u64,
+    fence: u64,
+    owner: Option<String>,
+    owner_name: Option<String>,
+    lease_ms: u64,
+}
+
+/// The AAD context for a ref record: its hidden name in hex.
+fn context(hidden: &[u8; 32]) -> Vec<u8> {
+    hex::encode(hidden).into_bytes()
+}
+
+/// Seal `state` as a ref record bound to its hidden name.
+pub fn seal_ref_record(crypto: &RepoCrypto, state: &RefState) -> Result<Vec<u8>> {
+    let hidden = hidden_ref_name(&crypto.keys, &state.name);
+    let record = RefRecord {
+        v: REF_RECORD_VERSION,
+        repo_id: crypto.repo_id.to_string(),
+        name: state.name.as_str().to_owned(),
+        snapshot: state.snapshot.to_string(),
+        version: state.version,
+        fence: state.fence,
+        owner: state.owner.clone(),
+        owner_name: state.owner_name.clone(),
+        lease_ms: state.lease_ms,
+    };
+    let body = serde_json::to_vec(&record)
+        .map_err(|error| StoreError::corrupt(None, None, format!("ref record: {error}")))?;
+    Ok(seal_record(
+        &crypto.keys,
+        crypto.repo_id,
+        REF_RECORD_TYPE,
+        &context(&hidden),
+        &body,
+    )?)
+}
+
+/// Open a sealed ref record and check it against the plaintext numbers
+/// stored beside it and, when given, the name that was asked for.
+pub fn open_ref_record(
+    crypto: &RepoCrypto,
+    hidden: &[u8; 32],
+    expect_name: Option<&RefName>,
+    version: u64,
+    fence: u64,
+    sealed: &[u8],
+) -> Result<RefState> {
+    let tampered = |reason: &str| StoreError::corrupt(None, None, format!("ref record {reason}"));
+    let body = open_record(
+        &crypto.keys,
+        crypto.repo_id,
+        REF_RECORD_TYPE,
+        &context(hidden),
+        sealed,
+    )
+    .map_err(|_| tampered("does not open"))?;
+    let record: RefRecord =
+        serde_json::from_slice(&body).map_err(|_| tampered("is not valid JSON"))?;
+    if record.v != REF_RECORD_VERSION || record.repo_id != crypto.repo_id.to_string() {
+        return Err(tampered("has the wrong version or repository"));
+    }
+    let name = RefName::parse(&record.name).map_err(|_| tampered("names an invalid ref"))?;
+    if hidden_ref_name(&crypto.keys, &name) != *hidden || expect_name.is_some_and(|n| *n != name) {
+        return Err(tampered("belongs to another ref"));
+    }
+    if record.version != version || record.fence != fence {
+        return Err(tampered("numbers do not match its row"));
+    }
+    let snapshot = record
+        .snapshot
+        .parse()
+        .map_err(|_| tampered("has a bad snapshot id"))?;
+    Ok(RefState {
+        name,
+        snapshot,
+        version,
+        fence,
+        owner: record.owner,
+        owner_name: record.owner_name,
+        lease_ms: record.lease_ms,
+    })
+}

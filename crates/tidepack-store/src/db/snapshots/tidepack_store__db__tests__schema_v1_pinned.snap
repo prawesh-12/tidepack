@@ -1,0 +1,123 @@
+---
+source: crates/tidepack-store/src/db/tests.rs
+assertion_line: 86
+expression: "dump.join(\"\\n\\n\")"
+---
+table checkouts
+CREATE TABLE checkouts (
+  path       BLOB PRIMARY KEY,
+  ref_name   TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) WITHOUT ROWID
+
+table gc_candidates
+CREATE TABLE gc_candidates (
+  pack_id   BLOB PRIMARY KEY,
+  marked_ms INTEGER NOT NULL
+) WITHOUT ROWID
+
+table leases
+CREATE TABLE leases (
+  lease_id   TEXT PRIMARY KEY,
+  holder     TEXT NOT NULL,
+  created_ms INTEGER NOT NULL,
+  expires_ms INTEGER NOT NULL
+) WITHOUT ROWID
+
+table meta
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value BLOB NOT NULL
+) WITHOUT ROWID
+
+table objects
+CREATE TABLE objects (
+  id          BLOB PRIMARY KEY,
+  pack_id     BLOB NOT NULL REFERENCES packs(pack_id),
+  kind        INTEGER NOT NULL,
+  pack_offset INTEGER NOT NULL,
+  stored_len  INTEGER NOT NULL
+) WITHOUT ROWID
+
+index objects_by_pack
+CREATE INDEX objects_by_pack ON objects(pack_id, pack_offset)
+
+table packs
+CREATE TABLE packs (
+  pack_id     BLOB PRIMARY KEY,
+  is_tree     INTEGER NOT NULL,
+  size        INTEGER NOT NULL,
+  created_at  INTEGER NOT NULL,
+  state       INTEGER NOT NULL DEFAULT 0,
+  indexed     INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID
+
+table refs
+CREATE TABLE refs (
+  hidden           BLOB PRIMARY KEY,
+  version          INTEGER NOT NULL,
+  owner            TEXT,
+  fence            INTEGER NOT NULL DEFAULT 0,
+  lease_expires_ms INTEGER,
+  sealed           BLOB NOT NULL
+) WITHOUT ROWID
+
+table remote_index
+CREATE TABLE remote_index (
+  remote      TEXT NOT NULL,
+  id          BLOB NOT NULL,
+  pack_id     BLOB NOT NULL,
+  kind        INTEGER NOT NULL,
+  pack_offset INTEGER NOT NULL,
+  stored_len  INTEGER NOT NULL,
+  PRIMARY KEY (remote, id)
+) WITHOUT ROWID
+
+table remote_packs
+CREATE TABLE remote_packs (
+  remote  TEXT NOT NULL,
+  pack_id BLOB NOT NULL,
+  size    INTEGER NOT NULL,
+  is_tree INTEGER NOT NULL,
+  PRIMARY KEY (remote, pack_id)
+) WITHOUT ROWID
+
+table remote_refs
+CREATE TABLE remote_refs (
+  remote   TEXT NOT NULL,
+  ref_name TEXT NOT NULL,
+  snapshot BLOB NOT NULL,
+  version  INTEGER NOT NULL,
+  fence    INTEGER NOT NULL,
+  PRIMARY KEY (remote, ref_name)
+) WITHOUT ROWID
+
+table snapshots
+CREATE TABLE snapshots (
+  id            BLOB PRIMARY KEY,
+  root          BLOB NOT NULL,
+  first_parent  BLOB,
+  log_parent    BLOB,
+  created_at_ms INTEGER NOT NULL,
+  machine_name  TEXT NOT NULL,
+  message       TEXT NOT NULL,
+  method        INTEGER NOT NULL
+) WITHOUT ROWID
+
+index snapshots_by_time
+CREATE INDEX snapshots_by_time ON snapshots(created_at_ms)
+
+table stat_cache
+CREATE TABLE stat_cache (
+  checkout     BLOB NOT NULL,
+  path         BLOB NOT NULL,
+  size         INTEGER NOT NULL,
+  mtime_ns     INTEGER NOT NULL,
+  ctime_ns     INTEGER NOT NULL,
+  ino          INTEGER NOT NULL,
+  dev          INTEGER NOT NULL,
+  perm         INTEGER NOT NULL,
+  chunks       BLOB NOT NULL,
+  cached_at_ns INTEGER NOT NULL,
+  PRIMARY KEY (checkout, path)
+) WITHOUT ROWID

@@ -23,11 +23,14 @@ data-encoding = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rusqlite = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 insta = { workspace = true }
 proptest = { workspace = true }
+tidepack-testkit = { workspace = true }
+age-core = "0.13"
 
 [features]
 testkit = ["tidepack-core/testkit", "tidepack-chunk/testkit"]
