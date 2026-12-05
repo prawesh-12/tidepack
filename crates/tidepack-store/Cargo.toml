@@ -8,6 +8,27 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+tidepack-core = { workspace = true }
+tidepack-chunk = { workspace = true }
+age = { workspace = true }
+chacha20poly1305 = { workspace = true }
+secrecy = { workspace = true }
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+blake3 = { workspace = true }
+rustix = { workspace = true }
+getrandom = { workspace = true }
+data-encoding = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+insta = { workspace = true }
+
+[features]
+testkit = ["tidepack-core/testkit", "tidepack-chunk/testkit"]
 
 [lints]
 workspace = true

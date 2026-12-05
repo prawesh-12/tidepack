@@ -22,7 +22,7 @@ This page says what Tidepack protects, from whom, and what it can't protect. If 
 ## What storage can see
 | Hidden | Visible |
 |---|---|
-| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the workspace name | How many packs you have and their (padded) sizes; when uploads happen; which packs hold folder listings rather than file data; on an SSH store, ref version and fence numbers and random machine ids (needed for compare-and-swap) |
+| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the workspace name | Number of packs and their padded sizes; when uploads happen; padded object sizes (an SSH remote's index); which objects are equal (same keyed id); which packs hold trees; ref version and fence numbers on SSH remotes (needed for compare-and-swap) |
 
 Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.org/popets/2019/popets-2019-0056.php)): a size reveals only `O(log log n)` bits, at most 12% extra space.
 
@@ -32,7 +32,7 @@ Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.o
 - **Equality.** Identical data has identical keyed ids and sizes, so storage can tell that two pieces are the same, though not what they are. This is inherent to deduplication.
 - **Compression and length.** Compressing before encrypting can leak a little through length (the idea behind the CRIME attack). Padding blurs this. For files where an attacker can inject text next to a secret *and* watch many snapshot sizes, turn compression off with `[compression] never = [...]`.
 - **Key removal isn't revocation.** Deleting a key file doesn't stop someone who already opened the store. `tidepack rekey` makes a new master key and rewrites the kept history; data copied before that is beyond reach.
-- **Post-quantum.** Data is encrypted with 256-bit symmetric keys, which are considered safe against quantum computers. The master key is wrapped with X25519 (not post-quantum) unless you add a recovery key or passphrase (symmetric, post-quantum safe). Native post-quantum `age` recipients become the default once the Rust `age` library supports them.
+- **Post-quantum.** Data is encrypted with 256-bit symmetric keys, which are considered safe against quantum computers. New local identities use hybrid post-quantum `age1pq` recipients (ML-KEM-768 with X25519); a store whose key files are still X25519-only is not post-quantum until you add a recovery key, a passphrase or a post-quantum key file. Recovery keys and passphrases use scrypt and are already post-quantum safe.
 - **Memory.** Keys are zeroed after use and never dumped, but swap can still hold memory. Use encrypted swap.
 - **Your own machines.** Malware running as you can read your files and your identity, as it can for any tool.
 

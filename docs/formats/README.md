@@ -6,7 +6,7 @@ Exact, versioned specifications of everything another program or another Tidepac
 |---|---|---|
 | `object-encoding.md` | Byte encoding of chunks, trees and snapshots; how ids are computed | [Written](object-encoding.md) |
 | `chunking.md` | Size rule and the keyed Chk-PHTE chunker's parameters (stored per repository) | [Written](chunking.md) |
-| `encryption.md` | Key derivation, key files, recovery keys, Padmé padding, sealing objects, pack footers and records | Not written yet |
+| `encryption.md` | Key derivation, key files, recovery keys, Padmé padding, sealing objects, pack footers and records | [Written](encryption.md) |
 | `pack.md` | Pack header, entries, footer and trailer | Not written yet |
 | `meta-db.md` | `meta.db` schema and pragmas | Not written yet |
 | `wire-protocol.md` | Frames and messages of `tidepack serve --stdio`, hidden ref names, sealed ref records | Not written yet |

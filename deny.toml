@@ -1,3 +1,9 @@
+[advisories]
+# age 0.13 pulls i18n-embed, which uses basic-toml to parse its Fluent
+# configuration at build time. basic-toml is unmaintained (RUSTSEC-2026-0374)
+# and has no safe upgrade; it never parses repository data or network input.
+ignore = ["RUSTSEC-2026-0374"]
+
 [graph]
 targets = []
 

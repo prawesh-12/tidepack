@@ -12,7 +12,7 @@ An id is 32 bytes:
 id = BLAKE3 keyed hash (id key, plaintext encoding)
 ```
 
-The key belongs to the repository (see [encryption](encryption.md) when that page lands), so ids are a MAC. Only key holders can compute them. A chunk's plaintext is its raw bytes; a tree's and a snapshot's are the encodings below.
+The key belongs to the repository (see [encryption](encryption.md)), so ids are a MAC. Only key holders can compute them. A chunk's plaintext is its raw bytes; a tree's and a snapshot's are the encodings below.
 
 - Text form: 64 lowercase hex characters.
 - Short form: the first 12 hex characters, used in `tidepack log`.
