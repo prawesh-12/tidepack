@@ -1,0 +1,403 @@
+//! Pull: fetch what the local store lacks for a remote ref, verify every
+//! object against its keyed id before storing it, and move the local ref
+//! without ever discarding local snapshots.
+
+use std::collections::{HashMap, HashSet};
+
+use tidepack_core::{Decode, Entry, ObjectId, ObjectKind, RefName, Snapshot, Tree};
+use tidepack_store::storage::{MAX_RANGE_BYTES, MAX_RANGES};
+use tidepack_store::{
+    CommitOutcome, CommitRequest, PackId, PackInfo, RefUpdate, SnapshotRow, Store, StoredEntry,
+    open_verified,
+};
+
+use crate::SyncTarget;
+use crate::error::{Result, SyncError};
+use crate::index::{by_pack, read_remote_ref, record_seen, refresh_index};
+use crate::push::connect;
+use crate::remote::Remote;
+use crate::walk::{MAX_CHAIN, is_ancestor};
+
+/// One `get_ranges` request asks for at most this many bytes.
+const FETCH_BATCH: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    /// The local ref already had the remote's snapshot.
+    UpToDate,
+    /// The local ref didn't exist; it does now.
+    Created,
+    /// The local ref moved forward to the remote's snapshot.
+    FastForward { from: ObjectId },
+    /// The local ref had snapshots the remote doesn't: its head is kept
+    /// under `side_ref`, and the ref now points at the remote's snapshot.
+    Diverged { side_ref: RefName, local: ObjectId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullReport {
+    pub snapshot: ObjectId,
+    pub outcome: PullOutcome,
+    /// Snapshots fetched.
+    pub snapshots: usize,
+    pub objects_fetched: usize,
+    pub bytes_fetched: u64,
+}
+
+/// Pull `target.ref_name` from the remote into the local store.
+pub async fn pull(
+    store: &Store,
+    remote: &dyn Remote,
+    target: &SyncTarget<'_>,
+) -> Result<PullReport> {
+    let name = target.ref_name;
+    connect(store, remote, false).await?;
+    refresh_index(store, remote, target.remote_name).await?;
+    let state = read_remote_ref(store, remote, target.remote_name, name)
+        .await?
+        .ok_or_else(|| SyncError::RefNotOnRemote {
+            name: name.to_string(),
+        })?;
+    let wanted = state.snapshot;
+    let local = store.db().read_ref(name, store.crypto())?;
+    let mut report = PullReport {
+        snapshot: wanted,
+        outcome: PullOutcome::UpToDate,
+        snapshots: 0,
+        objects_fetched: 0,
+        bytes_fetched: 0,
+    };
+    let have_wanted = store.db().snapshot_row(&wanted)?.is_some();
+    if let Some(local) = &local
+        && have_wanted
+        && is_ancestor(store, wanted, local.snapshot)?
+    {
+        record_seen(store, target.remote_name, name, &state)?;
+        return Ok(report);
+    }
+    let seen = store.seen_remote_ref(target.remote_name, name)?;
+
+    let mut fetcher = Fetcher {
+        store,
+        remote,
+        remote_name: target.remote_name,
+        sizes: store.remote_packs(target.remote_name)?,
+        objects: 0,
+        bytes: 0,
+    };
+
+    // The remote's snapshots back to one this store has.
+    let mut chain: Vec<(ObjectId, Snapshot, Vec<u8>)> = Vec::new();
+    let mut stop = None;
+    let mut next = Some(wanted);
+    while let Some(id) = next {
+        if store.db().snapshot_row(&id)?.is_some() {
+            stop = Some(id);
+            break;
+        }
+        if chain.len() >= MAX_CHAIN {
+            return Err(SyncError::ChainTooLong(MAX_CHAIN));
+        }
+        let mut fetched = None;
+        fetcher
+            .fetch(&[id], ObjectKind::Snapshot, |id, stored, plain| {
+                let snapshot = Snapshot::decode(&plain)
+                    .map_err(|error| SyncError::corrupt(format!("snapshot {id}: {error}")))?;
+                fetched = Some((snapshot, stored));
+                Ok(())
+            })
+            .await?;
+        let (snapshot, stored) =
+            fetched.ok_or_else(|| SyncError::corrupt("snapshot fetch returned nothing"))?;
+        next = snapshot.parents.first().copied();
+        chain.push((id, snapshot, stored));
+    }
+    chain.reverse();
+
+    // Everything goes into one write transaction; nothing is recorded
+    // unless all of it verified.
+    let txn = store.begin_write()?;
+    let mut roots = Vec::new();
+    for (id, snapshot, stored) in &chain {
+        txn.put_stored(StoredEntry {
+            id: *id,
+            kind: ObjectKind::Snapshot,
+            stored: stored.clone(),
+        })?;
+        roots.push(snapshot.root);
+        roots.extend(snapshot.sessions);
+    }
+
+    // Trees, level by level, then the chunks they name.
+    let mut seen_trees: HashSet<ObjectId> = HashSet::new();
+    let mut seen_chunks: HashSet<ObjectId> = HashSet::new();
+    let mut chunks = Vec::new();
+    let mut frontier = absent(store, roots.into_iter().filter(|id| seen_trees.insert(*id)))?;
+    while !frontier.is_empty() {
+        let mut found = Vec::new();
+        fetcher
+            .fetch(&frontier, ObjectKind::Tree, |id, stored, plain| {
+                let tree = Tree::decode(&plain)
+                    .map_err(|error| SyncError::corrupt(format!("tree {id}: {error}")))?;
+                for entry in tree.entries() {
+                    match entry {
+                        Entry::Dir { tree, .. } if seen_trees.insert(*tree) => found.push(*tree),
+                        Entry::File { chunks: ids, .. } => {
+                            chunks.extend(ids.iter().copied().filter(|id| seen_chunks.insert(*id)))
+                        }
+                        _ => {}
+                    }
+                }
+                txn.put_stored(StoredEntry {
+                    id,
+                    kind: ObjectKind::Tree,
+                    stored,
+                })?;
+                Ok(())
+            })
+            .await?;
+        frontier = absent(store, found)?;
+    }
+    let chunks = absent(store, chunks)?;
+    fetcher
+        .fetch(&chunks, ObjectKind::Chunk, |id, stored, _| {
+            txn.put_stored(StoredEntry {
+                id,
+                kind: ObjectKind::Chunk,
+                stored,
+            })?;
+            Ok(())
+        })
+        .await?;
+
+    // The local ref: forward when it has nothing the remote lacks;
+    // otherwise its head is kept under a side ref first.
+    let (ref_update, extra, outcome) = match &local {
+        None => (
+            RefUpdate {
+                name: name.clone(),
+                expect_version: None,
+                new_snapshot: wanted,
+            },
+            Vec::new(),
+            PullOutcome::Created,
+        ),
+        Some(local) => {
+            let behind = chain.iter().any(|(id, ..)| *id == local.snapshot)
+                || match stop {
+                    Some(stop) => is_ancestor(store, local.snapshot, stop)?,
+                    None => false,
+                }
+                || seen.is_some_and(|seen| seen.snapshot == local.snapshot);
+            let update = RefUpdate {
+                name: name.clone(),
+                expect_version: Some(local.version),
+                new_snapshot: wanted,
+            };
+            if behind {
+                (
+                    update,
+                    Vec::new(),
+                    PullOutcome::FastForward {
+                        from: local.snapshot,
+                    },
+                )
+            } else {
+                let side_ref = free_side_ref(store, name, target.machine_name)?;
+                let keep = RefUpdate {
+                    name: side_ref.clone(),
+                    expect_version: None,
+                    new_snapshot: local.snapshot,
+                };
+                (
+                    update,
+                    vec![keep],
+                    PullOutcome::Diverged {
+                        side_ref,
+                        local: local.snapshot,
+                    },
+                )
+            }
+        }
+    };
+    let imported = chain
+        .iter()
+        .map(|(id, snapshot, _)| SnapshotRow {
+            id: *id,
+            root: snapshot.root,
+            first_parent: snapshot.parents.first().copied(),
+            log_parent: snapshot.parents.first().copied(),
+            created_at_ms: snapshot.created_at_ms,
+            machine_name: snapshot.machine_name.clone(),
+            message: snapshot.message.clone(),
+            method: snapshot.method,
+        })
+        .collect();
+    let committed = txn.commit(CommitRequest {
+        ref_update: Some(ref_update),
+        extra_ref_updates: extra,
+        imported,
+        ..CommitRequest::default()
+    })?;
+    if let CommitOutcome::RefConflict { .. } = committed {
+        return Err(SyncError::Conflict {
+            name: name.to_string(),
+        });
+    }
+    record_seen(store, target.remote_name, name, &state)?;
+    report.outcome = outcome;
+    report.snapshots = chain.len();
+    report.objects_fetched = fetcher.objects;
+    report.bytes_fetched = fetcher.bytes;
+    Ok(report)
+}
+
+/// The ids this store doesn't hold.
+fn absent(store: &Store, ids: impl IntoIterator<Item = ObjectId>) -> Result<Vec<ObjectId>> {
+    let ids: Vec<ObjectId> = ids.into_iter().collect();
+    let found = store.db().lookup_many(&ids)?;
+    Ok(ids
+        .into_iter()
+        .zip(found)
+        .filter_map(|(id, location)| location.is_none().then_some(id))
+        .collect())
+}
+
+/// `<ref>@<machine>-<n>` with the smallest `n` not taken.
+fn free_side_ref(store: &Store, name: &RefName, machine_name: &str) -> Result<RefName> {
+    for n in 1..=u32::MAX {
+        let side = name.side(machine_name, n);
+        if store.db().read_ref(&side, store.crypto())?.is_none() {
+            return Ok(side);
+        }
+    }
+    Err(SyncError::corrupt("no free side ref name"))
+}
+
+/// Fetches objects by the client's index of the remote and checks each
+/// against its keyed id before handing it on.
+struct Fetcher<'a> {
+    store: &'a Store,
+    remote: &'a dyn Remote,
+    remote_name: &'a str,
+    sizes: HashMap<PackId, PackInfo>,
+    objects: usize,
+    bytes: u64,
+}
+
+impl Fetcher<'_> {
+    /// Fetch `ids` (all of `kind`), grouped by pack and sorted by offset,
+    /// and call `each(id, stored, plaintext)` for every one that verified.
+    /// Most of a pack needed: one range over it. Otherwise ranges in
+    /// batches of at most 32 MiB.
+    async fn fetch(
+        &mut self,
+        ids: &[ObjectId],
+        kind: ObjectKind,
+        mut each: impl FnMut(ObjectId, Vec<u8>, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let locations = self.store.remote_lookup_many(self.remote_name, ids)?;
+        let mut items = Vec::with_capacity(ids.len());
+        for (id, location) in ids.iter().zip(locations) {
+            let location = location.ok_or(SyncError::RemoteIncomplete { id: *id })?;
+            if location.kind != kind {
+                return Err(SyncError::corrupt(format!(
+                    "object {id} is listed as a {:?}, expected a {kind:?}",
+                    location.kind
+                )));
+            }
+            items.push((
+                location.pack_id,
+                location.pack_offset,
+                (*id, location.stored_len),
+            ));
+        }
+        for (pack, entries) in by_pack(items) {
+            let needed: u64 = entries.iter().map(|(_, (_, len))| u64::from(*len)).sum();
+            let size = self.sizes.get(&pack).map_or(u64::MAX, |info| info.size);
+            let start = entries.first().map_or(0, |(offset, _)| *offset);
+            let end = entries
+                .last()
+                .map_or(0, |(offset, (_, len))| offset + u64::from(*len));
+            let span = end - start;
+            if needed.saturating_mul(2) >= size && span <= MAX_RANGE_BYTES {
+                let len = u32::try_from(span).map_err(|_| SyncError::corrupt("range too long"))?;
+                let whole = self.ranges(pack, &[(start, len)]).await?;
+                let whole = whole.first().map_or(&[][..], Vec::as_slice);
+                for (offset, (id, len)) in &entries {
+                    let from = (offset - start) as usize;
+                    let stored = whole
+                        .get(from..from + *len as usize)
+                        .ok_or_else(|| SyncError::corrupt("range reply is short"))?
+                        .to_vec();
+                    self.verified(*id, kind, stored, &mut each)?;
+                }
+                continue;
+            }
+            let mut batch: Vec<(u64, (ObjectId, u32))> = Vec::new();
+            let mut batch_bytes = 0u64;
+            for entry in entries {
+                let len = u64::from(entry.1.1);
+                if !batch.is_empty()
+                    && (batch.len() >= MAX_RANGES || batch_bytes + len > FETCH_BATCH)
+                {
+                    self.fetch_batch(pack, &batch, kind, &mut each).await?;
+                    batch.clear();
+                    batch_bytes = 0;
+                }
+                batch_bytes += len;
+                batch.push(entry);
+            }
+            if !batch.is_empty() {
+                self.fetch_batch(pack, &batch, kind, &mut each).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn fetch_batch(
+        &mut self,
+        pack: PackId,
+        batch: &[(u64, (ObjectId, u32))],
+        kind: ObjectKind,
+        each: &mut impl FnMut(ObjectId, Vec<u8>, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let ranges: Vec<(u64, u32)> = batch
+            .iter()
+            .map(|(offset, (_, len))| (*offset, *len))
+            .collect();
+        let replies = self.ranges(pack, &ranges).await?;
+        for ((_, (id, _)), stored) in batch.iter().zip(replies) {
+            self.verified(*id, kind, stored, each)?;
+        }
+        Ok(())
+    }
+
+    /// `get_ranges`, with the reply checked to be exactly what was asked.
+    async fn ranges(&mut self, pack: PackId, ranges: &[(u64, u32)]) -> Result<Vec<Vec<u8>>> {
+        let replies = self.remote.get_ranges(pack, ranges).await?;
+        if replies.len() != ranges.len()
+            || replies
+                .iter()
+                .zip(ranges)
+                .any(|(reply, (_, len))| reply.len() != *len as usize)
+        {
+            return Err(SyncError::corrupt("range reply does not match the request"));
+        }
+        self.bytes += replies.iter().map(|reply| reply.len() as u64).sum::<u64>();
+        Ok(replies)
+    }
+
+    fn verified(
+        &mut self,
+        id: ObjectId,
+        kind: ObjectKind,
+        stored: Vec<u8>,
+        each: &mut impl FnMut(ObjectId, Vec<u8>, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let plain = open_verified(self.store.crypto(), id, kind, &stored)
+            .map_err(|reason| SyncError::corrupt(format!("object {id}: {reason}")))?;
+        self.objects += 1;
+        each(id, stored, plain)
+    }
+}

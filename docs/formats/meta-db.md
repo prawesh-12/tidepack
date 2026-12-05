@@ -151,6 +151,8 @@ Notes:
 - `refs.hidden` is `BLAKE3-keyed(name_key, ref name)`; the real name and the snapshot are only inside `sealed`, a ref record (record type 1, see [encryption](encryption.md)) whose associated data binds it to its hidden name. A reader rejects a record whose name, version or fence disagree with its row.
 - `stat_cache.chunks` is the chunk ids concatenated, 32 bytes each; `cached_at_ns` is when the scan that wrote the row *started*.
 - `snapshots.log_parent` equals `first_parent` until gc forgets snapshots; history walks follow it.
+- `packs.indexed` is 1 for packs this store wrote, 0 for packs received while serving as a remote. Opening the store with the key indexes the latter first ([index catch-up](wire-protocol.md#index-catch-up)).
+- `remote_packs` and `remote_index` are this machine's index of each remote, built from footers only it can open; `remote_index` keeps one location per object. `remote_refs` is the newest ref state seen on each remote and never moves to a lower version ([sync protocol](wire-protocol.md)).
 
 ### `meta` rows
 

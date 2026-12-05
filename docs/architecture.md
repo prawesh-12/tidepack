@@ -35,7 +35,7 @@ The code is a Cargo workspace:
 |---|---|
 | `tidepack-core` | Object ids, objects (chunk, tree, snapshot), canonical encoding, shared types |
 | `tidepack-chunk` | Splitting files into chunks (keyed), keyed hashing, compression |
-| `tidepack-store` | Keys and encryption, pack files, `meta.db`, the writer thread, verify, gc |
+| `tidepack-store` | Keys and encryption, pack files, `meta.db`, the writer thread, verify, gc, and the keyless storage side a remote serves |
 | `tidepack-scan` | Walking the folder, ignore rules, the stat cache, the secret scan |
 | `tidepack-engine` | Building snapshots from scan + chunk + store; reading trees back |
 | `tidepack-restore` | Diff, minimal restore, forks |
@@ -178,8 +178,10 @@ sequenceDiagram
     end
 ```
 
-- The remote never learns object ids, sizes or names: the client works out what's missing from the remote's encrypted footers. Trees are checked first: if a folder's tree is already on the remote, nothing under it needs checking. An object counts as present only after everything it points to ([ADR 0010](adr/0010-sync-trees-first-closure-rule.md)).
-- Stored bytes travel as they are: already compressed, padded and encrypted. Everything downloaded is verified before it's stored.
+- The remote never learns object ids, sizes or names: the client works out what's missing from the remote's encrypted footers ([sync protocol](formats/wire-protocol.md)). Trees are checked first: if a folder's tree is already on the remote, nothing under it needs checking. An object counts as present only after everything it points to ([ADR 0010](adr/0010-sync-trees-first-closure-rule.md)).
+- Stored bytes travel as they are: already compressed, padded and encrypted. Data packs land before tree packs, and tree packs go one at a time with every tree after its children, so a push stopped at any point leaves nothing half-linked; running it again sends only what didn't land.
+- Pull fetches only what the local store lacks and verifies everything downloaded before it's stored, all in one write transaction. If the local ref has snapshots the remote doesn't, its head is kept under a side ref (`main@laptop-1`) before the ref moves; nothing local is discarded.
+- A machine's own store can serve as a remote. Packs it receives are indexed the next time it opens the store with its key.
 - Every ref read from a remote is checked against its sealed record and against the newest version this machine has seen, so a rolled-back or edited ref is refused ([ADR 0011](adr/0011-refs-cas-ownership-fencing.md)).
 - Over SSH, `tidepack serve --stdio` runs on the other machine, the way git does, and never loads a key; S3 uses HTTPS and conditional writes for refs ([ADR 0012](adr/0012-transports-ssh-stdio-and-s3.md)). What storage can and can't see is listed in [security](security.md).
 

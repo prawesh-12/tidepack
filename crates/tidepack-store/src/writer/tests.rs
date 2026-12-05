@@ -364,6 +364,7 @@ fn ref_conflict_rolls_back_everything() {
                 ref_name: main_ref(),
                 created_at: 1,
             }),
+            ..CommitRequest::default()
         })
         .unwrap();
     assert!(matches!(

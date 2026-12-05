@@ -8,6 +8,31 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+tidepack-core = { workspace = true }
+tidepack-store = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+data-encoding = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tidepack-testkit = { workspace = true }
+tidepack-engine = { workspace = true }
+tidepack-restore = { workspace = true }
+tidepack-scan = { workspace = true }
+tidepack-chunk = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
+age = { workspace = true }
+rusqlite = { workspace = true }
+insta = { workspace = true }
+proptest = { workspace = true }
+rand_chacha = { workspace = true }
+blake3 = { workspace = true }
+async-trait = { workspace = true }
 
 [lints]
 workspace = true

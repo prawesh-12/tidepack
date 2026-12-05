@@ -155,6 +155,45 @@ pub fn check_pack_structure<R: Read + Seek>(reader: &mut R, size: u64) -> Result
     })
 }
 
+/// The largest sealed footer a pack may have. A footer entry is 45 bytes,
+/// so this is far above any real pack; it bounds what a remote can make a
+/// client allocate.
+pub const MAX_FOOTER_LEN: u32 = 16 * 1024 * 1024;
+
+/// Open a footer fetched from a remote: `header (8) || sealed footer`, for
+/// a pack of `size` bytes. Returns whether it is a tree pack, and its
+/// entries, checked to tile the pack exactly as a local open would.
+pub fn open_remote_footer(
+    crypto: &RepoCrypto,
+    pack: &PackId,
+    size: u64,
+    blob: &[u8],
+) -> Result<(bool, Vec<PackEntry>)> {
+    let corrupt = |reason: &str| StoreError::corrupt(Some(pack.to_string()), None, reason);
+    let (header, sealed) = blob
+        .split_first_chunk::<8>()
+        .ok_or_else(|| corrupt("footer reply is shorter than a header"))?;
+    let is_tree_pack = parse_header(header).map_err(corrupt)?;
+    let footer_len = u32::try_from(sealed.len())
+        .ok()
+        .filter(|len| *len <= MAX_FOOTER_LEN)
+        .ok_or_else(|| corrupt("footer is over the size limit"))?;
+    let footer_offset = size
+        .checked_sub(TRAILER_LEN + u64::from(footer_len))
+        .filter(|offset| *offset >= HEADER_LEN)
+        .ok_or_else(|| corrupt("footer does not fit the pack size"))?;
+    let shape = PackShape {
+        is_tree_pack,
+        header: *header,
+        footer_offset,
+        footer_len,
+    };
+    let plain = open_footer(&crypto.keys, crypto.repo_id, shape.header, sealed)
+        .map_err(|_| corrupt("footer does not decrypt"))?;
+    let entries = decode_footer(&plain, &shape).map_err(corrupt)?;
+    Ok((is_tree_pack, entries))
+}
+
 fn kind_fits(kind: ObjectKind, is_tree_pack: bool) -> bool {
     match kind {
         ObjectKind::Chunk => !is_tree_pack,
@@ -312,8 +351,25 @@ impl PackWriter {
         self.entries.is_empty()
     }
 
-    /// Write footer and trailer, fsync, rename into `packs/`, fsync the folder.
-    pub fn seal(mut self) -> Result<SealedPack> {
+    /// Write footer and trailer and flush, without syncing or moving the
+    /// file: a pack built only to be uploaded. The file is deleted when the
+    /// returned [`UploadPack`] is dropped.
+    pub fn finish_for_upload(mut self) -> Result<UploadPack> {
+        self.write_footer()?;
+        let out = self.out.take().ok_or(StoreError::WriterGone)?;
+        out.into_inner().map_err(|error| error.into_error())?;
+        Ok(UploadPack {
+            path: std::mem::take(&mut self.tmp_path),
+            pack: SealedPack {
+                id: PackId(*self.hasher.finalize().as_bytes()),
+                size: self.offset,
+                is_tree_pack: self.is_tree_pack,
+                entries: std::mem::take(&mut self.entries),
+            },
+        })
+    }
+
+    fn write_footer(&mut self) -> Result<()> {
         let footer = encode_footer(&self.entries);
         let sealed_footer =
             seal_footer(&self.crypto.keys, self.crypto.repo_id, self.header, &footer)?;
@@ -323,7 +379,12 @@ impl PackWriter {
             cap: u32::MAX as usize,
         })?;
         self.write(&sealed_footer)?;
-        self.write(&trailer_bytes(footer_offset, footer_len))?;
+        self.write(&trailer_bytes(footer_offset, footer_len))
+    }
+
+    /// Write footer and trailer, fsync, rename into `packs/`, fsync the folder.
+    pub fn seal(mut self) -> Result<SealedPack> {
+        self.write_footer()?;
 
         // Flush the buffer before syncing, or its last part is never synced.
         let out = self.out.take().ok_or(StoreError::WriterGone)?;
@@ -367,6 +428,30 @@ impl PackWriter {
 impl Drop for PackWriter {
     fn drop(&mut self) {
         self.remove_tmp();
+    }
+}
+
+/// A finished pack in the store's `tmp/`, waiting to be uploaded. Never
+/// part of this store; deleted on drop.
+#[derive(Debug)]
+pub struct UploadPack {
+    path: PathBuf,
+    pack: SealedPack,
+}
+
+impl UploadPack {
+    pub fn pack(&self) -> &SealedPack {
+        &self.pack
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for UploadPack {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 

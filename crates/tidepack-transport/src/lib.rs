@@ -1,3 +1,38 @@
 #![forbid(unsafe_code)]
 
-//! Placeholder crate for the Tidepack workspace; not implemented yet.
+//! Sync between stores. Every remote is untrusted storage: it holds
+//! encrypted packs and sealed ref records, and the client does all the
+//! work that needs a key (which objects a remote has, which it lacks,
+//! whether a ref it shows is genuine). See `docs/formats/wire-protocol.md`.
+
+pub mod error;
+pub mod index;
+pub mod local;
+pub mod plan;
+pub mod proto;
+pub mod pull;
+pub mod push;
+pub mod remote;
+pub mod walk;
+
+use tidepack_core::RefName;
+
+pub use error::{Result, SyncError};
+pub use index::{RefreshReport, check_remote_ref, read_remote_ref, refresh_index};
+pub use local::LocalRemote;
+pub use pull::{PullOutcome, PullReport, pull};
+pub use push::{PushOptions, PushReport, push};
+pub use remote::{PROTOCOL, PackPage, Remote, RemoteInfo};
+pub use walk::is_ancestor;
+
+/// Which ref to sync with which remote, and who is asking.
+#[derive(Debug, Clone, Copy)]
+pub struct SyncTarget<'a> {
+    /// This machine's name for the remote (its key in `remote_refs`).
+    pub remote_name: &'a str,
+    pub ref_name: &'a RefName,
+    /// This machine's random id.
+    pub machine_id: &'a str,
+    /// This machine's display name; used for side ref names.
+    pub machine_name: &'a str,
+}

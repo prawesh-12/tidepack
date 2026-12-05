@@ -409,6 +409,7 @@ fn case_collision_refused() {
         ref_update: None,
         stat_cache: Vec::new(),
         checkout: None,
+        ..CommitRequest::default()
     })
     .unwrap();
 

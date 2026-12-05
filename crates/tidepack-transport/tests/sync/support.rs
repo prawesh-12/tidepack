@@ -1,0 +1,478 @@
+//! Shared setup: two machines with stores of one repository, a remote in a
+//! folder, and a remote wrapper that records everything the remote is
+//! sent and can fail or race on cue.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rand_chacha::ChaCha8Rng;
+use rand_chacha::rand_core::{Rng, SeedableRng};
+use tidepack_chunk::ChunkParams;
+use tidepack_core::{ObjectId, RefName};
+use tidepack_engine::{
+    Checkout, Engine, Machine, NoProgress, SnapMethod, SnapOptions, SnapOutcome,
+};
+use tidepack_scan::ScanRules;
+use tidepack_store::{
+    CasOutcome, CasRequest, HiddenRef, InitParams, KeyFile, Lease, PackId, RemoteRef, RepoId,
+    StorageSide, Store, StoreDirs,
+};
+use tidepack_testkit::TestEnv;
+use tidepack_transport::proto::{Request, pack_row};
+use tidepack_transport::{
+    LocalRemote, PackPage, Remote, RemoteInfo, Result, SyncError, SyncTarget,
+};
+
+pub const REMOTE: &str = "origin";
+
+pub fn main_ref() -> RefName {
+    RefName::parse("main").unwrap()
+}
+
+/// A repository on machine A, a remote folder, and room for more machines.
+pub struct World {
+    pub env: TestEnv,
+    identity: age::pq::Identity,
+    pub a: Engine,
+    pub ws: PathBuf,
+}
+
+impl World {
+    pub fn new() -> Self {
+        let env = TestEnv::new();
+        let identity = age::pq::Identity::generate();
+        let store = Store::init(
+            &env.paths(),
+            InitParams {
+                workspace_name: "shop-api".to_owned(),
+                chunk: ChunkParams::default(),
+                recipients: vec![Box::new(identity.to_public())],
+            },
+        )
+        .unwrap();
+        let a = Engine::new(
+            Arc::new(store),
+            Machine {
+                id: "aaaa0000aaaa0000aaaa0000aaaa0000".to_owned(),
+                name: "laptop".to_owned(),
+            },
+        );
+        let ws = env.workspace("a");
+        Self {
+            env,
+            identity,
+            a,
+            ws,
+        }
+    }
+
+    pub fn identities(&self) -> Vec<Box<dyn age::Identity>> {
+        vec![Box::new(self.identity.clone())]
+    }
+
+    pub fn repo_id(&self) -> RepoId {
+        self.a.store().repo_id()
+    }
+
+    pub fn remote_home(&self) -> PathBuf {
+        self.env.root.path().join("remote")
+    }
+
+    /// A new session with the remote folder, as a new connection would be.
+    pub fn remote(&self) -> Arc<dyn Remote> {
+        Arc::new(LocalRemote::new(
+            self.remote_home(),
+            Some("remote-machine".to_owned()),
+        ))
+    }
+
+    pub fn remote_dirs(&self) -> StoreDirs {
+        StoreDirs::at(self.remote_home().join(self.repo_id().to_string()))
+    }
+
+    pub fn remote_side(&self) -> StorageSide {
+        StorageSide::open(self.remote_dirs(), self.repo_id())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The remote's folder opened as a store, with the key.
+    pub fn open_remote(&self) -> Store {
+        Store::open_dirs(self.remote_dirs(), self.repo_id(), &self.identities()).unwrap()
+    }
+
+    /// Another machine with an empty store of this repository, as `resume`
+    /// makes one: the sealed config and the key files, nothing else.
+    pub fn machine(&self, name: &str) -> Engine {
+        let dirs = StoreDirs::at(
+            self.env
+                .root
+                .path()
+                .join(name)
+                .join(self.repo_id().to_string()),
+        );
+        let store = self.a.store();
+        StorageSide::init(
+            dirs.clone(),
+            self.repo_id(),
+            &store.db().meta().sealed_config,
+            &KeyFile::read_all(store.dirs()).unwrap(),
+        )
+        .unwrap();
+        let store = Store::open_dirs(dirs, self.repo_id(), &self.identities()).unwrap();
+        Engine::new(
+            Arc::new(store),
+            Machine {
+                id: format!("{name:0>32}"),
+                name: name.to_owned(),
+            },
+        )
+    }
+}
+
+pub fn target<'a>(engine: &'a Engine, name: &'a RefName) -> SyncTarget<'a> {
+    SyncTarget {
+        remote_name: REMOTE,
+        ref_name: name,
+        machine_id: &engine.machine().id,
+        machine_name: &engine.machine().name,
+    }
+}
+
+/// Snapshot `folder` onto `name`; returns the snapshot id.
+pub fn snap_ref(engine: &Engine, folder: &Path, name: &RefName) -> ObjectId {
+    let checkout = Checkout {
+        path: folder.to_path_buf(),
+        ref_name: name.clone(),
+        rules: ScanRules::default(),
+    };
+    let options = SnapOptions {
+        message: "test".to_owned(),
+        method: SnapMethod::Hook,
+        sessions: None,
+        allow_empty: true,
+    };
+    match engine.snap(&checkout, options, &NoProgress).unwrap() {
+        SnapOutcome::Created { id, .. } => id,
+        other => panic!("expected a snapshot, got {other:?}"),
+    }
+}
+
+pub fn snap(engine: &Engine, folder: &Path) -> ObjectId {
+    snap_ref(engine, folder, &main_ref())
+}
+
+pub fn head(engine: &Engine, name: &RefName) -> Option<ObjectId> {
+    engine
+        .store()
+        .db()
+        .read_ref(name, engine.store().crypto())
+        .unwrap()
+        .map(|state| state.snapshot)
+}
+
+pub fn write(root: &Path, path: &str, content: &[u8]) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+pub fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut bytes = vec![0u8; len];
+    rng.fill_bytes(&mut bytes);
+    bytes
+}
+
+/// Every object id in a store's index.
+pub fn object_ids(store: &Store) -> Vec<ObjectId> {
+    let conn = rusqlite::Connection::open(store.dirs().meta_db()).unwrap();
+    let mut stmt = conn.prepare("SELECT id FROM objects").unwrap();
+    stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .map(|id| ObjectId::from_bytes(id.unwrap().try_into().unwrap()))
+        .collect()
+}
+
+/// The object ids inside a pack file's bytes, by its footer.
+pub fn pack_objects(store: &Store, bytes: &[u8]) -> Vec<ObjectId> {
+    let size = bytes.len() as u64;
+    let shape =
+        tidepack_store::check_pack_structure(&mut std::io::Cursor::new(bytes), size).unwrap();
+    let start = shape.footer_offset as usize;
+    let mut blob = shape.header.to_vec();
+    blob.extend_from_slice(&bytes[start..start + shape.footer_len as usize]);
+    let id = PackId(*blake3::hash(bytes).as_bytes());
+    tidepack_store::open_remote_footer(store.crypto(), &id, size, &blob)
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// Wraps a remote: records each request as the wire would carry it (JSON
+/// header, then body bytes), fails `put_pack` calls after the first
+/// `fail_after`, and can move a ref just before the client's own
+/// compare-and-swap.
+pub struct Recorder {
+    inner: Arc<dyn Remote>,
+    pub log: Mutex<Vec<(String, Vec<u8>)>>,
+    puts: AtomicUsize,
+    fail_after: Option<usize>,
+    /// Bytes of each `put_pack` that succeeded.
+    pub landed: Mutex<Vec<Vec<u8>>>,
+    race: Mutex<Option<CasRequest>>,
+}
+
+impl Recorder {
+    pub fn new(inner: Arc<dyn Remote>) -> Arc<Self> {
+        Self::failing(inner, None)
+    }
+
+    pub fn failing(inner: Arc<dyn Remote>, fail_after: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            log: Mutex::default(),
+            puts: AtomicUsize::new(0),
+            fail_after,
+            landed: Mutex::default(),
+            race: Mutex::default(),
+        })
+    }
+
+    /// Apply `request` to the remote right before the next client CAS.
+    pub fn race_next_cas(&self, request: CasRequest) {
+        *self.race.lock().unwrap() = Some(request);
+    }
+
+    pub fn methods(&self) -> Vec<String> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(json, _)| {
+                let value: serde_json::Value = serde_json::from_str(json).unwrap();
+                value["t"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    }
+
+    /// Every byte the remote was sent, headers and bodies.
+    pub fn all_bytes(&self) -> Vec<u8> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(json, body)| {
+                json.as_bytes()
+                    .iter()
+                    .chain(body)
+                    .copied()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn record(&self, request: Request, body: Vec<u8>) {
+        let json = serde_json::to_string(&request).unwrap();
+        self.log.lock().unwrap().push((json, body));
+    }
+}
+
+fn ids_body(ids: &[PackId]) -> Vec<u8> {
+    ids.iter().flat_map(|id| id.0).collect()
+}
+
+fn len_prefixed<'a>(items: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut body = Vec::new();
+    for item in items {
+        body.extend_from_slice(&(item.len() as u32).to_le_bytes());
+        body.extend_from_slice(item);
+    }
+    body
+}
+
+#[async_trait::async_trait]
+impl Remote for Recorder {
+    async fn hello(&self, repo_id: RepoId) -> Result<RemoteInfo> {
+        self.record(
+            Request::Hello {
+                protocol: tidepack_transport::PROTOCOL,
+                tool_version: "test".to_owned(),
+                repo_id: repo_id.to_string(),
+            },
+            Vec::new(),
+        );
+        self.inner.hello(repo_id).await
+    }
+
+    async fn init_repo(
+        &self,
+        repo_id: RepoId,
+        sealed_config: Vec<u8>,
+        key_files: Vec<KeyFile>,
+    ) -> Result<()> {
+        let body = len_prefixed(
+            std::iter::once(sealed_config.as_slice())
+                .chain(key_files.iter().map(|file| file.bytes.as_slice())),
+        );
+        self.record(
+            Request::InitRepo {
+                repo_id: repo_id.to_string(),
+            },
+            body,
+        );
+        self.inner
+            .init_repo(repo_id, sealed_config, key_files)
+            .await
+    }
+
+    async fn sealed_config(&self) -> Result<Vec<u8>> {
+        self.record(Request::SealedConfig {}, Vec::new());
+        self.inner.sealed_config().await
+    }
+
+    async fn key_files(&self) -> Result<Vec<KeyFile>> {
+        self.record(Request::KeyFiles {}, Vec::new());
+        self.inner.key_files().await
+    }
+
+    async fn put_key_file(&self, key_file: KeyFile) -> Result<()> {
+        self.record(Request::PutKeyFile {}, key_file.bytes.clone());
+        self.inner.put_key_file(key_file).await
+    }
+
+    async fn list_packs(&self, after: Option<PackId>) -> Result<PackPage> {
+        self.record(
+            Request::ListPacks {
+                after: after.map(|id| id.to_string()),
+            },
+            Vec::new(),
+        );
+        let page = self.inner.list_packs(after).await?;
+        // The reply rows must survive the wire shape.
+        let _ = page.packs.iter().map(pack_row).count();
+        Ok(page)
+    }
+
+    async fn has_packs(&self, ids: &[PackId]) -> Result<Vec<bool>> {
+        self.record(
+            Request::HasPacks {
+                count: ids.len() as u32,
+            },
+            ids_body(ids),
+        );
+        self.inner.has_packs(ids).await
+    }
+
+    async fn put_pack(&self, pack_id: PackId, bytes: Vec<u8>) -> Result<()> {
+        let call = self.puts.fetch_add(1, Ordering::SeqCst);
+        self.record(
+            Request::PutPack {
+                pack_id: pack_id.to_string(),
+            },
+            bytes.clone(),
+        );
+        if self.fail_after.is_some_and(|limit| call >= limit) {
+            return Err(SyncError::Remote {
+                code: tidepack_transport::proto::ErrorCode::Internal,
+                message: "connection lost (injected)".to_owned(),
+            });
+        }
+        self.inner.put_pack(pack_id, bytes.clone()).await?;
+        self.landed.lock().unwrap().push(bytes);
+        Ok(())
+    }
+
+    async fn get_footers(&self, ids: &[PackId]) -> Result<Vec<(PackId, Vec<u8>)>> {
+        self.record(
+            Request::GetFooters {
+                count: ids.len() as u32,
+            },
+            ids_body(ids),
+        );
+        self.inner.get_footers(ids).await
+    }
+
+    async fn get_ranges(&self, pack: PackId, ranges: &[(u64, u32)]) -> Result<Vec<Vec<u8>>> {
+        self.record(
+            Request::GetRanges {
+                pack_id: pack.to_string(),
+                ranges: ranges.to_vec(),
+            },
+            Vec::new(),
+        );
+        self.inner.get_ranges(pack, ranges).await
+    }
+
+    async fn read_ref(&self, hidden: &HiddenRef) -> Result<Option<RemoteRef>> {
+        self.record(
+            Request::ReadRef {
+                hidden: hidden.to_string(),
+            },
+            Vec::new(),
+        );
+        self.inner.read_ref(hidden).await
+    }
+
+    async fn list_refs(&self) -> Result<Vec<RemoteRef>> {
+        self.record(Request::ListRefs {}, Vec::new());
+        self.inner.list_refs().await
+    }
+
+    async fn cas_ref(&self, request: CasRequest) -> Result<CasOutcome> {
+        let race = self.race.lock().unwrap().take();
+        if let Some(race) = race {
+            assert!(matches!(
+                self.inner.cas_ref(race).await?,
+                CasOutcome::Ok { .. }
+            ));
+        }
+        self.record(
+            Request::CasRef {
+                hidden: request.hidden.to_string(),
+                expect_version: request.expect_version,
+                machine: request.machine.clone(),
+                fence: request.fence,
+                expect_new_fence: request.expect_new_fence,
+            },
+            request.new_sealed.clone(),
+        );
+        self.inner.cas_ref(request).await
+    }
+
+    async fn acquire_upload_lease(&self, ttl: Duration) -> Result<Lease> {
+        self.record(
+            Request::LeaseAcquire {
+                ttl_ms: ttl.as_millis() as u64,
+            },
+            Vec::new(),
+        );
+        self.inner.acquire_upload_lease(ttl).await
+    }
+
+    async fn renew_lease(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
+        self.record(
+            Request::LeaseRenew {
+                lease_id: lease.id.clone(),
+                ttl_ms: ttl.as_millis() as u64,
+            },
+            Vec::new(),
+        );
+        self.inner.renew_lease(lease, ttl).await
+    }
+
+    async fn release_lease(&self, lease: Lease) -> Result<()> {
+        self.record(
+            Request::LeaseRelease {
+                lease_id: lease.id.clone(),
+            },
+            Vec::new(),
+        );
+        self.inner.release_lease(lease).await
+    }
+}

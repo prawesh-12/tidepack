@@ -59,6 +59,7 @@ pub fn apply_restore(
             ref_update: None,
             stat_cache: rows,
             checkout: None,
+            ..CommitRequest::default()
         })?;
     }
     Ok(stats)

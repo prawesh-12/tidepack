@@ -30,6 +30,23 @@ pub enum StoreError {
     MissingRoot(ObjectId),
     #[error("the store writer stopped unexpectedly")]
     WriterGone,
+    /// A pack upload failed a check; nothing was kept.
+    #[error("rejected upload: {0}")]
+    BadUpload(String),
+    /// A request asked for more than a remote serves at once.
+    #[error("request over the limit: {0}")]
+    Limit(String),
+    #[error("pack {0} is not in the store")]
+    PackNotFound(String),
+    #[error("there is already a store at {0}")]
+    StoreExists(String),
+    #[error("the store belongs to repository {found}, not {expected}")]
+    RepoMismatch {
+        expected: crate::keys::RepoId,
+        found: crate::keys::RepoId,
+    },
+    #[error("upload lease {0} is not held (expired or released)")]
+    LeaseGone(String),
     #[error(transparent)]
     Decode(#[from] DecodeError),
     #[error(transparent)]

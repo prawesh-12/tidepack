@@ -1,0 +1,64 @@
+//! The `Remote` trait: a dumb, untrusted storage interface. A remote holds
+//! encrypted packs, sealed ref records and upload leases; it never sees an
+//! object id, an object boundary, a ref name or a file size.
+
+use std::time::Duration;
+
+use tidepack_store::{
+    CasOutcome, CasRequest, HiddenRef, KeyFile, Lease, PackId, PackInfo, RemoteRef, RepoId,
+};
+
+use crate::error::Result;
+
+/// The protocol version this build speaks.
+pub const PROTOCOL: u32 = 1;
+
+/// What `hello` learns about a remote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteInfo {
+    pub protocol: u32,
+    /// Whether the remote holds this repository already.
+    pub exists: bool,
+    /// The serving machine's id; `None` for object storage.
+    pub machine_id: Option<String>,
+}
+
+/// One page of `list_packs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackPage {
+    /// Sorted by id, all after the `after` asked for.
+    pub packs: Vec<PackInfo>,
+    /// More packs follow the last one.
+    pub more: bool,
+}
+
+#[async_trait::async_trait]
+pub trait Remote: Send + Sync {
+    /// Start a session for `repo_id`. Every other call needs it first.
+    async fn hello(&self, repo_id: RepoId) -> Result<RemoteInfo>;
+    /// Create the repository; only if the remote has none.
+    async fn init_repo(
+        &self,
+        repo_id: RepoId,
+        sealed_config: Vec<u8>,
+        key_files: Vec<KeyFile>,
+    ) -> Result<()>;
+    async fn sealed_config(&self) -> Result<Vec<u8>>;
+    async fn key_files(&self) -> Result<Vec<KeyFile>>;
+    /// Create-only.
+    async fn put_key_file(&self, key_file: KeyFile) -> Result<()>;
+    async fn list_packs(&self, after: Option<PackId>) -> Result<PackPage>;
+    async fn has_packs(&self, ids: &[PackId]) -> Result<Vec<bool>>;
+    /// Idempotent. The remote checks the hash and the pack's shape only.
+    async fn put_pack(&self, pack_id: PackId, bytes: Vec<u8>) -> Result<()>;
+    /// `header (8) || sealed footer` per pack.
+    async fn get_footers(&self, ids: &[PackId]) -> Result<Vec<(PackId, Vec<u8>)>>;
+    /// Stored bytes at each `(offset, len)` of one pack.
+    async fn get_ranges(&self, pack: PackId, ranges: &[(u64, u32)]) -> Result<Vec<Vec<u8>>>;
+    async fn read_ref(&self, hidden: &HiddenRef) -> Result<Option<RemoteRef>>;
+    async fn list_refs(&self) -> Result<Vec<RemoteRef>>;
+    async fn cas_ref(&self, request: CasRequest) -> Result<CasOutcome>;
+    async fn acquire_upload_lease(&self, ttl: Duration) -> Result<Lease>;
+    async fn renew_lease(&self, lease: &Lease, ttl: Duration) -> Result<Lease>;
+    async fn release_lease(&self, lease: Lease) -> Result<()>;
+}

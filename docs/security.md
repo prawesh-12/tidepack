@@ -40,5 +40,6 @@ Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.o
 - Only reviewed constructions: XChaCha20-Poly1305, BLAKE3 (keyed and key derivation), age, AES inside the Chk-PHTE chunker from [Truong et al., CCS 2025](https://eprint.iacr.org/2025/558), Padmé. No home-made cryptography; a new construction needs an ADR.
 - No `unsafe` code in Tidepack's own crates.
 - Every decoder of untrusted bytes is fuzzed, and never panics.
+- Everything a remote sends back is bounded and checked before it's used: page and reply sizes, footers that must fit their pack exactly, ranges of exactly the length asked ([sync protocol](formats/wire-protocol.md#limits)).
 - Releases carry signed build-provenance attestations and an SBOM; crates are published with short-lived tokens only; CI actions are pinned to commit SHAs ([ADR 0017](adr/0017-release-supply-chain.md)).
 - An outside security review happens before 1.0.

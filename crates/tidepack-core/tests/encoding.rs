@@ -278,6 +278,8 @@ fn ref_name_rules() {
         "feature/one_two",
         "a",
         &"a".repeat(100),
+        "main@laptop-1",
+        "fork/try@dev-box-2-12",
     ] {
         assert!(RefName::parse(valid).is_ok(), "{valid:?} rejected");
     }
@@ -290,6 +292,13 @@ fn ref_name_rules() {
         "main.lock",
         "-main",
         "main@laptop",
+        "main@laptop-0",
+        "main@laptop-01",
+        "main@-1",
+        "main@lap--top-1",
+        "main@laptop-1@x-2",
+        "@laptop-1",
+        "main@Laptop-1",
         &"a".repeat(101),
     ] {
         assert!(RefName::parse(invalid).is_err(), "{invalid:?} accepted");
@@ -297,6 +306,27 @@ fn ref_name_rules() {
     assert_eq!(
         RefName::parse("main.lock").unwrap_err(),
         RefNameError::LockSuffix
+    );
+
+    // Side refs: the machine name is reduced to what a ref may hold, and
+    // the result always parses back to itself.
+    let main = RefName::parse("main").unwrap();
+    for (machine, n, expected) in [
+        ("laptop", 1, "main@laptop-1"),
+        ("Dev Box.local", 3, "main@dev-box-local-3"),
+        ("--", 1, "main@machine-1"),
+        ("ünïcode-🙂", 2, "main@n-code-2"),
+        (&"x".repeat(80), 1, &format!("main@{}-1", "x".repeat(32))),
+    ] {
+        let side = main.side(machine, n);
+        assert_eq!(side.as_str(), expected);
+        assert_eq!(RefName::parse(side.as_str()).unwrap(), side);
+        assert!(side.is_side());
+        assert_eq!(side.base(), "main");
+    }
+    assert_eq!(
+        main.side("laptop", 1).side("desk", 2).as_str(),
+        "main@desk-2"
     );
 }
 
@@ -321,6 +351,13 @@ fn selector_parse_table() {
         SnapshotSelector::parse("fork/try@-2").unwrap(),
         SnapshotSelector::Ref {
             name: RefName::parse("fork/try").unwrap(),
+            first_parents: 2
+        }
+    );
+    assert_eq!(
+        SnapshotSelector::parse("main@laptop-1@-2").unwrap(),
+        SnapshotSelector::Ref {
+            name: RefName::parse("main@laptop-1").unwrap(),
             first_parents: 2
         }
     );

@@ -14,6 +14,8 @@ pub mod lock;
 pub mod pack;
 pub mod rebuild;
 pub mod refs;
+pub mod remotes;
+pub mod storage;
 pub mod store;
 pub mod verify;
 pub mod writer;
@@ -34,10 +36,14 @@ pub use keys::{
 pub use lock::StoreLock;
 pub use pack::{
     PACK_TARGET, PackEntry, PackId, PackReader, PackReport, PackShape, PackWriter, SealedPack,
-    check_pack_structure, verify_pack_file,
+    UploadPack, check_pack_structure, open_remote_footer, open_verified, verify_pack_file,
 };
 pub use rebuild::{RebuildReport, RefsSource, rebuild_index};
-pub use refs::RefState;
+pub use refs::{RefState, hidden_ref_name, open_ref_record, seal_ref_record};
+pub use remotes::{IndexedPack, SeenRef};
+pub use storage::{
+    CasOutcome, CasRequest, HiddenRef, KeyFile, Lease, PackInfo, RemoteRef, StorageSide,
+};
 pub use store::{InitParams, Store};
 pub use verify::{Problem, VerifyOptions, VerifyReport, verify};
 pub use writer::{CommitOutcome, CommitRequest, RefUpdate, StoredEntry, WriteOptions, WriteTxn};

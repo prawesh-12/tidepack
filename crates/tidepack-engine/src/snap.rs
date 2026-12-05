@@ -226,6 +226,7 @@ impl Engine {
                 }),
                 stat_cache: stat_cache.clone(),
                 checkout: checkout_row.clone(),
+                ..CommitRequest::default()
             };
             match txn.commit_or_retry(request)? {
                 CommitOutcome::Committed { .. } => {

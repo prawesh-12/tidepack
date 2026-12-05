@@ -1,0 +1,308 @@
+//! What this machine knows about its remotes, kept in its own `meta.db`:
+//! which packs each remote holds, the objects inside them (from footers
+//! only this machine can open), and the last ref state it saw there.
+//!
+//! Also the index catch-up for packs a remote side received without a key.
+
+use std::collections::HashMap;
+
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, params_from_iter};
+use tidepack_core::{Decode, ObjectId, ObjectKind, RefName, Snapshot};
+
+use crate::db::{MetaDb, ObjectLocation, blob_id};
+use crate::error::{Result, StoreError};
+use crate::lock::{LOCK_TIMEOUT, StoreLock};
+use crate::pack::{PackEntry, PackId, PackReader};
+use crate::storage::PackInfo;
+use crate::store::Store;
+
+/// Ids per `IN (…)` lookup.
+const LOOKUP_BATCH: usize = 500;
+/// Catch-up commits once per this many packs.
+const CATCH_UP_BATCH: usize = 64;
+
+/// The last state of one ref this machine saw on one remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenRef {
+    pub snapshot: ObjectId,
+    pub version: u64,
+    pub fence: u64,
+}
+
+/// One pack newly found on a remote, with its opened footer.
+#[derive(Debug, Clone)]
+pub struct IndexedPack {
+    pub info: PackInfo,
+    pub entries: Vec<PackEntry>,
+}
+
+impl Store {
+    /// The packs this machine last saw on `remote`.
+    pub fn remote_packs(&self, remote: &str) -> Result<HashMap<PackId, PackInfo>> {
+        let db = self.db();
+        let mut stmt = db
+            .conn()
+            .prepare_cached("SELECT pack_id, size, is_tree FROM remote_packs WHERE remote = ?1")?;
+        let rows = stmt.query_map([remote], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut packs = HashMap::new();
+        for row in rows {
+            let (id, size, is_tree) = row?;
+            let id = PackId(
+                id.try_into()
+                    .map_err(|_| StoreError::corrupt(None, None, "remote_packs has a bad id"))?,
+            );
+            packs.insert(
+                id,
+                PackInfo {
+                    id,
+                    size: size as u64,
+                    is_tree,
+                },
+            );
+        }
+        Ok(packs)
+    }
+
+    /// Record packs newly found on `remote`. An object keeps the first
+    /// location recorded for it.
+    pub fn add_to_remote_index(&self, remote: &str, added: &[IndexedPack]) -> Result<()> {
+        self.write_db(|tx| insert_remote_packs(tx, remote, added))
+    }
+
+    /// Replace everything known about `remote` with `packs`. Used when
+    /// packs left the remote: the index keeps one location per object, so
+    /// an object whose recorded pack left may still be in another one.
+    pub fn replace_remote_index(&self, remote: &str, packs: &[IndexedPack]) -> Result<()> {
+        self.write_db(|tx| {
+            tx.execute("DELETE FROM remote_index WHERE remote = ?1", [remote])?;
+            tx.execute("DELETE FROM remote_packs WHERE remote = ?1", [remote])?;
+            insert_remote_packs(tx, remote, packs)
+        })
+    }
+
+    /// Where each id sits on `remote`, by this machine's index of it.
+    pub fn remote_lookup_many(
+        &self,
+        remote: &str,
+        ids: &[ObjectId],
+    ) -> Result<Vec<Option<ObjectLocation>>> {
+        let db = self.db();
+        let mut found = HashMap::with_capacity(ids.len());
+        for batch in ids.chunks(LOOKUP_BATCH) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT id, pack_id, kind, pack_offset, stored_len FROM remote_index
+                 WHERE remote = ? AND id IN ({marks})"
+            );
+            let mut stmt = db.conn().prepare_cached(&sql)?;
+            // `remote` is TEXT: bound as a blob it would never match.
+            let values = std::iter::once(&remote as &dyn rusqlite::ToSql)
+                .chain(batch.iter().map(|id| id.as_bytes() as &dyn rusqlite::ToSql));
+            let rows = stmt.query_map(params_from_iter(values), |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, u8>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, pack, kind, offset, stored_len) = row?;
+                let bad = || StoreError::corrupt(None, None, "remote_index has a bad row");
+                found.insert(
+                    blob_id(&id)?,
+                    ObjectLocation {
+                        pack_id: PackId(pack.try_into().map_err(|_| bad())?),
+                        kind: ObjectKind::try_from(kind)?,
+                        pack_offset: offset as u64,
+                        stored_len: u32::try_from(stored_len).map_err(|_| bad())?,
+                    },
+                );
+            }
+        }
+        Ok(ids.iter().map(|id| found.get(id).copied()).collect())
+    }
+
+    /// The ref state this machine last saw on `remote`.
+    pub fn seen_remote_ref(&self, remote: &str, name: &RefName) -> Result<Option<SeenRef>> {
+        let db = self.db();
+        let mut stmt = db.conn().prepare_cached(
+            "SELECT snapshot, version, fence FROM remote_refs WHERE remote = ?1 AND ref_name = ?2",
+        )?;
+        let row = stmt
+            .query_row(params![remote, name.as_str()], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .optional()?;
+        row.map(|(snapshot, version, fence)| {
+            Ok(SeenRef {
+                snapshot: blob_id(&snapshot)?,
+                version: version as u64,
+                fence: fence as u64,
+            })
+        })
+        .transpose()
+    }
+
+    /// Remember a ref state seen on `remote`. Never moves backwards: a
+    /// lower version than the one recorded is ignored.
+    pub fn record_remote_ref(&self, remote: &str, name: &RefName, seen: SeenRef) -> Result<()> {
+        self.write_db(|tx| {
+            tx.execute(
+                "INSERT INTO remote_refs(remote, ref_name, snapshot, version, fence)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(remote, ref_name) DO UPDATE
+                   SET snapshot = ?3, version = ?4, fence = ?5 WHERE version <= ?4",
+                params![
+                    remote,
+                    name.as_str(),
+                    seen.snapshot.as_bytes().as_slice(),
+                    seen.version as i64,
+                    seen.fence as i64
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Run `write` in one immediate transaction on a fresh connection,
+    /// under the store lock. Never call it while a [`crate::WriteTxn`] of
+    /// this store is open: both take the lock.
+    fn write_db<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.db().check_writable()?;
+        let _lock = StoreLock::acquire(&self.dirs().lock_file(), LOCK_TIMEOUT)?;
+        let mut db = MetaDb::open(&self.dirs().meta_db())?;
+        let tx = db
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = write(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Index packs that arrived without a key (`indexed = 0`): open each
+    /// footer, record its objects, and a row for each snapshot in it.
+    /// Returns how many packs were indexed. Packs that don't open are left
+    /// as they are, for `verify` to report.
+    pub(crate) fn catch_up(&self) -> Result<usize> {
+        if self.db().is_read_only() || pending_packs(&self.db())?.is_empty() {
+            return Ok(0);
+        }
+        let _lock = StoreLock::acquire(&self.dirs().lock_file(), LOCK_TIMEOUT)?;
+        let mut db = MetaDb::open(&self.dirs().meta_db())?;
+        let pending = pending_packs(&db)?;
+        let mut indexed = 0;
+        for batch in pending.chunks(CATCH_UP_BATCH) {
+            let tx = db
+                .conn_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for pack in batch {
+                let reader =
+                    match PackReader::open(&self.dirs().pack_path(pack), self.crypto().clone()) {
+                        Ok(reader) => reader,
+                        Err(error) => {
+                            tracing::warn!(%pack, %error, "received pack left unindexed");
+                            continue;
+                        }
+                    };
+                index_pack(&tx, pack, &reader)?;
+                indexed += 1;
+            }
+            tx.commit()?;
+        }
+        Ok(indexed)
+    }
+}
+
+fn pending_packs(db: &MetaDb) -> Result<Vec<PackId>> {
+    let mut stmt = db
+        .conn()
+        .prepare_cached("SELECT pack_id FROM packs WHERE indexed = 0 ORDER BY pack_id")?;
+    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+    rows.map(|row| {
+        Ok(PackId(row?.try_into().map_err(|_| {
+            StoreError::corrupt(None, None, "packs row has a bad pack id")
+        })?))
+    })
+    .collect()
+}
+
+/// Object rows for every entry, snapshot rows for every snapshot (read
+/// and checked against its id), then mark the pack indexed.
+fn index_pack(tx: &Transaction<'_>, pack: &PackId, reader: &PackReader) -> Result<()> {
+    let mut object_row = tx.prepare_cached(
+        "INSERT OR IGNORE INTO objects(id, pack_id, kind, pack_offset, stored_len)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    let mut snapshot_row = tx.prepare_cached(
+        "INSERT OR IGNORE INTO snapshots(id, root, first_parent, log_parent, created_at_ms,
+           machine_name, message, method)
+         VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for entry in reader.entries() {
+        object_row.execute(params![
+            entry.id.as_bytes().as_slice(),
+            pack.0.as_slice(),
+            entry.kind as u8,
+            entry.offset as i64,
+            entry.stored_len
+        ])?;
+        if entry.kind == ObjectKind::Snapshot {
+            let snapshot = Snapshot::decode(&reader.read(entry)?)?;
+            snapshot_row.execute(params![
+                entry.id.as_bytes().as_slice(),
+                snapshot.root.as_bytes().as_slice(),
+                snapshot.parents.first().map(|id| id.as_bytes().to_vec()),
+                snapshot.created_at_ms as i64,
+                snapshot.machine_name,
+                snapshot.message,
+                snapshot.method as u8
+            ])?;
+        }
+    }
+    tx.execute(
+        "UPDATE packs SET indexed = 1 WHERE pack_id = ?1",
+        [pack.0.as_slice()],
+    )?;
+    Ok(())
+}
+
+fn insert_remote_packs(tx: &Transaction<'_>, remote: &str, packs: &[IndexedPack]) -> Result<()> {
+    let mut pack_row = tx.prepare_cached(
+        "INSERT OR REPLACE INTO remote_packs(remote, pack_id, size, is_tree) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut object_row = tx.prepare_cached(
+        "INSERT OR IGNORE INTO remote_index(remote, id, pack_id, kind, pack_offset, stored_len)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for pack in packs {
+        pack_row.execute(params![
+            remote,
+            pack.info.id.0.as_slice(),
+            pack.info.size as i64,
+            pack.info.is_tree
+        ])?;
+        for entry in &pack.entries {
+            object_row.execute(params![
+                remote,
+                entry.id.as_bytes().as_slice(),
+                pack.info.id.0.as_slice(),
+                entry.kind as u8,
+                entry.offset as i64,
+                entry.stored_len
+            ])?;
+        }
+    }
+    Ok(())
+}

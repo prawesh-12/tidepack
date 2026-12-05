@@ -89,6 +89,7 @@ pub fn fork(
             ref_name: ref_name.clone(),
             created_at: now_ms(),
         }),
+        ..CommitRequest::default()
     })?;
     if let CommitOutcome::RefConflict { .. } = outcome {
         return Err(RestoreError::RefExists {

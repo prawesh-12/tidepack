@@ -1,0 +1,40 @@
+---
+source: crates/tidepack-transport/tests/sync/remote_side.rs
+expression: "lines.join(\"\\n\")"
+---
+{"t":"hello","protocol":1,"tool_version":"tidepack 0.1.0","repo_id":"01010101010101010101010101010101"}
+{"t":"init_repo","repo_id":"01010101010101010101010101010101"}
+{"t":"sealed_config"}
+{"t":"key_files"}
+{"t":"put_key_file"}
+{"t":"list_packs"}
+{"t":"list_packs","after":"abababababababababababababababababababababababababababababababab"}
+{"t":"has_packs","count":2}
+{"t":"put_pack","pack_id":"abababababababababababababababababababababababababababababababab"}
+{"t":"get_footers","count":2}
+{"t":"get_ranges","pack_id":"abababababababababababababababababababababababababababababababab","ranges":[[8,100],[108,42]]}
+{"t":"read_ref","hidden":"abababababababababababababababababababababababababababababababab"}
+{"t":"list_refs"}
+{"t":"cas_ref","hidden":"abababababababababababababababababababababababababababababababab","expect_version":2,"machine":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","fence":1,"expect_new_fence":1}
+{"t":"cas_ref","hidden":"abababababababababababababababababababababababababababababababab","machine":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","fence":0,"expect_new_fence":0}
+{"t":"lease_acquire","ttl_ms":3600000}
+{"t":"lease_renew","lease_id":"efefefefefefefefefefefefefefefef","ttl_ms":3600000}
+{"t":"lease_release","lease_id":"efefefefefefefefefefefefefefefef"}
+{"t":"bye"}
+{"t":"hello_ok","protocol":1,"exists":true,"machine_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}
+{"t":"hello_ok","protocol":1,"exists":false}
+{"t":"ok"}
+{"t":"ok","packs":[["abababababababababababababababababababababababababababababababab",4096,false],["cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",512,true]],"more":false}
+{"t":"ok","ref":{"hidden":"abababababababababababababababababababababababababababababababab","version":3,"fence":1,"owner":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","lease_expires_ms":1764950000000,"sealed":"c2VhbGVk"}}
+{"t":"ok","refs":[{"hidden":"abababababababababababababababababababababababababababababababab","version":3,"fence":1,"owner":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","lease_expires_ms":1764950000000,"sealed":"c2VhbGVk"}]}
+{"t":"cas_ok","version":4,"fence":1}
+{"t":"cas_conflict","current":{"hidden":"abababababababababababababababababababababababababababababababab","version":3,"fence":1,"owner":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","lease_expires_ms":1764950000000,"sealed":"c2VhbGVk"}}
+{"t":"cas_conflict"}
+{"t":"lease","lease_id":"efefefefefefefefefefefefefefefef","expires_ms":1764953600000}
+{"t":"err","code":"corrupt_upload","message":"pack bytes do not hash to its id"}
+"repo_mismatch"
+"protocol_mismatch"
+"busy"
+"not_found"
+"limit"
+"internal"

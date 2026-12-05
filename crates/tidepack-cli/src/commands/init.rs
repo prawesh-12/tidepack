@@ -69,6 +69,7 @@ pub fn run(context: &Context, args: InitArgs) -> Result<()> {
             ref_name: main_ref()?,
             created_at: now_ms(),
         }),
+        ..CommitRequest::default()
     })?;
 
     let out = &context.out;

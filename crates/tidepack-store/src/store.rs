@@ -142,7 +142,14 @@ impl Store {
         let keys = unlock(&dirs.keys(), repo_id, identities)?;
         let crypto = RepoCrypto { repo_id, keys };
         let config = RepoConfig::open(&crypto, &db.meta().sealed_config)?;
-        Ok(Self::assemble(dirs, db, crypto, config))
+        let store = Self::assemble(dirs, db, crypto, config);
+        // Packs a remote side received (this store served a push) are
+        // indexed before anything reads the index.
+        let indexed = store.catch_up()?;
+        if indexed > 0 {
+            tracing::debug!(packs = indexed, "indexed received packs");
+        }
+        Ok(store)
     }
 
     fn assemble(dirs: StoreDirs, db: MetaDb, crypto: RepoCrypto, config: RepoConfig) -> Self {

@@ -67,6 +67,12 @@ pub struct CommitRequest {
     pub ref_update: Option<RefUpdate>,
     pub stat_cache: Vec<StatRow>,
     pub checkout: Option<CheckoutRow>,
+    /// Snapshots fetched from elsewhere (a pull), oldest first. Each must
+    /// have been put in this transaction or exist, like `snapshot`.
+    pub imported: Vec<SnapshotRow>,
+    /// More refs moved in the same transaction, after `ref_update`. A
+    /// conflict on any of them records nothing.
+    pub extra_ref_updates: Vec<RefUpdate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,8 +387,8 @@ impl Writer {
             }
         }
 
-        // 4. Closure check, then 5. the snapshot row.
-        if let Some(snapshot) = &request.snapshot {
+        // 4. Closure check, then 5. the snapshot rows.
+        for snapshot in request.imported.iter().chain(&request.snapshot) {
             for (id, what) in [(snapshot.id, "snapshot"), (snapshot.root, "root")] {
                 let present: bool = tx.query_row(
                     "SELECT count(*) > 0 FROM objects WHERE id = ?1",
@@ -415,9 +421,18 @@ impl Writer {
 
         // 6. Ref compare-and-swap; a conflict rolls everything back.
         let mut new_ref_version = None;
-        if let Some(update) = &request.ref_update {
+        let updates = request.ref_update.iter().map(|update| (update, true));
+        let extra = request
+            .extra_ref_updates
+            .iter()
+            .map(|update| (update, false));
+        for (update, main) in updates.chain(extra) {
             match ref_cas(&tx, &crypto, update)? {
-                Ok(version) => new_ref_version = Some(version),
+                Ok(version) => {
+                    if main {
+                        new_ref_version = Some(version);
+                    }
+                }
                 Err(current) => {
                     // Everything rolls back; the sealed packs are kept for a
                     // retry, or deleted when the transaction ends.
