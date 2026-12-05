@@ -457,6 +457,52 @@ impl MetaDb {
         .transpose()
     }
 
+    /// Every stat-cache row of one checkout, keyed by path.
+    pub fn stat_cache_for(
+        &self,
+        checkout: &[u8],
+    ) -> Result<std::collections::HashMap<Vec<u8>, StatRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT path, size, mtime_ns, ctime_ns, ino, dev, perm, chunks, cached_at_ns
+             FROM stat_cache WHERE checkout = ?1",
+        )?;
+        let rows = stmt.query_map([checkout], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                [
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ],
+                row.get::<_, Vec<u8>>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (path, [size, mtime_ns, ctime_ns, ino, dev, perm], chunks, cached_at_ns) = row?;
+            out.insert(
+                path.clone(),
+                StatRow {
+                    checkout: checkout.to_vec(),
+                    path,
+                    size: size as u64,
+                    mtime_ns,
+                    ctime_ns,
+                    ino: ino as u64,
+                    dev: dev as u64,
+                    perm: perm as u32,
+                    chunks: split_ids(&chunks)?,
+                    cached_at_ns,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     pub fn stat_cache_get(&self, checkout: &[u8], path: &[u8]) -> Result<Option<StatRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT size, mtime_ns, ctime_ns, ino, dev, perm, chunks, cached_at_ns

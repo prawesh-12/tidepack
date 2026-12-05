@@ -2198,6 +2198,17 @@ version = "0.1.0"
 [[package]]
 name = "tidepack-engine"
 version = "0.1.0"
+dependencies = [
+ "age",
+ "rayon",
+ "thiserror 2.0.21",
+ "tidepack-chunk",
+ "tidepack-core",
+ "tidepack-scan",
+ "tidepack-store",
+ "tidepack-testkit",
+ "tracing",
+]
 
 [[package]]
 name = "tidepack-restore"

@@ -134,6 +134,8 @@ flowchart TD
 - The stat cache follows git's racy-timestamp rule ([ADR 0009](adr/0009-stat-cache-racy-rule-and-mtimes.md)).
 - A single writer thread owns all disk writes; hashing runs in parallel and is slowed by a bounded channel when the writer falls behind ([ADR 0006](adr/0006-single-writer-single-commit-point.md)).
 - Snapshots taken by agent hooks happen when the agent has stopped acting, so they're consistent without extra checks ([ADR 0014](adr/0014-hooks-on-stop-never-block.md)).
+- The store lock is taken only after the walk, so a slow walk never blocks another process. Trees are put deepest folder first, so every tree is stored after everything it points to.
+- If nothing changed (same root tree and same sessions tree as the head), no snapshot is made. If another process moved the ref in the meantime, the snapshot is committed once more on top of the new head, reusing what was already stored; if it moves again, the snap reports that and records nothing.
 
 ### Crash safety: data first, pointer last
 

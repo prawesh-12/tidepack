@@ -39,6 +39,9 @@ pub struct ScanRules {
     pub exclude_paths: Vec<String>,
     /// Also list what ignore files left out (for `--show-excluded`).
     pub report_ignored: bool,
+    /// Folders (relative paths) never walked, such as a store that lives
+    /// inside the workspace.
+    pub skip_dirs: Vec<Vec<u8>>,
 }
 
 /// Why a path was left out.

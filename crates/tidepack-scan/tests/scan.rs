@@ -255,7 +255,7 @@ fn exclude_beats_forced_include() {
     let rules = ScanRules {
         include_ignored: vec!["node_modules".to_owned()],
         exclude_paths: vec!["node_modules/pkg/fixtures".to_owned()],
-        report_ignored: false,
+        ..ScanRules::default()
     };
     assert_eq!(
         captured(root, &rules),
@@ -461,19 +461,24 @@ fn read_stable_detects_concurrent_append() {
         fs::write(&path, LINE.repeat(100)).unwrap();
         let walked = stat_of(&path);
         let mut attempt = 0;
-        let outcome = read_stable(dir.path(), b"log", &walked, |file, _| {
-            let mut out = vec![0u8; LINE.len() * 50];
-            file.read_exact(&mut out)?;
-            if append_on.contains(&attempt) {
-                let mut other = fs::OpenOptions::new().append(true).open(&path)?;
-                other.write_all(LINE)?;
-                // Let the clock tick, so the append also moves the mtime.
-                thread::sleep(Duration::from_millis(5));
-            }
-            attempt += 1;
-            file.read_to_end(&mut out)?;
-            Ok(out)
-        })
+        let outcome = read_stable(
+            dir.path(),
+            b"log",
+            &walked,
+            |file, _| -> std::io::Result<Vec<u8>> {
+                let mut out = vec![0u8; LINE.len() * 50];
+                file.read_exact(&mut out)?;
+                if append_on.contains(&attempt) {
+                    let mut other = fs::OpenOptions::new().append(true).open(&path)?;
+                    other.write_all(LINE)?;
+                    // Let the clock tick, so the append also moves the mtime.
+                    thread::sleep(Duration::from_millis(5));
+                }
+                attempt += 1;
+                file.read_to_end(&mut out)?;
+                Ok(out)
+            },
+        )
         .unwrap();
         match (outcome, expect_lines) {
             (ReadOutcome::Read { value, stat }, Some(lines)) => {

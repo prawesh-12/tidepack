@@ -108,6 +108,7 @@ struct Context {
     root: Arc<PathBuf>,
     root_dev: u64,
     matchers: Arc<Matchers>,
+    skip_dirs: Arc<Vec<Vec<u8>>>,
     notes: Arc<Mutex<Notes>>,
 }
 
@@ -127,6 +128,9 @@ impl Context {
         let relative = self.relative(entry.path());
         if relative.is_empty() {
             return true;
+        }
+        if self.skip_dirs.iter().any(|skip| skip == relative) {
+            return false;
         }
         if let Some(reason) = self.matchers.excluded(relative) {
             self.notes().excluded.push(Excluded {
@@ -165,6 +169,7 @@ pub fn scan(root: &Path, rules: &ScanRules) -> Result<ScanResult, ScanError> {
         root: Arc::new(root.to_path_buf()),
         root_dev: root_meta.dev(),
         matchers: Arc::new(Matchers::new(rules)?),
+        skip_dirs: Arc::new(rules.skip_dirs.clone()),
         notes: Arc::default(),
     };
     let mut found = BTreeMap::new();

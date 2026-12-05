@@ -81,7 +81,8 @@ pub enum CommitOutcome {
 
 enum Message {
     Put(StoredEntry),
-    Commit(Box<CommitRequest>, Sender<Result<CommitOutcome>>),
+    /// The flag keeps the transaction open after a ref conflict.
+    Commit(Box<CommitRequest>, bool, Sender<Result<CommitOutcome>>),
     Abort(Sender<Result<()>>),
 }
 
@@ -140,6 +141,11 @@ impl WriteTxn {
             .map_err(|_| StoreError::WriterGone)
     }
 
+    /// The keyed id `plaintext` would get.
+    pub fn id_of(&self, plaintext: &[u8]) -> ObjectId {
+        self.crypto.keys.id_key().id(plaintext)
+    }
+
     /// Compress and seal in the calling thread, then queue for the writer.
     /// Blocks while the queue is full.
     pub fn put(&self, kind: ObjectKind, plaintext: &[u8]) -> Result<ObjectId> {
@@ -149,9 +155,12 @@ impl WriteTxn {
     }
 
     /// Like [`WriteTxn::put`] when the caller already hashed the bytes.
-    pub fn put_with_id(&self, id: ObjectId, kind: ObjectKind, plaintext: &[u8]) -> Result<()> {
+    /// Returns the sealed (stored) length.
+    pub fn put_with_id(&self, id: ObjectId, kind: ObjectKind, plaintext: &[u8]) -> Result<usize> {
         let stored = seal_plain(&self.crypto, id, kind, plaintext)?;
-        self.put_stored(StoredEntry { id, kind, stored })
+        let len = stored.len();
+        self.put_stored(StoredEntry { id, kind, stored })?;
+        Ok(len)
     }
 
     /// Bytes already stored elsewhere (a pull or a repack). The caller has
@@ -163,9 +172,23 @@ impl WriteTxn {
     /// Seal packs, then one SQLite transaction. Returns after COMMIT.
     pub fn commit(mut self, request: CommitRequest) -> Result<CommitOutcome> {
         let (reply, answer) = bounded(1);
-        self.send(Message::Commit(Box::new(request), reply))?;
+        self.send(Message::Commit(Box::new(request), false, reply))?;
         let outcome = answer.recv().map_err(|_| StoreError::WriterGone)?;
         self.finish()?;
+        outcome
+    }
+
+    /// Like [`WriteTxn::commit`], but a ref conflict leaves the transaction
+    /// open with everything put so far: the caller can put a new snapshot
+    /// object (with the moved ref as its parent) and commit again without
+    /// putting the rest again. Any other outcome ends the transaction.
+    pub fn commit_or_retry(&mut self, request: CommitRequest) -> Result<CommitOutcome> {
+        let (reply, answer) = bounded(1);
+        self.send(Message::Commit(Box::new(request), true, reply))?;
+        let outcome = answer.recv().map_err(|_| StoreError::WriterGone)?;
+        if !matches!(outcome, Ok(CommitOutcome::RefConflict { .. })) {
+            self.finish()?;
+        }
         outcome
     }
 
@@ -224,13 +247,17 @@ impl Writer {
                         }
                     }
                 }
-                Message::Commit(request, reply) => {
+                Message::Commit(request, keep_on_conflict, reply) => {
                     let outcome = self.commit(*request);
-                    if outcome.is_err() {
+                    let conflict = matches!(outcome, Ok(CommitOutcome::RefConflict { .. }));
+                    if outcome.is_err() || (conflict && !keep_on_conflict) {
+                        // Nothing in meta.db points at these packs.
                         self.discard();
                     }
                     let _ = reply.send(outcome);
-                    return;
+                    if !(conflict && keep_on_conflict) {
+                        return;
+                    }
                 }
                 Message::Abort(reply) => {
                     self.discard();
@@ -390,9 +417,9 @@ impl Writer {
             match ref_cas(&tx, &crypto, update)? {
                 Ok(version) => new_ref_version = Some(version),
                 Err(current) => {
+                    // Everything rolls back; the sealed packs are kept for a
+                    // retry, or deleted when the transaction ends.
                     tx.rollback()?;
-                    // The sealed packs stay as orphans; gc removes them.
-                    self.sealed.clear();
                     return Ok(CommitOutcome::RefConflict { current });
                 }
             }
