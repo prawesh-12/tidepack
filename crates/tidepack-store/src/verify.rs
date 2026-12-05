@@ -258,17 +258,18 @@ pub fn verify(store: &Store, options: VerifyOptions) -> Result<VerifyReport> {
         let db = store.db();
         let mut statement = db
             .conn()
-            .prepare("SELECT hidden, version, fence, sealed FROM refs")?;
+            .prepare("SELECT hidden, version, fence, owner, sealed FROM refs")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
             ))
         })?;
         for row in rows {
-            let (hidden, version, fence, sealed) = row?;
+            let (hidden, version, fence, owner, sealed) = row?;
             report.refs += 1;
             let Ok(hidden_bytes) = <[u8; 32]>::try_from(hidden.as_slice()) else {
                 report.problems.push(Problem::TamperedRef {
@@ -283,6 +284,7 @@ pub fn verify(store: &Store, options: VerifyOptions) -> Result<VerifyReport> {
                 None,
                 version as u64,
                 fence as u64,
+                owner.as_deref(),
                 &sealed,
             ) {
                 Ok(state) => starts.push(state.snapshot),

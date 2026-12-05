@@ -253,6 +253,8 @@ impl Session<'_> {
                 machine,
                 fence,
                 expect_new_fence,
+                owner_change,
+                force,
             } => {
                 self.writable()?;
                 if machine.len() > 64 {
@@ -265,6 +267,8 @@ impl Session<'_> {
                     fence,
                     new_sealed: body,
                     expect_new_fence,
+                    owner_change: owner_change.map(Into::into),
+                    force,
                 };
                 Ok(match self.side()?.cas_ref(&request)? {
                     CasOutcome::Ok { version, fence } => {
@@ -273,6 +277,12 @@ impl Session<'_> {
                     CasOutcome::Conflict { current } => (
                         Reply::CasConflict {
                             current: current.as_ref().map(RemoteRefJson::from),
+                        },
+                        Vec::new(),
+                    ),
+                    CasOutcome::Fenced { current } => (
+                        Reply::CasFenced {
+                            current: RemoteRefJson::from(&current),
                         },
                         Vec::new(),
                     ),

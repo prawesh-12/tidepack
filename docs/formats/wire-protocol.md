@@ -49,7 +49,7 @@ Each request and reply is one JSON object with a type field `t`. Unknown fields 
 | `get_ranges` | `pack_id`, `ranges: [[offset, len], …]` | — | `ok`, body: the ranges, concatenated |
 | `read_ref` | `hidden` | — | `ok { ref? }` (absent: no such ref) |
 | `list_refs` | — | — | `ok { refs: [...] }` |
-| `cas_ref` | `hidden`, `expect_version?`, `machine`, `fence`, `expect_new_fence` | the new sealed record | `cas_ok { version, fence }` / `cas_conflict { current? }` |
+| `cas_ref` | `hidden`, `expect_version?`, `machine`, `fence`, `expect_new_fence`, `owner_change?`, `force?` | the new sealed record | `cas_ok { version, fence }` / `cas_conflict { current? }` / `cas_fenced { current }` |
 | `lease_acquire` / `lease_renew` / `lease_release` | `ttl_ms` / `lease_id`, `ttl_ms` / `lease_id` | — | `lease { lease_id, expires_ms }` / `lease { … }` / `ok` |
 | `bye` | — | — | (the connection closes) |
 
@@ -84,6 +84,8 @@ Everything a remote sends back is bounded, so a hostile remote can't make a clie
 | A sealed footer | 16 MiB |
 | A key file, the sealed config, a sealed ref record | 64 KiB |
 | An upload lease | 1 ms to 24 hours |
+| An ownership lease (`claim`, `renew`) | 1 ms to 90 days; the default is 7 days |
+| A machine id in `cas_ref` | 1 to 64 bytes |
 
 ## Frames
 
@@ -156,7 +158,23 @@ A remote checks only what needs no key.
 
 A pack that fails a check is deleted from `tmp/`; nothing about it is kept. A pack becomes listed only once it is durable.
 
-**`cas_ref`**, in one `BEGIN IMMEDIATE` transaction: read the ref; if `expect_version` is absent the ref must not exist (the result is version 1, fence 0), otherwise it must be at `expect_version` (the result is that version + 1, with its fence unchanged). If the resulting fence differs from `expect_new_fence`, or the version doesn't match, the answer is `cas_conflict` with the current ref and nothing changes. Otherwise the numbers and the new sealed record are stored. Only ownership changes a fence ([ADR 0011](../adr/0011-refs-cas-ownership-fencing.md)), and that isn't built yet: today every fence stays 0.
+**`cas_ref`**, in one `BEGIN IMMEDIATE` transaction, with fencing ([ADR 0011](../adr/0011-refs-cas-ownership-fencing.md)). `owner_change` is `{"kind":"release"}`, `{"kind":"claim","lease_ms":…}` or `{"kind":"renew","lease_ms":…}`; `force` is sent only when true. The rules, in order:
+
+```text
+cur = the ref's row (may be absent)
+1. expect_version differs from cur.version (absent counts as none)        → cas_conflict { cur }
+2. cur exists and the request's fence < cur.fence                          → cas_fenced { cur }
+3. a claim, cur.owner is another machine whose lease is live, and no force → cas_conflict { cur }
+4. version = cur.version + 1 (or 1); the owner change sets the rest:
+     none    → owner, fence and lease unchanged
+     release → owner none, fence + 1, no lease
+     claim   → owner = the requesting machine, fence + 1, lease = now + lease_ms
+     renew   → only if cur.owner is the requesting machine (else cas_conflict): lease = now + lease_ms
+5. the resulting fence differs from expect_new_fence                       → cas_conflict { cur }
+6. store the numbers and the client's sealed record                       → cas_ok { version, fence }
+```
+
+A refused request changes nothing. "Live" and "now" are the serving machine's clock only; a client never compares its own clock with a lease. A release bumps the fence too, so a machine that handed a ref off holds a fence below the ref's and is fenced off even before anyone claims it.
 
 **`init_repo`** creates the store only if there is none: built in a staging folder and renamed into place. Key files are create-only, and their names must match their contents.
 
@@ -165,10 +183,10 @@ A pack that fails a check is deleted from `tmp/`; nothing about it is kept. A pa
 ### Every ref read from a remote
 
 1. The sealed record must open with the record key, for this repository and this hidden name. Otherwise: **tampered**.
-2. Its `name` must be the ref asked for, and its `version` and `fence` must equal the plaintext numbers. Otherwise: **tampered**.
+2. Its `name` must be the ref asked for, its `version` and `fence` must equal the plaintext numbers, and its `owner` must equal the plaintext owner. Otherwise: **tampered**.
 3. Compared with this machine's `remote_refs` row for that remote and ref: a lower `version` (or the ref gone) is **rolled back**; the same `version` with a different snapshot is **tampered**. Either is refused, naming what was expected and what was found.
 
-`remote_refs` never moves backwards: a lower version than the one recorded is ignored.
+`remote_refs` never moves backwards: a lower version than the one recorded is ignored. Its `fence` column is not the ref's fence but the one this machine **holds** there: set when it claims the ref, 0 if it never did. A remote showing a fence below the held one is **tampered**.
 
 What this can't catch: a remote showing two clients two different histories that are each consistent. Each client still never goes backwards ([security](../security.md)).
 
@@ -189,6 +207,7 @@ hello (an empty remote gets init_repo with the sealed config and this store's ke
 upload lease (1 hour, renewed after 20 minutes, released at the end, also after a failure)
 refresh the index; read the remote ref R, with the checks above
 R = the local head: up to date
+R's fence above the fence this machine holds: fenced (below)
 R not an ancestor of the local head (by first parents, at most 100,000): stop, "pull first"
 new snapshots = local head back to R, or to a snapshot the remote holds already
 trees-first walk from their root and session trees, against the client's index:
@@ -199,9 +218,18 @@ data packs: per local pack holding missing chunks,
     up to 4 uploads at once; on a failure no new one starts, and those in flight finish first
 tree packs: missing trees, each after its missing children, then the new snapshots oldest first,
     copied into new packs and sent one at a time, each after the one before landed
-cas_ref(expect R's version, a new sealed record: version + 1, same fence and owner)
-    ok: record it in remote_refs   conflict: stop, "someone pushed meanwhile"
+cas_ref(expect R's version, the held fence, a new sealed record: version + 1, same fence and owner;
+        renew with the record's lease_ms when this machine owns R)
+    ok: record it in remote_refs   conflict: stop, "someone pushed meanwhile"   fenced: below
 ```
+
+**Fenced:** the ref was handed off since this machine last held it. The push changes nothing on the ref and keeps the local head instead:
+
+- If the head is the remote head this machine last saw (or before it), the remote already has it: nothing more is sent.
+- Otherwise the head goes to a side ref on the remote: this machine's active side ref (below) if the remote's copy of it is on the head's line, else the first `<ref>@<machine>-<n>` free both here and on the remote. It is pushed like any ref, and a side ref has no owner or fence.
+- Locally, the side ref holds the head too and becomes the active one, and the local ref takes the remote's owner and fence, so later snapshots here go to the side ref.
+
+The command reports both names and exits 3. Nothing is merged.
 
 **Closure:** because data lands before trees, and a tree pack is sent only after every pack before it landed, a remote never holds a tree whose children it lacks. That is what lets the walk skip everything under a tree the remote has. Local tree packs are never sent whole: one can hold a tree whose child sits in an older pack the remote lacks.
 
@@ -211,7 +239,7 @@ cas_ref(expect R's version, a new sealed record: version + 1, same fence and own
 
 ```text
 hello (the remote must hold this repository); refresh the index; read the remote ref R, with the checks above
-R in the local store and an ancestor of the local head: up to date
+R in the local store and an ancestor of the local head: up to date (the local ref takes R's owner and fence if they differ)
 fetch R's snapshots back to one the local store has (first parents, at most 100,000)
 trees-first walk on the remote's trees: fetch trees the local store lacks, level by level;
     then the chunks they name that the local store lacks
@@ -220,11 +248,34 @@ fetching: ranges grouped by pack and sorted by offset, at most 1,024 ranges and 
 one write transaction: every object (each checked first), the snapshot rows, then the ref:
     no local ref: create it at R
     the local head is R's ancestor, or is the remote head this machine last saw: move it to R
-    otherwise: keep the local head under the side ref <ref>@<machine>-<n>, then move the ref to R
+    otherwise: keep the local head under the side ref <ref>@<machine>-<n> (or under this machine's
+        active side ref, if that already holds it), then move the ref to R
+    the local ref takes R's owner and fence
 record R in remote_refs
 ```
 
 Pull never discards a local snapshot and never stores a byte it hasn't checked against its keyed id.
+
+## Ownership
+
+A ref (never a side ref) can have an owner: the one machine whose snapshots and pushes move it. Every change of owner bumps the ref's **fence**, which only goes up and belongs to one ref on one remote.
+
+- **Claim** (`tidepack take`): `cas_ref` with the ref's own fence and `claim` (default lease 7 days). It succeeds if nobody owns the ref, its lease ran out, it is this machine's already, or with `force`. On success this machine holds the new fence, its local copy of the ref takes the new owner, and its active side ref is forgotten. Refused against a live owner, the command names the owner and when the lease runs out.
+- **Release** (a handoff): `cas_ref` with the held fence and `release`. Nobody owns the ref afterwards, and the fence is one higher than anything held.
+- **Renew:** every push by the owner that moves the ref renews its lease.
+- **Listing** (`tidepack refs <remote>`): `list_refs`, with every record opened and checked as above; refs it shows are sorted by name and appear once.
+
+### Snapshots of a ref owned elsewhere
+
+Before committing a snapshot, the engine reads the local ref:
+
+| The local ref | The snapshot goes to |
+|---|---|
+| fence 0 (never handed off) | the ref |
+| owned by this machine | the ref |
+| owned by another machine, or no owner with a fence above 0 (handed off, not claimed yet) | this machine's **active side ref**, started from the ref's head when there is none, with a warning naming the owner |
+
+The active side ref is kept in the `meta` row `active_side_ref:<ref>`, so repeated snapshots (an agent's hook firing on every turn) go to one side ref, not a new one each time. A store that is also some other machine's remote shares its `refs` table with `serve`, so a claim from that other machine is seen by the next local snapshot at once.
 
 ## Index catch-up
 

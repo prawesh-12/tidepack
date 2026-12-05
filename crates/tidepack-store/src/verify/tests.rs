@@ -100,6 +100,7 @@ impl Fixture {
                 name: RefName::parse(branch).unwrap(),
                 expect_version: expect,
                 new_snapshot: id,
+                ownership: None,
             }),
             ..CommitRequest::default()
         })
@@ -237,16 +238,32 @@ fn verify_detects_tampered_ref() {
     let fixture = Fixture::new();
     fixture.snap(b"one", None, 1_000, "main", None);
     let conn = fixture.raw();
-    // A ref row whose numbers no longer match its sealed record: a rollback.
-    conn.execute("UPDATE refs SET version = version + 1", [])
-        .unwrap();
-    let report = fixture.verify(false);
-    assert!(!report.is_ok());
-    assert!(
-        matches!(&report.problems[..], [Problem::TamperedRef { reason, .. }] if reason.contains("numbers")),
-        "{:?}",
-        report.problems
-    );
+    // A ref row whose numbers no longer match its sealed record (a
+    // rollback), or that names an owner the record doesn't (a machine
+    // given renewals it was never granted).
+    for (change, undo, expect) in [
+        (
+            "UPDATE refs SET version = version + 1",
+            "UPDATE refs SET version = version - 1",
+            "numbers",
+        ),
+        (
+            "UPDATE refs SET owner = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'",
+            "UPDATE refs SET owner = NULL",
+            "owner",
+        ),
+    ] {
+        conn.execute(change, []).unwrap();
+        let report = fixture.verify(false);
+        assert!(!report.is_ok(), "{expect}");
+        assert!(
+            matches!(&report.problems[..], [Problem::TamperedRef { reason, .. }] if reason.contains(expect)),
+            "{expect}: {:?}",
+            report.problems
+        );
+        conn.execute(undo, []).unwrap();
+        assert!(fixture.verify(false).is_ok(), "{expect}: undone");
+    }
 }
 
 #[test]

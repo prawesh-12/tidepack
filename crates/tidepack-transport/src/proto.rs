@@ -7,7 +7,7 @@ use std::fmt;
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use tidepack_store::storage::{MAX_IDS, MAX_SMALL_BLOB};
-use tidepack_store::{HiddenRef, PackId, PackInfo, RemoteRef, StoreError};
+use tidepack_store::{HiddenRef, OwnerChange, PackId, PackInfo, RemoteRef, StoreError};
 
 use crate::error::{Result, SyncError};
 
@@ -59,6 +59,10 @@ pub enum Request {
         machine: String,
         fence: u64,
         expect_new_fence: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_change: Option<OwnerChangeJson>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        force: bool,
     },
     LeaseAcquire {
         ttl_ms: u64,
@@ -94,6 +98,10 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         current: Option<RemoteRefJson>,
     },
+    /// The request's fence is below the ref's.
+    CasFenced {
+        current: RemoteRefJson,
+    },
     Lease {
         lease_id: String,
         expires_ms: u64,
@@ -102,6 +110,39 @@ pub enum Reply {
         code: ErrorCode,
         message: String,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+/// An owner change on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OwnerChangeJson {
+    Release,
+    Claim { lease_ms: u64 },
+    Renew { lease_ms: u64 },
+}
+
+impl From<OwnerChange> for OwnerChangeJson {
+    fn from(change: OwnerChange) -> Self {
+        match change {
+            OwnerChange::Release => Self::Release,
+            OwnerChange::Claim { lease_ms } => Self::Claim { lease_ms },
+            OwnerChange::Renew { lease_ms } => Self::Renew { lease_ms },
+        }
+    }
+}
+
+impl From<OwnerChangeJson> for OwnerChange {
+    fn from(change: OwnerChangeJson) -> Self {
+        match change {
+            OwnerChangeJson::Release => Self::Release,
+            OwnerChangeJson::Claim { lease_ms } => Self::Claim { lease_ms },
+            OwnerChangeJson::Renew { lease_ms } => Self::Renew { lease_ms },
+        }
+    }
 }
 
 /// The fields of an `ok` reply; each request fills the ones it needs.

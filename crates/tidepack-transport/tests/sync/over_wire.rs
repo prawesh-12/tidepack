@@ -6,6 +6,8 @@ fn world() -> World {
     World::over(Transport::Wire)
 }
 
+#[path = "ownership.rs"]
+mod ownership;
 #[path = "pull.rs"]
 mod pull;
 #[path = "push.rs"]

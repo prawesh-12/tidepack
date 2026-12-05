@@ -17,7 +17,9 @@ use crate::error::{Result, StoreError};
 use crate::failpoint::failpoint;
 use crate::lock::StoreLock;
 use crate::pack::{PACK_TARGET, PackEntry, PackId, PackReader, PackWriter, SealedPack, seal_plain};
-use crate::refs::{DEFAULT_LEASE_MS, RefState, hidden_ref_name, open_ref_record, seal_ref_record};
+use crate::refs::{
+    DEFAULT_LEASE_MS, Ownership, RefState, hidden_ref_name, open_ref_record, seal_ref_record,
+};
 use crate::store::now_ms;
 
 /// At most this many objects wait between producers and the writer. One
@@ -57,6 +59,23 @@ pub struct RefUpdate {
     /// `None`: the ref must not exist yet. `Some(v)`: it must be at version `v`.
     pub expect_version: Option<u64>,
     pub new_snapshot: ObjectId,
+    /// New owner and fence (a claim, a release, or a mirror of a remote's);
+    /// `None` keeps the ref's.
+    pub ownership: Option<Ownership>,
+}
+
+/// A change to the `meta` rows a commit may make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaChange {
+    /// Remember (or, with `None`, forget) the side ref this machine's
+    /// snapshots of `of` go to while another machine owns it.
+    ActiveSideRef { of: RefName, side: Option<RefName> },
+}
+
+impl MetaChange {
+    pub(crate) fn key(of: &RefName) -> String {
+        format!("active_side_ref:{}", of.as_str())
+    }
 }
 
 /// Everything recorded by one commit, in one SQLite transaction.
@@ -73,6 +92,8 @@ pub struct CommitRequest {
     /// More refs moved in the same transaction, after `ref_update`. A
     /// conflict on any of them records nothing.
     pub extra_ref_updates: Vec<RefUpdate>,
+    /// `meta` rows to change, after the refs.
+    pub meta: Vec<MetaChange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +463,23 @@ impl Writer {
             }
         }
 
+        for change in &request.meta {
+            match change {
+                MetaChange::ActiveSideRef {
+                    of,
+                    side: Some(side),
+                } => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                        params![MetaChange::key(of), side.as_str().as_bytes()],
+                    )?;
+                }
+                MetaChange::ActiveSideRef { of, side: None } => {
+                    tx.execute("DELETE FROM meta WHERE key = ?1", [MetaChange::key(of)])?;
+                }
+            }
+        }
+
         // 7. Stat cache rows and the checkout row.
         {
             let mut stat_row = tx.prepare_cached(
@@ -502,60 +540,104 @@ fn ref_cas(
     let hidden = hidden_ref_name(&crypto.keys, &update.name);
     let current = tx
         .query_row(
-            "SELECT version, fence, sealed FROM refs WHERE hidden = ?1",
+            "SELECT version, fence, owner, sealed FROM refs WHERE hidden = ?1",
             [hidden.as_slice()],
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
                 ))
             },
         )
         .optional()?
-        .map(|(version, fence, sealed)| {
+        .map(|(version, fence, owner, sealed)| {
             open_ref_record(
                 crypto,
                 &hidden,
                 Some(&update.name),
                 version as u64,
                 fence as u64,
+                owner.as_deref(),
                 &sealed,
             )
         })
         .transpose()?;
 
+    let ownership = update.ownership.clone();
+    let lease_expires = |ownership: &Ownership| {
+        ownership
+            .owner
+            .is_some()
+            .then(|| now_ms().saturating_add(ownership.lease_ms) as i64)
+    };
     match (update.expect_version, current) {
         (None, None) => {
-            let state = RefState {
-                name: update.name.clone(),
-                snapshot: update.new_snapshot,
-                version: 1,
+            let ownership = ownership.unwrap_or(Ownership {
                 fence: 0,
                 owner: None,
                 owner_name: None,
                 lease_ms: DEFAULT_LEASE_MS,
+            });
+            let state = RefState {
+                name: update.name.clone(),
+                snapshot: update.new_snapshot,
+                version: 1,
+                fence: ownership.fence,
+                owner: ownership.owner.clone(),
+                owner_name: ownership.owner_name.clone(),
+                lease_ms: ownership.lease_ms,
             };
             tx.execute(
-                "INSERT INTO refs(hidden, version, owner, fence, sealed) VALUES (?1, 1, NULL, 0, ?2)",
-                params![hidden.as_slice(), seal_ref_record(crypto, &state)?],
+                "INSERT INTO refs(hidden, version, owner, fence, lease_expires_ms, sealed)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5)",
+                params![
+                    hidden.as_slice(),
+                    ownership.owner,
+                    ownership.fence as i64,
+                    lease_expires(&ownership),
+                    seal_ref_record(crypto, &state)?
+                ],
             )?;
             Ok(Ok(1))
         }
         (Some(expected), Some(current)) if current.version == expected => {
-            let state = RefState {
+            let mut state = RefState {
                 snapshot: update.new_snapshot,
                 version: expected + 1,
                 ..current
             };
-            let changed = tx.execute(
-                "UPDATE refs SET version = version + 1, sealed = ?3 WHERE hidden = ?1 AND version = ?2",
-                params![
-                    hidden.as_slice(),
-                    expected as i64,
-                    seal_ref_record(crypto, &state)?
-                ],
-            )?;
+            let changed = match &ownership {
+                None => tx.execute(
+                    "UPDATE refs SET version = version + 1, sealed = ?3
+                     WHERE hidden = ?1 AND version = ?2",
+                    params![
+                        hidden.as_slice(),
+                        expected as i64,
+                        seal_ref_record(crypto, &state)?
+                    ],
+                )?,
+                Some(ownership) => {
+                    state.fence = ownership.fence;
+                    state.owner = ownership.owner.clone();
+                    state.owner_name = ownership.owner_name.clone();
+                    state.lease_ms = ownership.lease_ms;
+                    tx.execute(
+                        "UPDATE refs SET version = version + 1, owner = ?3, fence = ?4,
+                           lease_expires_ms = ?5, sealed = ?6
+                         WHERE hidden = ?1 AND version = ?2",
+                        params![
+                            hidden.as_slice(),
+                            expected as i64,
+                            ownership.owner,
+                            ownership.fence as i64,
+                            lease_expires(ownership),
+                            seal_ref_record(crypto, &state)?
+                        ],
+                    )?
+                }
+            };
             if changed == 1 {
                 Ok(Ok(state.version))
             } else {

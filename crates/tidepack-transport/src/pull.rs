@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use tidepack_core::{Decode, Entry, ObjectId, ObjectKind, RefName, Snapshot, Tree};
 use tidepack_store::storage::{MAX_RANGE_BYTES, MAX_RANGES};
 use tidepack_store::{
-    CommitOutcome, CommitRequest, PackId, PackInfo, RefUpdate, SnapshotRow, Store, StoredEntry,
-    open_verified,
+    CommitOutcome, CommitRequest, PackId, PackInfo, RefState, RefUpdate, SnapshotRow, Store,
+    StoredEntry, open_verified,
 };
 
 use crate::SyncTarget;
@@ -72,6 +72,10 @@ pub async fn pull(
         && have_wanted
         && is_ancestor(store, wanted, local.snapshot)?
     {
+        // Nothing to fetch, but a handoff may have changed the owner.
+        if local.ownership() != state.ownership() {
+            mirror_owner(store, local, &state)?;
+        }
         record_seen(store, target.remote_name, name, &state)?;
         return Ok(report);
     }
@@ -178,6 +182,7 @@ pub async fn pull(
                 name: name.clone(),
                 expect_version: None,
                 new_snapshot: wanted,
+                ownership: Some(state.ownership()),
             },
             Vec::new(),
             PullOutcome::Created,
@@ -193,6 +198,7 @@ pub async fn pull(
                 name: name.clone(),
                 expect_version: Some(local.version),
                 new_snapshot: wanted,
+                ownership: Some(state.ownership()),
             };
             if behind {
                 (
@@ -202,12 +208,23 @@ pub async fn pull(
                         from: local.snapshot,
                     },
                 )
+            } else if let Some(active) = holding_side_ref(store, name, local.snapshot)? {
+                // A fenced push already keeps this line under a side ref.
+                (
+                    update,
+                    Vec::new(),
+                    PullOutcome::Diverged {
+                        side_ref: active,
+                        local: local.snapshot,
+                    },
+                )
             } else {
-                let side_ref = free_side_ref(store, name, target.machine_name)?;
+                let side_ref = store.free_side_ref(name, target.machine_name, |_| Ok(false))?;
                 let keep = RefUpdate {
                     name: side_ref.clone(),
                     expect_version: None,
                     new_snapshot: local.snapshot,
+                    ownership: None,
                 };
                 (
                     update,
@@ -263,15 +280,36 @@ fn absent(store: &Store, ids: impl IntoIterator<Item = ObjectId>) -> Result<Vec<
         .collect())
 }
 
-/// `<ref>@<machine>-<n>` with the smallest `n` not taken.
-fn free_side_ref(store: &Store, name: &RefName, machine_name: &str) -> Result<RefName> {
-    for n in 1..=u32::MAX {
-        let side = name.side(machine_name, n);
-        if store.db().read_ref(&side, store.crypto())?.is_none() {
-            return Ok(side);
-        }
+/// This machine's active side ref for `name`, if it already holds
+/// `snapshot` or a later snapshot of the same line.
+fn holding_side_ref(store: &Store, name: &RefName, snapshot: ObjectId) -> Result<Option<RefName>> {
+    let Some(active) = store.active_side_ref(name)? else {
+        return Ok(None);
+    };
+    let state = store.db().read_ref(&active, store.crypto())?;
+    match state {
+        Some(state) if is_ancestor(store, snapshot, state.snapshot)? => Ok(Some(active)),
+        _ => Ok(None),
     }
-    Err(SyncError::corrupt("no free side ref name"))
+}
+
+/// Give the local ref the remote's owner and fence; its snapshot stays.
+fn mirror_owner(store: &Store, local: &RefState, remote: &RefState) -> Result<()> {
+    let outcome = store.begin_write()?.commit(CommitRequest {
+        ref_update: Some(RefUpdate {
+            name: local.name.clone(),
+            expect_version: Some(local.version),
+            new_snapshot: local.snapshot,
+            ownership: Some(remote.ownership()),
+        }),
+        ..CommitRequest::default()
+    })?;
+    match outcome {
+        CommitOutcome::Committed { .. } => Ok(()),
+        CommitOutcome::RefConflict { .. } => Err(SyncError::Conflict {
+            name: local.name.to_string(),
+        }),
+    }
 }
 
 /// Fetches objects by the client's index of the remote and checks each

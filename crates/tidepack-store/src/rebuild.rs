@@ -229,6 +229,7 @@ pub fn rebuild_index(
                 None,
                 old_ref.version as u64,
                 old_ref.fence as u64,
+                old_ref.owner.as_deref(),
                 &old_ref.sealed,
             )
             .is_ok()

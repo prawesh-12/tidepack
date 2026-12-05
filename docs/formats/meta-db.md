@@ -148,10 +148,12 @@ Notes:
 - Ids, pack ids and paths are BLOBs. Paths are raw bytes and may be invalid UTF-8.
 - `pack_offset`, not `offset`: `OFFSET` is an SQL keyword.
 - `stored_len` is the padded on-disk length; compression and raw length live inside each sealed object.
-- `refs.hidden` is `BLAKE3-keyed(name_key, ref name)`; the real name and the snapshot are only inside `sealed`, a ref record (record type 1, see [encryption](encryption.md)) whose associated data binds it to its hidden name. A reader rejects a record whose name, version or fence disagree with its row.
+- `refs.hidden` is `BLAKE3-keyed(name_key, ref name)`; the real name and the snapshot are only inside `sealed`, a ref record (record type 1, see [encryption](encryption.md)) whose associated data binds it to its hidden name. A reader rejects a record whose name, version, fence or owner disagree with its row.
 - `stat_cache.chunks` is the chunk ids concatenated, 32 bytes each; `cached_at_ns` is when the scan that wrote the row *started*.
 - `snapshots.log_parent` equals `first_parent` until gc forgets snapshots; history walks follow it.
 - `packs.indexed` is 1 for packs this store wrote, 0 for packs received while serving as a remote. Opening the store with the key indexes the latter first ([index catch-up](wire-protocol.md#index-catch-up)).
+- `refs.owner`, `refs.fence` and `refs.lease_expires_ms` are the ownership numbers ([ownership](wire-protocol.md#ownership)). `owner` and `fence` are also inside the sealed record. `lease_expires_ms` is set by the clock of the machine that writes the row; only `serve` decides by it.
+- `remote_refs.fence` is the fence this machine **holds** for that ref on that remote (set when it claims the ref, 0 if it never did), not the ref's own fence.
 - `remote_packs` and `remote_index` are this machine's index of each remote, built from footers only it can open; `remote_index` keeps one location per object. `remote_refs` is the newest ref state seen on each remote and never moves to a lower version ([sync protocol](wire-protocol.md)).
 
 ### `meta` rows
@@ -164,6 +166,7 @@ Notes:
 | `created_at_ms` | integer, Unix milliseconds |
 | `created_by_version` | text, e.g. `tidepack 0.1.0` |
 | `remote_gc_ms:<remote>` | integer, time of the last successful gc of that remote |
+| `active_side_ref:<ref>` | text, the side ref this machine's snapshots of `<ref>` go to while another machine owns it ([ownership](wire-protocol.md#ownership)); removed when this machine claims `<ref>` |
 
 The chunk parameters are read back from the store on every open, so a newer Tidepack with other defaults never moves cut points in an existing repository.
 

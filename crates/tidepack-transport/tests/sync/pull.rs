@@ -134,19 +134,21 @@ async fn pull_rejects_tampered_object() {
 struct Row {
     version: i64,
     fence: i64,
+    owner: Option<String>,
     sealed: Vec<u8>,
 }
 
 fn read_row(world: &World, hidden: &[u8]) -> Row {
     let conn = rusqlite::Connection::open(world.remote_dirs().meta_db()).unwrap();
     conn.query_row(
-        "SELECT version, fence, sealed FROM refs WHERE hidden = ?1",
+        "SELECT version, fence, owner, sealed FROM refs WHERE hidden = ?1",
         [hidden],
         |row| {
             Ok(Row {
                 version: row.get(0)?,
                 fence: row.get(1)?,
-                sealed: row.get(2)?,
+                owner: row.get(2)?,
+                sealed: row.get(3)?,
             })
         },
     )
@@ -156,8 +158,8 @@ fn read_row(world: &World, hidden: &[u8]) -> Row {
 fn write_row(world: &World, hidden: &[u8], row: &Row) {
     let conn = rusqlite::Connection::open(world.remote_dirs().meta_db()).unwrap();
     conn.execute(
-        "UPDATE refs SET version = ?2, fence = ?3, sealed = ?4 WHERE hidden = ?1",
-        rusqlite::params![hidden, row.version, row.fence, row.sealed],
+        "UPDATE refs SET version = ?2, fence = ?3, owner = ?4, sealed = ?5 WHERE hidden = ?1",
+        rusqlite::params![hidden, row.version, row.fence, row.owner, row.sealed],
     )
     .unwrap();
 }
@@ -219,10 +221,17 @@ async fn ref_check_table() {
         version: 3,
         ..v2.clone()
     };
+    // The remote shows an owner the sealed record doesn't name, so that
+    // machine's renewals would pass.
+    let owner_added = Row {
+        owner: Some("ee".repeat(16)),
+        ..v2.clone()
+    };
     for (name, row, rolled_back) in [
         ("remote_rollback_detected", v1, true),
         ("remote_swap_detected", swapped, false),
         ("sealed_numbers_mismatch_detected", renumbered, false),
+        ("owner_mismatch_detected", owner_added, false),
         ("record_moved_to_other_name_detected", other_row, false),
     ] {
         write_row(&world, &hidden_main, &row);

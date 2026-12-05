@@ -487,6 +487,8 @@ impl Remote for Recorder {
                 machine: request.machine.clone(),
                 fence: request.fence,
                 expect_new_fence: request.expect_new_fence,
+                owner_change: request.owner_change.map(Into::into),
+                force: request.force,
             },
             request.new_sealed.clone(),
         );

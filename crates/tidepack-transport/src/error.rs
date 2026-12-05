@@ -57,6 +57,28 @@ pub enum SyncError {
         local: ObjectId,
         remote: ObjectId,
     },
+    /// The ref was handed off since this machine last held it: its fence
+    /// is below the ref's. A push saved its snapshot under `side_ref`.
+    #[error(
+        "{name} was handed off{}; {}",
+        owner_phrase(owner_name),
+        fenced_phrase(side_ref)
+    )]
+    Fenced {
+        name: String,
+        owner_name: Option<String>,
+        side_ref: Option<String>,
+    },
+    /// A claim against an owner whose lease hasn't run out.
+    /// `until_ms` is by the remote's clock.
+    #[error("{name} is owned by {}, whose lease has not run out", owner_name.as_deref().unwrap_or("another machine"))]
+    OwnedElsewhere {
+        name: String,
+        owner_name: Option<String>,
+        until_ms: Option<u64>,
+    },
+    #[error("{name} is a side ref, and side refs never have an owner")]
+    SideRefOwner { name: String },
     /// The ref moved while this sync ran.
     #[error("ref {name} moved while syncing")]
     Conflict { name: String },
@@ -72,6 +94,25 @@ pub enum SyncError {
     Store(#[from] StoreError),
     #[error("background task failed: {0}")]
     Task(String),
+}
+
+fn owner_phrase(owner_name: &Option<String>) -> String {
+    owner_name
+        .as_deref()
+        .map_or_else(String::new, |owner| format!(" to {owner}"))
+}
+
+fn fenced_phrase(side_ref: &Option<String>) -> String {
+    match side_ref {
+        Some(side) => format!("this machine's snapshot was saved there as {side}"),
+        None => "this machine no longer holds it".to_owned(),
+    }
+}
+
+/// A machine name from a sealed record, made safe to print: another key
+/// holder chose it, so it may hold terminal control characters.
+pub(crate) fn printable(name: Option<String>) -> Option<String> {
+    name.map(|name| name.chars().filter(|c| !c.is_control()).collect())
 }
 
 impl SyncError {

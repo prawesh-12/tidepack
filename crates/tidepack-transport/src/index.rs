@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use tidepack_core::RefName;
 use tidepack_store::storage::LIST_PAGE;
 use tidepack_store::{
-    HiddenRef, IndexedPack, PackId, PackInfo, RefState, RemoteRef, SeenRef, Store, StoreError,
+    HiddenRef, IndexedPack, PackId, PackInfo, RefState, RemoteRef, Store, StoreError,
     hidden_ref_name, open_ref_record, open_remote_footer,
 };
 
@@ -185,6 +185,7 @@ pub fn check_remote_ref(
         Some(name),
         found.version,
         found.fence,
+        found.owner.as_deref(),
         &found.sealed,
     )
     .map_err(|error| SyncError::RemoteTampered {
@@ -224,15 +225,7 @@ pub fn record_seen(
     name: &RefName,
     state: &RefState,
 ) -> Result<()> {
-    store.record_remote_ref(
-        remote_name,
-        name,
-        SeenRef {
-            snapshot: state.snapshot,
-            version: state.version,
-            fence: state.fence,
-        },
-    )?;
+    store.record_remote_ref(remote_name, name, state.snapshot, state.version)?;
     Ok(())
 }
 

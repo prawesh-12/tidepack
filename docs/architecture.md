@@ -39,7 +39,7 @@ The code is a Cargo workspace:
 | `tidepack-scan` | Walking the folder, ignore rules, the stat cache, the secret scan |
 | `tidepack-engine` | Building snapshots from scan + chunk + store; reading trees back |
 | `tidepack-restore` | Diff, minimal restore, forks |
-| `tidepack-transport` | The sync protocol (push, pull, the client's index of a remote), frames, `serve`, the pipelined stream client, and `file://`, `ssh://` and `s3://` remotes |
+| `tidepack-transport` | The sync protocol (push, pull, the client's index of a remote), ownership (claim, release, fencing, side refs), frames, `serve`, the pipelined stream client, and `file://`, `ssh://` and `s3://` remotes |
 | `tidepack-agents` | Session adapters for Claude Code and Codex |
 | `tidepack-cli` | The `tidepack` command |
 | `tidepack-testkit` | Test helpers only: random trees, tree comparison, fixtures |
@@ -201,7 +201,7 @@ sequenceDiagram
     Ref-->>Dev: ok
 ```
 
-Every ref has a version (for compare-and-swap) and a fencing token (a number that only goes up). A machine that no longer owns the workspace can't overwrite it; its work is kept under a side ref instead. Nothing is merged silently ([ADR 0011](adr/0011-refs-cas-ownership-fencing.md)).
+Every ref has a version (for compare-and-swap) and a fencing token (a number that only goes up). A machine that no longer owns the workspace can't overwrite it; its work is kept under a side ref instead, and so are its local snapshots once it knows another machine owns the ref. Lease expiry is decided by the remote's clock only. Nothing is merged silently ([ADR 0011](adr/0011-refs-cas-ownership-fencing.md)).
 
 ## Agent sessions
 Adapters find an agent's session files for the workspace, store them in the snapshot, and on another machine place them where the agent expects, rewriting only the recorded working-folder fields. Tidepack never edits the agent's own databases ([ADR 0013](adr/0013-agent-sessions-copy-and-rewrite-cwd.md)).

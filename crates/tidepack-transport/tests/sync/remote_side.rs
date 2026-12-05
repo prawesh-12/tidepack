@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{
-    CasOutcome, CasRequest, HiddenRef, KeyFile, PackId, RefState, seal_ref_record,
+    CasOutcome, CasRequest, HiddenRef, KeyFile, OwnerChange, PackId, RefState, seal_ref_record,
 };
 use tidepack_transport::proto::ErrorCode;
 use tidepack_transport::{Remote, SyncError, push};
@@ -129,75 +129,132 @@ fn sealed(world: &World, version: u64, fence: u64) -> Vec<u8> {
     .unwrap()
 }
 
+/// What one compare-and-swap should do.
+#[derive(Debug)]
+enum Expect {
+    /// Accepted, with the row's new version, fence and owner.
+    Ok(u64, u64, Option<&'static str>),
+    Conflict,
+    Fenced,
+    /// Refused as over a limit.
+    Limit,
+}
+
+type CasRow = (
+    &'static str,
+    &'static str,
+    Option<u64>,
+    u64,
+    u64,
+    Option<OwnerChange>,
+    bool,
+    Expect,
+);
+
+/// The remote compare-and-swap, rule by rule, as one sequence of
+/// requests from two machines. A refused request leaves the row as it was.
 #[tokio::test]
-async fn cas_ref_rules() {
+async fn cas_table() {
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const MINUTE: u64 = 60_000;
     let world = super::world();
     let remote = empty_remote(&world).await;
     let hidden = HiddenRef(tidepack_store::hidden_ref_name(
         &world.a.store().crypto().keys,
         &main_ref(),
     ));
-    let cas = |expect_version, new_sealed, expect_new_fence| CasRequest {
-        hidden,
-        expect_version,
-        machine: "cd".repeat(16),
-        fence: 0,
-        new_sealed,
-        expect_new_fence,
-    };
-
-    // cas_ref_creates
-    let first = sealed(&world, 1, 0);
-    assert_eq!(
-        remote.cas_ref(cas(None, first.clone(), 0)).await.unwrap(),
-        CasOutcome::Ok {
-            version: 1,
-            fence: 0
+    let claim = |lease_ms| Some(OwnerChange::Claim { lease_ms });
+    let renew = |lease_ms| Some(OwnerChange::Renew { lease_ms });
+    // (row, machine, expect_version, fence sent, fence sealed, change, force, expected)
+    #[rustfmt::skip]
+    let rows: Vec<CasRow> = vec![
+        ("creates",                  A, None,     0, 0, None,                       false, Expect::Ok(1, 0, None)),
+        ("1 exists",                 A, None,     0, 0, None,                       false, Expect::Conflict),
+        ("1 stale version",          A, Some(5),  0, 0, None,                       false, Expect::Conflict),
+        ("sealed fence differs",     A, Some(1),  0, 7, None,                       false, Expect::Conflict),
+        ("5 claim unowned",          A, Some(1),  0, 1, claim(MINUTE),              false, Expect::Ok(2, 1, Some(A))),
+        ("5 renew by another",       B, Some(2),  1, 1, renew(MINUTE),              false, Expect::Conflict),
+        ("3 claim from live owner",  B, Some(2),  1, 2, claim(MINUTE),              false, Expect::Conflict),
+        ("2 fence below the ref's",  B, Some(2),  0, 1, None,                       false, Expect::Fenced),
+        ("5 renew by the owner",     A, Some(2),  1, 1, renew(2 * MINUTE),          false, Expect::Ok(3, 1, Some(A))),
+        ("owner pushes",             A, Some(3),  1, 1, None,                       false, Expect::Ok(4, 1, Some(A))),
+        ("3 forced claim",           B, Some(4),  1, 2, claim(MINUTE),              true,  Expect::Ok(5, 2, Some(B))),
+        ("2 old owner fenced",       A, Some(5),  1, 2, None,                       false, Expect::Fenced),
+        ("5 release",                B, Some(5),  2, 3, Some(OwnerChange::Release), false, Expect::Ok(6, 3, None)),
+        ("2 releaser fenced",        B, Some(6),  2, 3, None,                       false, Expect::Fenced),
+        ("5 short claim",            A, Some(6),  3, 4, claim(1),                   false, Expect::Ok(7, 4, Some(A))),
+        ("3 claim after expiry",     B, Some(7),  4, 5, claim(MINUTE),              false, Expect::Ok(8, 5, Some(B))),
+        ("lease of 0",               B, Some(8),  5, 5, renew(0),                   false, Expect::Limit),
+        ("lease over 90 days",       B, Some(8),  5, 5, renew(91 * 24 * 60 * MINUTE), false, Expect::Limit),
+    ];
+    for (name, machine, expect_version, fence, sealed_fence, owner_change, force, expected) in rows
+    {
+        if name == "3 claim after expiry" {
+            // The 1 ms lease above runs out.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-    );
-    let stored = remote.read_ref(&hidden).await.unwrap().unwrap();
-    assert_eq!(
-        (stored.version, stored.fence, &stored.sealed),
-        (1, 0, &first)
-    );
-
-    // Creating again, or expecting the wrong version: conflict, with the
-    // current state, and nothing changes.
-    for (name, expect) in [("exists", None), ("stale", Some(5))] {
-        match remote
-            .cas_ref(cas(expect, sealed(&world, 2, 0), 0))
-            .await
+        let before = remote.read_ref(&hidden).await.unwrap();
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-        {
-            CasOutcome::Conflict { current } => {
-                assert_eq!(current.as_ref(), Some(&stored), "{name}");
+            .as_millis() as u64;
+        let request = CasRequest {
+            hidden,
+            expect_version,
+            machine: machine.to_owned(),
+            fence,
+            new_sealed: sealed(&world, expect_version.map_or(1, |v| v + 1), sealed_fence),
+            expect_new_fence: sealed_fence,
+            owner_change,
+            force,
+        };
+        let outcome = remote.cas_ref(request).await;
+        let after = remote.read_ref(&hidden).await.unwrap();
+        match (expected, outcome) {
+            (
+                Expect::Ok(version, fence, owner),
+                Ok(CasOutcome::Ok {
+                    version: v,
+                    fence: f,
+                }),
+            ) => {
+                assert_eq!((v, f), (version, fence), "{name}");
+                let row = after.unwrap();
+                assert_eq!((row.version, row.fence), (version, fence), "{name}");
+                assert_eq!(row.owner.as_deref(), owner, "{name}");
+                // A lease is set by the remote's clock, from the request.
+                match owner_change {
+                    Some(OwnerChange::Claim { lease_ms } | OwnerChange::Renew { lease_ms }) => {
+                        let expires = row.lease_expires_ms.unwrap();
+                        assert!(expires >= started + lease_ms, "{name}: {expires}");
+                    }
+                    Some(OwnerChange::Release) => assert_eq!(row.lease_expires_ms, None, "{name}"),
+                    None => assert_eq!(
+                        row.lease_expires_ms,
+                        before.and_then(|before| before.lease_expires_ms),
+                        "{name}"
+                    ),
+                }
             }
-            other => panic!("{name}: {other:?}"),
+            (Expect::Conflict, Ok(CasOutcome::Conflict { current })) => {
+                assert_eq!(current, before, "{name}");
+                assert_eq!(after, before, "{name}");
+            }
+            (Expect::Fenced, Ok(CasOutcome::Fenced { current })) => {
+                assert_eq!(Some(current), before, "{name}");
+                assert_eq!(after, before, "{name}");
+            }
+            (
+                Expect::Limit,
+                Err(SyncError::Remote {
+                    code: ErrorCode::Limit,
+                    ..
+                }),
+            ) => assert_eq!(after, before, "{name}"),
+            (expected, outcome) => panic!("{name}: expected {expected:?}, got {outcome:?}"),
         }
     }
-
-    // cas_ref_rejects_fence_mismatch: the client sealed a fence the remote
-    // would not store, so the record would disagree with its row.
-    assert!(matches!(
-        remote
-            .cas_ref(cas(Some(1), sealed(&world, 2, 7), 7))
-            .await
-            .unwrap(),
-        CasOutcome::Conflict { .. }
-    ));
-    assert_eq!(remote.read_ref(&hidden).await.unwrap().unwrap(), stored);
-
-    assert_eq!(
-        remote
-            .cas_ref(cas(Some(1), sealed(&world, 2, 0), 0))
-            .await
-            .unwrap(),
-        CasOutcome::Ok {
-            version: 2,
-            fence: 0
-        }
-    );
-    assert_eq!(remote.list_refs().await.unwrap().len(), 1);
 }
 
 /// WHEN the remote ref moved since it was read, the push refuses to
@@ -232,6 +289,8 @@ async fn cas_ref_conflict() {
         fence: 0,
         new_sealed: other.clone(),
         expect_new_fence: 0,
+        owner_change: None,
+        force: false,
     });
     let error = push(
         world.a.store(),

@@ -37,6 +37,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Push(args) => sync::push_command(&context, args),
         Command::Pull(args) => sync::pull_command(&context, args),
         Command::Serve(args) => sync::serve_command(&context, args),
+        Command::Take(args) => sync::take_command(&context, args),
+        Command::Refs(args) => sync::refs_command(&context, args),
     }
 }
 

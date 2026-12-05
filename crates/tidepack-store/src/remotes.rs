@@ -15,17 +15,21 @@ use crate::lock::{LOCK_TIMEOUT, StoreLock};
 use crate::pack::{PackEntry, PackId, PackReader};
 use crate::storage::PackInfo;
 use crate::store::Store;
+use crate::writer::MetaChange;
 
 /// Ids per `IN (…)` lookup.
 const LOOKUP_BATCH: usize = 500;
 /// Catch-up commits once per this many packs.
 const CATCH_UP_BATCH: usize = 64;
 
-/// The last state of one ref this machine saw on one remote.
+/// The last state of one ref this machine saw on one remote, and the
+/// fence it holds there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeenRef {
     pub snapshot: ObjectId,
     pub version: u64,
+    /// The fence this machine holds for the ref on that remote: set when
+    /// it claims the ref, 0 if it never did. Not the ref's own fence.
     pub fence: u64,
 }
 
@@ -156,8 +160,35 @@ impl Store {
     }
 
     /// Remember a ref state seen on `remote`. Never moves backwards: a
-    /// lower version than the one recorded is ignored.
-    pub fn record_remote_ref(&self, remote: &str, name: &RefName, seen: SeenRef) -> Result<()> {
+    /// lower version than the one recorded is ignored. The held fence is
+    /// left as it is (0 for a ref first seen now).
+    pub fn record_remote_ref(
+        &self,
+        remote: &str,
+        name: &RefName,
+        snapshot: ObjectId,
+        version: u64,
+    ) -> Result<()> {
+        self.write_db(|tx| {
+            tx.execute(
+                "INSERT INTO remote_refs(remote, ref_name, snapshot, version, fence)
+                 VALUES (?1, ?2, ?3, ?4, 0)
+                 ON CONFLICT(remote, ref_name) DO UPDATE
+                   SET snapshot = ?3, version = ?4 WHERE version <= ?4",
+                params![
+                    remote,
+                    name.as_str(),
+                    snapshot.as_bytes().as_slice(),
+                    version as i64
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Set the fence this machine holds for `name` on `remote`, with the
+    /// ref state that came with it (a claim, or giving the ref up).
+    pub fn hold_fence(&self, remote: &str, name: &RefName, seen: SeenRef) -> Result<()> {
         self.write_db(|tx| {
             tx.execute(
                 "INSERT INTO remote_refs(remote, ref_name, snapshot, version, fence)
@@ -174,6 +205,46 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+
+    /// The side ref this machine's snapshots of `name` go to while another
+    /// machine owns it, if one was started.
+    pub fn active_side_ref(&self, name: &RefName) -> Result<Option<RefName>> {
+        let db = self.db();
+        let mut stmt = db
+            .conn()
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+        let value: Option<Vec<u8>> = stmt
+            .query_row([MetaChange::key(name)], |row| row.get(0))
+            .optional()?;
+        value
+            .map(|bytes| {
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| RefName::parse(text).ok())
+                    .ok_or_else(|| {
+                        StoreError::corrupt(None, None, "meta active_side_ref is not a ref name")
+                    })
+            })
+            .transpose()
+    }
+
+    /// `<ref>@<machine>-<n>` with the smallest `n` not taken here and
+    /// for which `taken` says no.
+    pub fn free_side_ref(
+        &self,
+        name: &RefName,
+        machine_name: &str,
+        mut taken: impl FnMut(&RefName) -> Result<bool>,
+    ) -> Result<RefName> {
+        for n in 1..=u32::MAX {
+            let side = name.side(machine_name, n);
+            let here = self.db().read_ref(&side, self.crypto())?;
+            if here.is_none() && !taken(&side)? {
+                return Ok(side);
+            }
+        }
+        Err(StoreError::Limit("no free side ref name".to_owned()))
     }
 
     /// Run `write` in one immediate transaction on a fresh connection,

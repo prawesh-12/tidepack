@@ -10,20 +10,20 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 use tidepack_chunk::chunk_reader;
-use tidepack_core::{CaptureMethod, Encode, ObjectId, ObjectKind, Snapshot};
+use tidepack_core::{CaptureMethod, Encode, ObjectId, ObjectKind, RefName, Snapshot};
 use tidepack_scan::{
     Consistency, EntryKind, FileStat, ReadOutcome, ScanEntry, ScanError, cache_reusable,
     read_stable, scan, settle,
 };
 use tidepack_store::store::{now_ms, tool_version};
 use tidepack_store::{
-    CheckoutRow, CommitOutcome, CommitRequest, RefState, RefUpdate, SnapshotRow, StatRow,
-    StoreError, WriteTxn,
+    CheckoutRow, CommitOutcome, CommitRequest, MetaChange, RefState, RefUpdate, SnapshotRow,
+    StatRow, StoreError, WriteTxn,
 };
 
 use crate::trees::build_trees;
 use crate::{
-    Checkout, Engine, EngineError, Progress, Result, SnapMethod, SnapOptions, SnapOutcome,
+    Checkout, Engine, EngineError, Progress, Result, SideRef, SnapMethod, SnapOptions, SnapOutcome,
     SnapStats, Stage,
 };
 
@@ -53,6 +53,17 @@ struct Capture {
     unstable: Vec<Vec<u8>>,
 }
 
+/// The ref a snapshot moves, and what it starts from.
+struct Destination {
+    name: RefName,
+    expect_version: Option<u64>,
+    /// The snapshot's first parent.
+    parent: Option<RefState>,
+    side_ref: Option<SideRef>,
+    /// Set when a new side ref starts: remember it for the next snapshot.
+    remember: Option<MetaChange>,
+}
+
 impl Engine {
     /// Take a snapshot of `checkout` and move its ref to it.
     pub fn snap(
@@ -62,8 +73,7 @@ impl Engine {
         progress: &dyn Progress,
     ) -> Result<SnapOutcome> {
         let started = Instant::now();
-        let crypto = self.store.crypto().clone();
-        let mut head = self.store.db().read_ref(&checkout.ref_name, &crypto)?;
+        let mut dest = self.destination(&checkout.ref_name)?;
 
         let rules = self.scan_rules(checkout);
 
@@ -185,8 +195,9 @@ impl Engine {
         // At most two commits: if the ref moves once, commit again on top of
         // it with the same root; if it moves again, report it.
         for attempt in 0..2 {
+            let head = &dest.parent;
             if self.unchanged(head.as_ref(), root, &options)?
-                && let Some(head) = &head
+                && let Some(head) = head
             {
                 txn.abort()?;
                 return Ok(SnapOutcome::NoChanges {
@@ -220,18 +231,24 @@ impl Engine {
                     method,
                 }),
                 ref_update: Some(RefUpdate {
-                    name: checkout.ref_name.clone(),
-                    expect_version: head.as_ref().map(|head| head.version),
+                    name: dest.name.clone(),
+                    expect_version: dest.expect_version,
                     new_snapshot: id,
+                    ownership: None,
                 }),
                 stat_cache: stat_cache.clone(),
                 checkout: checkout_row.clone(),
+                meta: dest.remember.iter().cloned().collect(),
                 ..CommitRequest::default()
             };
             match txn.commit_or_retry(request)? {
                 CommitOutcome::Committed { .. } => {
                     stats.elapsed = started.elapsed();
-                    return Ok(SnapOutcome::Created { id, stats });
+                    return Ok(SnapOutcome::Created {
+                        id,
+                        stats,
+                        side_ref: dest.side_ref,
+                    });
                 }
                 CommitOutcome::RefConflict { current } => {
                     if attempt == 1 {
@@ -239,11 +256,67 @@ impl Engine {
                         return Ok(SnapOutcome::RefMoved { current });
                     }
                     tracing::debug!("ref moved during the snapshot; committing on top of it");
-                    head = current;
+                    dest = self.destination(&checkout.ref_name)?;
                 }
             }
         }
         Err(EngineError::Store(StoreError::WriterGone))
+    }
+
+    /// Where a snapshot of `ref_name` goes. The ref itself if it was never
+    /// handed off or this machine owns it; otherwise this machine's
+    /// active side ref, started from the ref's head when there is none.
+    fn destination(&self, ref_name: &RefName) -> Result<Destination> {
+        let crypto = self.store.crypto();
+        // `db()` is a lock: take it per read, never across a call that
+        // takes it again.
+        let main = self.store.db().read_ref(ref_name, crypto)?;
+        let Some(owned) = main
+            .as_ref()
+            .filter(|main| !main.writable_by(&self.machine.id))
+        else {
+            return Ok(Destination {
+                name: ref_name.clone(),
+                expect_version: main.as_ref().map(|main| main.version),
+                parent: main,
+                side_ref: None,
+                remember: None,
+            });
+        };
+        let owner_name = owned.owner.as_ref().and(owned.owner_name.clone());
+        let active = self.store.active_side_ref(ref_name)?;
+        let active_state = match &active {
+            Some(active) => self.store.db().read_ref(active, crypto)?,
+            None => None,
+        };
+        if let (Some(active), Some(state)) = (active, active_state) {
+            return Ok(Destination {
+                side_ref: Some(SideRef {
+                    name: active.clone(),
+                    owner_name,
+                }),
+                name: active,
+                expect_version: Some(state.version),
+                parent: Some(state),
+                remember: None,
+            });
+        }
+        let side = self
+            .store
+            .free_side_ref(ref_name, &self.machine.name, |_| Ok(false))?;
+        Ok(Destination {
+            side_ref: Some(SideRef {
+                name: side.clone(),
+                owner_name,
+            }),
+            remember: Some(MetaChange::ActiveSideRef {
+                of: ref_name.clone(),
+                side: Some(side.clone()),
+            }),
+            name: side,
+            expect_version: None,
+            parent: main,
+        })
     }
 
     /// The new root and sessions equal the head's, and an empty snapshot

@@ -17,7 +17,7 @@ A user hands a workspace from a laptop to a devbox, but an agent on the laptop i
 
 ## Decision
 - Every ref has a version. A push says "move from version v to a new snapshot" and fails if the ref isn't at v.
-- Every ref also has an owner, a lease expiry and a **fence**: a number that only goes up. `handoff` releases ownership and bumps the fence; `resume` and `take` claim it and bump it again. The owner renews the lease on each push.
+- Every ref also has an owner, a lease expiry and a **fence**: a number that only goes up. `handoff` releases ownership and bumps the fence; `resume` and `take` claim it and bump it again. The owner renews the lease on each push that moves the ref.
 - A push carrying an older fence is refused. The client then saves the same snapshot to a **side ref** (`main@laptop-1`), prints both names and exits with code 3. Local snapshots on a ref owned elsewhere go to the side ref too.
 - `take --force` claims a ref from a live owner, and names the owner it overrides.
 - Nothing is ever merged automatically. `tidepack diff` shows the two heads and the user decides.

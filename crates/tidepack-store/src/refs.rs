@@ -31,6 +31,33 @@ pub struct RefState {
     pub lease_ms: u64,
 }
 
+/// Who owns a ref and under which fence: the numbers a handoff moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ownership {
+    pub fence: u64,
+    /// The owning machine's random id; `None` = nobody owns it.
+    pub owner: Option<String>,
+    pub owner_name: Option<String>,
+    pub lease_ms: u64,
+}
+
+impl RefState {
+    pub fn ownership(&self) -> Ownership {
+        Ownership {
+            fence: self.fence,
+            owner: self.owner.clone(),
+            owner_name: self.owner_name.clone(),
+            lease_ms: self.lease_ms,
+        }
+    }
+
+    /// Whether a snapshot taken by `machine` belongs on this ref: the ref
+    /// was never handed off, or `machine` owns it.
+    pub fn writable_by(&self, machine: &str) -> bool {
+        self.fence == 0 || self.owner.as_deref() == Some(machine)
+    }
+}
+
 /// The JSON body of a sealed ref record. Field order is the wire order.
 #[derive(Serialize, Deserialize)]
 struct RefRecord {
@@ -76,13 +103,14 @@ pub fn seal_ref_record(crypto: &RepoCrypto, state: &RefState) -> Result<Vec<u8>>
 }
 
 /// Open a sealed ref record and check it against the plaintext numbers
-/// stored beside it and, when given, the name that was asked for.
+/// and owner stored beside it and, when given, the name that was asked for.
 pub fn open_ref_record(
     crypto: &RepoCrypto,
     hidden: &[u8; 32],
     expect_name: Option<&RefName>,
     version: u64,
     fence: u64,
+    owner: Option<&str>,
     sealed: &[u8],
 ) -> Result<RefState> {
     let tampered = |reason: &str| StoreError::corrupt(None, None, format!("ref record {reason}"));
@@ -105,6 +133,9 @@ pub fn open_ref_record(
     }
     if record.version != version || record.fence != fence {
         return Err(tampered("numbers do not match its row"));
+    }
+    if record.owner.as_deref() != owner {
+        return Err(tampered("owner does not match its row"));
     }
     let snapshot = record
         .snapshot

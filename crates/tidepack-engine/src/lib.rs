@@ -75,6 +75,9 @@ pub enum SnapOutcome {
     Created {
         id: ObjectId,
         stats: SnapStats,
+        /// Set when the ref is owned by another machine (or was handed
+        /// off): the snapshot went to this side ref instead.
+        side_ref: Option<SideRef>,
     },
     NoChanges {
         head: ObjectId,
@@ -83,6 +86,15 @@ pub enum SnapOutcome {
     RefMoved {
         current: Option<RefState>,
     },
+}
+
+/// Where a snapshot went instead of a ref another machine owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideRef {
+    pub name: RefName,
+    /// The ref's owner, by name; `None` while it is handed off and not
+    /// yet claimed.
+    pub owner_name: Option<String>,
 }
 
 /// What a snap is doing, for a progress display.

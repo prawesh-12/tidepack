@@ -79,7 +79,10 @@ fn store_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a S
 /// The exit code for a sync error, if it has its own.
 fn sync_code(error: &SyncError) -> Option<u8> {
     match error {
-        SyncError::Diverged { .. } | SyncError::Conflict { .. } => Some(CONFLICT),
+        SyncError::Diverged { .. }
+        | SyncError::Conflict { .. }
+        | SyncError::Fenced { .. }
+        | SyncError::OwnedElsewhere { .. } => Some(CONFLICT),
         SyncError::RemoteTampered { .. }
         | SyncError::RemoteRolledBack { .. }
         | SyncError::CorruptRemote { .. }
@@ -113,6 +116,24 @@ fn sync_hint(error: &SyncError) -> Option<String> {
             "the remote has snapshots this machine lacks: pull first, then push".to_owned()
         }
         SyncError::Conflict { .. } => "someone pushed meanwhile: pull, then push again".to_owned(),
+        SyncError::Fenced { side_ref, .. } => match side_ref {
+            Some(side) => format!(
+                "nothing is lost. `tidepack pull` gets the new owner's work, `tidepack diff {side}` \
+                 compares, and `tidepack take` makes this machine the owner again"
+            ),
+            None => "`tidepack pull` gets the new owner's work, and `tidepack take` makes this \
+                     machine the owner again"
+                .to_owned(),
+        },
+        SyncError::OwnedElsewhere { until_ms, .. } => match until_ms {
+            Some(until) => format!(
+                "its lease runs until {} by the remote's clock; `tidepack take --force` takes it \
+                 anyway, and that machine's later pushes go to a side ref",
+                crate::output::utc(*until)
+            ),
+            None => "`tidepack take --force` takes it anyway".to_owned(),
+        },
+        SyncError::SideRefOwner { .. } => "take the ref it belongs to instead".to_owned(),
         SyncError::RemoteTampered { .. }
         | SyncError::RemoteRolledBack { .. }
         | SyncError::CorruptRemote { .. }
@@ -291,6 +312,16 @@ mod tests {
                 "ref moved during sync",
                 SyncError::Conflict {
                     name: "main".to_owned(),
+                }
+                .into(),
+                CONFLICT,
+            ),
+            (
+                "take from a live owner",
+                SyncError::OwnedElsewhere {
+                    name: "main".to_owned(),
+                    owner_name: Some("devbox".to_owned()),
+                    until_ms: Some(0),
                 }
                 .into(),
                 CONFLICT,

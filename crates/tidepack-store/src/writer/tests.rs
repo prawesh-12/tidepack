@@ -238,6 +238,7 @@ fn commit_makes_objects_visible() {
                 name: main_ref(),
                 expect_version: None,
                 new_snapshot: snap.id,
+                ownership: None,
             }),
             ..CommitRequest::default()
         })
@@ -286,6 +287,7 @@ fn ref_create_then_update() {
                     name: main_ref(),
                     expect_version: expect,
                     new_snapshot: snap.id,
+                    ownership: None,
                 }),
                 ..CommitRequest::default()
             })
@@ -342,6 +344,7 @@ fn ref_conflict_rolls_back_everything() {
             name: main_ref(),
             expect_version: None,
             new_snapshot: first.id,
+            ownership: None,
         }),
         ..CommitRequest::default()
     })
@@ -357,6 +360,7 @@ fn ref_conflict_rolls_back_everything() {
                 name: main_ref(),
                 expect_version: Some(7),
                 new_snapshot: second.id,
+                ownership: None,
             }),
             stat_cache: vec![stat_row(b"a.txt")],
             checkout: Some(CheckoutRow {
@@ -400,6 +404,7 @@ fn commit_rejects_missing_root() {
             name: main_ref(),
             expect_version: None,
             new_snapshot: snap.id,
+            ownership: None,
         }),
         ..CommitRequest::default()
     });

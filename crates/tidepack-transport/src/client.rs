@@ -651,11 +651,16 @@ impl Remote for StreamRemote {
             machine: request.machine,
             fence: request.fence,
             expect_new_fence: request.expect_new_fence,
+            owner_change: request.owner_change.map(Into::into),
+            force: request.force,
         };
         match self.call(&message, request.new_sealed).await?.0 {
             Reply::CasOk { version, fence } => Ok(CasOutcome::Ok { version, fence }),
             Reply::CasConflict { current } => Ok(CasOutcome::Conflict {
                 current: current.as_ref().map(RemoteRef::try_from).transpose()?,
+            }),
+            Reply::CasFenced { current } => Ok(CasOutcome::Fenced {
+                current: RemoteRef::try_from(&current)?,
             }),
             other => Err(unexpected(&other)),
         }

@@ -7,13 +7,15 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use serde_json::json;
 use tidepack_core::RefName;
+use tidepack_store::OwnerChange;
+use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_transport::url::check_remote_bin;
 use tidepack_transport::{
     ConnectOptions, PullOutcome, PushOptions, Remote, RemoteUrl, ServeError, ServeOptions,
-    SyncTarget, connect, pull, push, serve,
+    SyncTarget, change_owner, connect, list_remote_refs, pull, push, serve,
 };
 
-use crate::cli::{RemoteCommand, ServeArgs, SyncArgs};
+use crate::cli::{RefsArgs, RemoteCommand, ServeArgs, SyncArgs, TakeArgs};
 use crate::config::{self, CONFIG_FILE, RemoteSection};
 use crate::context::Context;
 use crate::exit::Hinted;
@@ -306,6 +308,141 @@ pub fn pull_command(context: &Context, args: SyncArgs) -> Result<()> {
         "bytes_fetched": report.bytes_fetched,
     }));
     Ok(())
+}
+
+/// `tidepack take`: claim the ref on the remote for this machine.
+pub fn take_command(context: &Context, args: TakeArgs) -> Result<()> {
+    let runtime = runtime()?;
+    let _entered = runtime.enter();
+    let sync_args = SyncArgs {
+        remote: args.remote,
+        ref_name: args.ref_name,
+    };
+    let session = start(context, &sync_args)?;
+    let engine = &session.opened.engine;
+    let key = session.url.to_string();
+    let target = SyncTarget {
+        remote_name: &key,
+        ref_name: &session.ref_name,
+        machine_id: &engine.machine().id,
+        machine_name: &engine.machine().name,
+    };
+    let result = runtime.block_on(async {
+        let result = change_owner(
+            engine.store(),
+            session.remote.as_ref(),
+            &target,
+            OwnerChange::Claim {
+                lease_ms: DEFAULT_LEASE_MS,
+            },
+            args.force,
+        )
+        .await;
+        let _ = session.remote.close().await;
+        result
+    });
+    let report = result?;
+    let out = &context.out;
+    let name = session.ref_name.as_str();
+    match report.previous_owner_name.as_deref() {
+        Some(previous) if previous != engine.machine().name => out.line(format!(
+            "took {name} on {} from {}; its later pushes go to a side ref",
+            session.remote_name,
+            output::path(previous.as_bytes())
+        )),
+        _ => out.line(format!(
+            "this machine now owns {name} on {}",
+            session.remote_name
+        )),
+    }
+    out.json(&json!({
+        "remote": session.remote_name,
+        "url": key,
+        "ref": name,
+        "snapshot": report.state.snapshot.to_string(),
+        "version": report.state.version,
+        "fence": report.state.fence,
+        "owner_name": report.state.owner_name,
+        "previous_owner_name": report.previous_owner_name,
+    }));
+    Ok(())
+}
+
+/// `tidepack refs`: every ref with its owner, on a remote or here.
+pub fn refs_command(context: &Context, args: RefsArgs) -> Result<()> {
+    let out = &context.out;
+    let Some(remote_name) = args.remote else {
+        let opened = context.open()?;
+        let store = opened.engine.store();
+        let mut refs = store.db().list_refs(store.crypto())?;
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut list = Vec::new();
+        for state in &refs {
+            out.line(ref_line(state, None));
+            list.push(ref_json(state, None));
+        }
+        out.json(&json!({ "remote": null, "refs": list }));
+        return Ok(());
+    };
+    let runtime = runtime()?;
+    let _entered = runtime.enter();
+    let session = start(
+        context,
+        &SyncArgs {
+            remote: Some(remote_name),
+            ref_name: None,
+        },
+    )?;
+    let key = session.url.to_string();
+    let store = session.opened.engine.store();
+    let result = runtime.block_on(async {
+        let result = list_remote_refs(store, session.remote.as_ref(), &key).await;
+        let _ = session.remote.close().await;
+        result
+    });
+    let mut list = Vec::new();
+    for listed in result? {
+        out.line(ref_line(&listed.state, listed.lease_expires_ms));
+        list.push(ref_json(&listed.state, listed.lease_expires_ms));
+    }
+    out.json(&json!({ "remote": session.remote_name, "url": key, "refs": list }));
+    Ok(())
+}
+
+fn ref_line(state: &tidepack_store::RefState, lease_expires_ms: Option<u64>) -> String {
+    let owner = match (&state.owner, &state.owner_name) {
+        (Some(_), name) => {
+            let name = name.as_deref().map_or_else(
+                || "another machine".to_owned(),
+                |name| output::path(name.as_bytes()),
+            );
+            match lease_expires_ms {
+                Some(until) => format!("owned by {name} until {}", output::utc(until)),
+                None => format!("owned by {name}"),
+            }
+        }
+        (None, _) if state.fence > 0 => "handed off, not claimed yet".to_owned(),
+        (None, _) => "no owner".to_owned(),
+    };
+    format!(
+        "{}\t{}\tversion {}\tfence {}\t{owner}",
+        state.name.as_str(),
+        output::short(&state.snapshot),
+        state.version,
+        state.fence
+    )
+}
+
+fn ref_json(state: &tidepack_store::RefState, lease_expires_ms: Option<u64>) -> serde_json::Value {
+    json!({
+        "name": state.name.as_str(),
+        "snapshot": state.snapshot.to_string(),
+        "version": state.version,
+        "fence": state.fence,
+        "owner": state.owner,
+        "owner_name": state.owner_name,
+        "lease_expires_ms": lease_expires_ms,
+    })
 }
 
 fn plural(count: usize) -> &'static str {

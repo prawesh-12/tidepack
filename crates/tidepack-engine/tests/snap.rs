@@ -87,7 +87,7 @@ fn age_files(dir: &Path) {
 
 fn created(outcome: SnapOutcome) -> (ObjectId, SnapStats) {
     match outcome {
-        SnapOutcome::Created { id, stats } => (id, stats),
+        SnapOutcome::Created { id, stats, .. } => (id, stats),
         other => panic!("expected a new snapshot, got {other:?}"),
     }
 }

@@ -14,7 +14,7 @@ This page says what Tidepack protects, from whom, and what it can't protect. If 
 | Someone who steals or reads the bucket, the backup disk or the storage box | Read every stored byte, list everything | Contents, names and structure are encrypted (XChaCha20-Poly1305). Object ids are keyed hashes ([ADR 0003](adr/0003-keyed-blake3-object-ids.md)). Chunk boundaries are keyed with a provably secure construction ([ADR 0004](adr/0004-keyed-content-defined-chunking.md)). Sizes are padded. Ref names are hidden. |
 | A malicious storage server or bucket operator | Also modify, reorder, replay old versions, withhold data | Every object is authenticated and checked against its keyed id. Ref states are sealed and bound to their name. Clients remember the newest state they've seen and refuse anything older ([ADR 0011](adr/0011-refs-cas-ownership-fencing.md)). |
 | Someone on the network | Watch and tamper with traffic | SSH (with host-key checking) or HTTPS only; the data inside is encrypted anyway. |
-| A stale or compromised second machine with your credentials | Push, and delete after the grace period | Fencing tokens stop stale machines overwriting newer work. Deletion first marks, then waits out a grace period the storage side enforces ([ADR 0015](adr/0015-gc-grace-leases-fresh-mark.md)). Bucket versioning and Object Lock stop permanent deletion. |
+| A stale or compromised second machine with your credentials | Push, and delete after the grace period | Fencing tokens stop stale machines overwriting newer work: their pushes are refused by number, not by clock, and kept under a side ref ([ADR 0011](adr/0011-refs-cas-ownership-fencing.md)). Deletion first marks, then waits out a grace period the storage side enforces ([ADR 0015](adr/0015-gc-grace-leases-fresh-mark.md)). Bucket versioning and Object Lock stop permanent deletion. |
 | Another user on the same machine | Read or plant files | Stores are created `0700` / `0600`; group-writable stores and loose identity files are refused. |
 | A crash while keys are in memory | Leave a core dump | Core dumps are disabled before any key is loaded. |
 | Someone who gets your identity file | Open every store it can open | Out of scope to prevent; use a hardware-key recipient or a passphrase, and `tidepack rekey` after a loss. |
@@ -22,7 +22,7 @@ This page says what Tidepack protects, from whom, and what it can't protect. If 
 ## What storage can see
 | Hidden | Visible |
 |---|---|
-| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the workspace name | Number of packs and their padded sizes; when uploads happen; padded object sizes (an SSH remote's index); which objects are equal (same keyed id); which packs hold trees; ref version and fence numbers on SSH remotes (needed for compare-and-swap) |
+| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the workspace name | Number of packs and their padded sizes; when uploads happen; padded object sizes (an SSH remote's index); which objects are equal (same keyed id); which packs hold trees; ref version and fence numbers, the owning machine's random id and its lease expiry on SSH remotes (needed for compare-and-swap with fencing) |
 
 Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.org/popets/2019/popets-2019-0056.php)): a size reveals only `O(log log n)` bits, at most 12% extra space.
 

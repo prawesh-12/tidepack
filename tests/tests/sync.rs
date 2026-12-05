@@ -277,3 +277,82 @@ fn story_second_push_small() {
         "{stdout}"
     );
 }
+
+/// The two-machine story through the CLI: the devbox takes the workspace
+/// (its store is the remote the laptop pushes to) and keeps working; a
+/// laptop that never heard pushes, is fenced off with exit code 3, and
+/// its snapshot is kept under a side ref. The devbox's main is untouched.
+#[test]
+fn stale_laptop_is_fenced_off() {
+    let laptop = TestEnv::new();
+    let devbox = TestEnv::new();
+    let ssh = fake_ssh(&devbox, "ssh", None);
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "a.txt", b"one\n");
+    ok(&laptop, &ws, &["init"], None);
+    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None);
+    ok(&laptop, &ws, &["key", "add", devbox_key.trim()], None);
+    ok(
+        &laptop,
+        &ws,
+        &["remote", "add", "devbox", "ssh://devbox"],
+        None,
+    );
+    ok(&laptop, &ws, &["snap"], None);
+    ok(&laptop, &ws, &["push"], Some(&ssh));
+
+    // On the devbox, the store the laptop pushed to is its own.
+    let devbox_ws = devbox.workspace("shop-api");
+    fs::copy(ws.join(".tidepack.toml"), devbox_ws.join(".tidepack.toml")).unwrap();
+    let here = format!("file://{}", devbox.paths().home().display());
+    ok(&devbox, &devbox_ws, &["remote", "add", "here", &here], None);
+    let taken = json(&devbox, &devbox_ws, &["take", "here"], None);
+    assert_eq!(taken["fence"], 1);
+    assert_eq!(taken["previous_owner_name"], Value::Null);
+    write(&devbox_ws, "a.txt", b"devbox's work\n");
+    let devbox_snap = json(&devbox, &devbox_ws, &["snap"], None);
+    assert_eq!(
+        devbox_snap["side_ref"],
+        Value::Null,
+        "the owner's snapshot moves main"
+    );
+
+    // The laptop never heard about it.
+    write(&ws, "a.txt", b"stale laptop\n");
+    let stale = json(&laptop, &ws, &["snap"], None);
+    let output = run(&laptop, &ws, &["push"], Some(&ssh));
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("main was handed off") && stderr.contains("hint:"),
+        "{stderr}"
+    );
+
+    let refs = json(&devbox, &devbox_ws, &["refs", "here"], None);
+    let refs = refs["refs"].as_array().unwrap();
+    let by_name = |name: &str| refs.iter().find(|r| r["name"] == name).cloned();
+    let main = by_name("main").unwrap();
+    assert_eq!(main["snapshot"], devbox_snap["snapshot"]);
+    assert_eq!(main["fence"], 1);
+    let side: Vec<_> = refs
+        .iter()
+        .filter(|r| r["name"].as_str().unwrap().starts_with("main@"))
+        .collect();
+    assert_eq!(side.len(), 1, "{refs:?}");
+    assert_eq!(side[0]["snapshot"], stale["snapshot"]);
+    let side_name = side[0]["name"].as_str().unwrap();
+    assert!(stderr.contains(side_name), "{stderr}");
+
+    // The laptop now knows: its next snapshot goes to that side ref, and
+    // it says so.
+    write(&ws, "a.txt", b"later\n");
+    let later = run(&laptop, &ws, &["snap", "--json"], None);
+    assert!(later.status.success());
+    let report: Value = serde_json::from_slice(&later.stdout).unwrap();
+    assert_eq!(report["side_ref"], side_name);
+    let warning = String::from_utf8_lossy(&later.stderr);
+    assert!(
+        warning.contains("was handed off to") && warning.contains(side_name),
+        "{warning}"
+    );
+}

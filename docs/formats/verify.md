@@ -6,7 +6,7 @@ What `tidepack verify` checks and reports, how `--rebuild-index` rebuilds `meta.
 
 | Command | Checks | Reads |
 |---|---|---|
-| `tidepack verify` | Every pack opens (header, trailer and sealed footer). The `objects` rows match the pack footers both ways. Every row in `packs` has its file. Every ref's sealed record opens, belongs to its hidden name and carries the same version and fence as its row. Every snapshot in `snapshots` decodes. Every tree reachable from a ref or snapshot decodes, and every id it references is in `objects`. | Footers and all trees |
+| `tidepack verify` | Every pack opens (header, trailer and sealed footer). The `objects` rows match the pack footers both ways. Every row in `packs` has its file. Every ref's sealed record opens, belongs to its hidden name and carries the same version, fence and owner as its row. Every snapshot in `snapshots` decodes. Every tree reachable from a ref or snapshot decodes, and every id it references is in `objects`. | Footers and all trees |
 | `tidepack verify --read-data` | All of the above, plus: each pack's BLAKE3 equals its file name, and every object decrypts, decompresses and hashes to its id. | Everything |
 | `tidepack verify --rebuild-index` | Rebuilds `meta.db` from the packs (below), then the default checks. Combine with `--read-data` to re-read everything afterwards. | Footers, trees, snapshots |
 

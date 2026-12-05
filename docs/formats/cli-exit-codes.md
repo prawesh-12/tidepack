@@ -27,13 +27,15 @@ With `--json`, every command prints exactly one JSON object on stdout and nothin
 Examples:
 
 ```json
-{"snapshot":"3fa9…","created":true,"files":1834,"files_read":12,"bytes_read":48211,"new_bytes_stored":20114,"method":"double_scan","unstable":[],"elapsed_ms":143}
+{"snapshot":"3fa9…","created":true,"files":1834,"files_read":12,"bytes_read":48211,"new_bytes_stored":20114,"method":"double_scan","unstable":[],"elapsed_ms":143,"side_ref":null}
 {"snapshot":"3fa9…","created":false}
 {"snapshots":[{"id":"…","parent":"…","created_at_ms":1764500000000,"machine":"laptop","method":"hook","message":"…"}]}
 {"a":"…","b":null,"changes":[{"path":"src/main.rs","path_b64":"c3JjL21haW4ucnM=","change":"modified"}]}
 {"restored":"…","saved":"…","files_written":3,"bytes_written":5120,"files_fixed":0,"symlinks_written":0,"folders_created":0,"paths_deleted":2}
 {"packs":3,"objects":120,"snapshots":5,"trees":40,"refs":2,"problems":[],"ok":true}
 ```
+
+`snap`'s `side_ref` names the side ref the snapshot went to because another machine owns the workspace's ref ([ownership](wire-protocol.md#ownership)), else `null`.
 
 `verify`'s problem types are listed in [verify](verify.md).
 
@@ -42,6 +44,12 @@ Examples:
 `push --json` prints `{"remote", "url", "ref", "snapshot", "up_to_date", "version", "snapshots", "packs_sent", "whole_packs", "objects_sent", "bytes_sent", "trees_visited"}`.
 
 `pull --json` prints `{"remote", "url", "ref", "snapshot", "outcome", "side_ref", "snapshots", "objects_fetched", "bytes_fetched"}`, where `outcome` is `up_to_date`, `created`, `fast_forward` or `diverged`, and `side_ref` names the ref this machine's own head was kept under when it diverged (else `null`).
+
+`take --json` prints `{"remote", "url", "ref", "snapshot", "version", "fence", "owner_name", "previous_owner_name"}`. Against an owner whose lease is live, without `--force`, it exits 3 and names the owner and when the lease runs out.
+
+`refs --json` prints `{"remote", "refs": [{"name", "snapshot", "version", "fence", "owner", "owner_name", "lease_expires_ms"}]}`, sorted by name. Without a remote it lists this store's own refs, `remote` is `null` and so is every `lease_expires_ms`. `owner` is a machine's random id; `lease_expires_ms` is by the remote's clock.
+
+A push that is fenced off (the ref was handed off since this machine last held it) exits 3; its error names the side ref the snapshot was kept under, if one was needed.
 
 `remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.
 

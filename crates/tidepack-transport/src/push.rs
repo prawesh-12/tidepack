@@ -5,17 +5,18 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tidepack_core::ObjectId;
+use tidepack_core::{ObjectId, RefName};
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::storage::MAX_IDS;
 use tidepack_store::{
-    CasOutcome, CasRequest, KeyFile, Lease, PACK_TARGET, PackId, RefState, Store, seal_ref_record,
+    CasOutcome, CasRequest, CommitOutcome, CommitRequest, KeyFile, Lease, MetaChange, OwnerChange,
+    PACK_TARGET, PackId, RefState, RefUpdate, Store, seal_ref_record,
 };
 use tokio::task::JoinSet;
 
 use crate::SyncTarget;
-use crate::error::{Result, SyncError};
-use crate::index::{hidden, read_remote_ref, record_seen, refresh_index};
+use crate::error::{Result, SyncError, printable};
+use crate::index::{check_remote_ref, hidden, read_remote_ref, record_seen, refresh_index};
 use crate::plan::{Outgoing, PackChoice, Packer, choose, group_chunks};
 use crate::remote::{PROTOCOL, Remote};
 use crate::walk::{chain_until, is_ancestor, missing_on_remote};
@@ -104,7 +105,7 @@ pub async fn push(
         lease: remote.acquire_upload_lease(LEASE_TTL).await?,
         renewed: Instant::now(),
     };
-    let result = push_leased(store, &remote, target, options, &local, &mut lease).await;
+    let result = push_or_side(store, &remote, target, options, &local, &mut lease).await;
     if let Err(error) = remote.release_lease(lease.lease).await {
         // The lease expires by itself; gc only waits a little longer.
         tracing::warn!(%error, "could not release the upload lease");
@@ -112,7 +113,9 @@ pub async fn push(
     result
 }
 
-async fn push_leased(
+/// Push the ref; if it was handed off since this machine held it, push
+/// the snapshot to a side ref instead and report that as an error.
+async fn push_or_side(
     store: &Store,
     remote: &Arc<dyn Remote>,
     target: &SyncTarget<'_>,
@@ -120,10 +123,164 @@ async fn push_leased(
     local: &RefState,
     lease: &mut Leased,
 ) -> Result<PushReport> {
-    let name = target.ref_name;
     refresh_index(store, remote.as_ref(), target.remote_name).await?;
+    let owned = match push_leased(store, remote, target, options, local.snapshot, lease).await? {
+        Pushed::Done(report) => return Ok(report),
+        Pushed::Fenced(owned) => owned,
+    };
+    let owner_name = printable(owned.owner.as_ref().and(owned.owner_name.clone()));
+    // A remote ref only ever moves forward, so a head this machine saw
+    // there is still in its history: nothing needs keeping.
+    let seen = store.seen_remote_ref(target.remote_name, target.ref_name)?;
+    if let Some(seen) = seen
+        && is_ancestor(store, local.snapshot, seen.snapshot)?
+    {
+        keep_locally(store, target.ref_name, None, local.snapshot, &owned)?;
+        return Err(SyncError::Fenced {
+            name: target.ref_name.to_string(),
+            owner_name,
+            side_ref: None,
+        });
+    }
+    let (side, holds_head) = side_ref_for(store, remote.as_ref(), target, local.snapshot).await?;
+    let side_target = SyncTarget {
+        ref_name: &side,
+        ..*target
+    };
+    if !holds_head
+        && let Pushed::Fenced(_) =
+            push_leased(store, remote, &side_target, options, local.snapshot, lease).await?
+    {
+        return Err(SyncError::corrupt("a side ref carries a fence"));
+    }
+    keep_locally(store, target.ref_name, Some(&side), local.snapshot, &owned)?;
+    Err(SyncError::Fenced {
+        name: target.ref_name.to_string(),
+        owner_name,
+        side_ref: Some(side.to_string()),
+    })
+}
+
+/// What [`push_leased`] did.
+enum Pushed {
+    Done(PushReport),
+    /// The ref's fence is above the one this machine holds; nothing moved.
+    Fenced(RefState),
+}
+
+/// Side refs tried before giving up.
+const MAX_SIDE_REFS: u32 = 10_000;
+
+/// The side ref a fenced push goes to: this machine's active one if the
+/// remote's copy of it is on `head`'s line, else the first name free both
+/// here and on the remote. The flag says the remote's copy already holds
+/// `head`, so there is nothing to send.
+async fn side_ref_for(
+    store: &Store,
+    remote: &dyn Remote,
+    target: &SyncTarget<'_>,
+    head: ObjectId,
+) -> Result<(RefName, bool)> {
+    let name = target.ref_name;
+    if let Some(active) = store.active_side_ref(name)? {
+        match read_remote_ref(store, remote, target.remote_name, &active).await? {
+            None => return Ok((active, false)),
+            Some(state) if is_ancestor(store, head, state.snapshot)? => return Ok((active, true)),
+            Some(state) if is_ancestor(store, state.snapshot, head)? => {
+                return Ok((active, false));
+            }
+            Some(_) => {}
+        }
+    }
+    for n in 1..=MAX_SIDE_REFS {
+        let side = name.side(target.machine_name, n);
+        let here = store.db().read_ref(&side, store.crypto())?;
+        if here.is_none()
+            && read_remote_ref(store, remote, target.remote_name, &side)
+                .await?
+                .is_none()
+        {
+            return Ok((side, false));
+        }
+    }
+    Err(SyncError::Conflict {
+        name: format!("{name} (every side ref name is taken)"),
+    })
+}
+
+/// After a fenced push: the local ref takes the remote's owner, so later
+/// snapshots here go to a side ref; with `side`, that side ref holds
+/// `head` too and becomes the active one.
+fn keep_locally(
+    store: &Store,
+    name: &RefName,
+    side: Option<&RefName>,
+    head: ObjectId,
+    owned: &RefState,
+) -> Result<()> {
+    let txn = store.begin_write()?;
+    let mut updates = Vec::new();
+    let mut meta = Vec::new();
+    if let Some(side) = side {
+        let side_state = store.db().read_ref(side, store.crypto())?;
+        match side_state {
+            None => updates.push(RefUpdate {
+                name: side.clone(),
+                expect_version: None,
+                new_snapshot: head,
+                ownership: None,
+            }),
+            Some(state) if state.snapshot != head && is_ancestor(store, state.snapshot, head)? => {
+                updates.push(RefUpdate {
+                    name: side.clone(),
+                    expect_version: Some(state.version),
+                    new_snapshot: head,
+                    ownership: None,
+                });
+            }
+            Some(_) => {}
+        }
+        meta.push(MetaChange::ActiveSideRef {
+            of: name.clone(),
+            side: Some(side.clone()),
+        });
+    }
+    let local = store.db().read_ref(name, store.crypto())?;
+    let mirror = local
+        .filter(|local| local.ownership() != owned.ownership())
+        .map(|local| RefUpdate {
+            name: name.clone(),
+            expect_version: Some(local.version),
+            new_snapshot: local.snapshot,
+            ownership: Some(owned.ownership()),
+        });
+    let outcome = txn.commit(CommitRequest {
+        ref_update: mirror,
+        extra_ref_updates: updates,
+        meta,
+        ..CommitRequest::default()
+    })?;
+    match outcome {
+        CommitOutcome::Committed { .. } => Ok(()),
+        CommitOutcome::RefConflict { .. } => Err(SyncError::Conflict {
+            name: name.to_string(),
+        }),
+    }
+}
+
+async fn push_leased(
+    store: &Store,
+    remote: &Arc<dyn Remote>,
+    target: &SyncTarget<'_>,
+    options: PushOptions,
+    head: ObjectId,
+    lease: &mut Leased,
+) -> Result<Pushed> {
+    let name = target.ref_name;
+    let held = store
+        .seen_remote_ref(target.remote_name, name)?
+        .map_or(0, |seen| seen.fence);
     let remote_state = read_remote_ref(store, remote.as_ref(), target.remote_name, name).await?;
-    let head = local.snapshot;
     let mut report = PushReport {
         snapshot: Some(head),
         ..PushReport::default()
@@ -134,7 +291,16 @@ async fn push_leased(
             record_seen(store, target.remote_name, name, state)?;
             report.up_to_date = true;
             report.version = state.version;
-            return Ok(report);
+            return Ok(Pushed::Done(report));
+        }
+        if state.fence < held {
+            return Err(SyncError::RemoteTampered {
+                name: name.to_string(),
+                reason: format!("its fence went back from {held} to {}", state.fence),
+            });
+        }
+        if state.fence > held {
+            return Ok(Pushed::Fenced(state.clone()));
         }
         if !is_ancestor(store, state.snapshot, head)? {
             return Err(SyncError::Diverged {
@@ -229,14 +395,23 @@ async fn push_leased(
             .as_ref()
             .map_or(DEFAULT_LEASE_MS, |state| state.lease_ms),
     };
+    // This machine owns the ref: the push renews its lease.
+    let owner_change = remote_state
+        .as_ref()
+        .filter(|state| state.owner.as_deref() == Some(target.machine_id))
+        .map(|state| OwnerChange::Renew {
+            lease_ms: state.lease_ms,
+        });
     let outcome = remote
         .cas_ref(CasRequest {
             hidden: hidden(store, name),
             expect_version: remote_state.as_ref().map(|state| state.version),
             machine: target.machine_id.to_owned(),
-            fence: new_state.fence,
+            fence: held,
             new_sealed: seal_ref_record(store.crypto(), &new_state)?,
             expect_new_fence: new_state.fence,
+            owner_change,
+            force: false,
         })
         .await?;
     match outcome {
@@ -245,7 +420,7 @@ async fn push_leased(
         {
             record_seen(store, target.remote_name, name, &new_state)?;
             report.version = version;
-            Ok(report)
+            Ok(Pushed::Done(report))
         }
         CasOutcome::Ok { .. } => Err(SyncError::corrupt(
             "the remote stored other numbers than the sealed record holds",
@@ -255,6 +430,15 @@ async fn push_leased(
         CasOutcome::Conflict { .. } => Err(SyncError::Conflict {
             name: name.to_string(),
         }),
+        // Handed off while this push ran.
+        CasOutcome::Fenced { current } => {
+            let state = check_remote_ref(store, target.remote_name, name, Some(&current))?
+                .ok_or_else(|| SyncError::corrupt("fenced reply without a ref"))?;
+            if state.fence <= held {
+                return Err(SyncError::corrupt("fenced reply with a lower fence"));
+            }
+            Ok(Pushed::Fenced(state))
+        }
     }
 }
 

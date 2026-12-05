@@ -82,6 +82,7 @@ pub fn fork(
             name: ref_name.clone(),
             expect_version: None,
             new_snapshot: snapshot,
+            ownership: None,
         }),
         stat_cache: rows,
         checkout: Some(CheckoutRow {

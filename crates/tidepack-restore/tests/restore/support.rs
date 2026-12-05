@@ -59,7 +59,7 @@ pub fn snap(engine: &Engine, folder: &Path) -> (ObjectId, SnapStats) {
         .snap(&checkout(folder), options, &NoProgress)
         .unwrap()
     {
-        SnapOutcome::Created { id, stats } => {
+        SnapOutcome::Created { id, stats, .. } => {
             (engine.store().get_snapshot(&id).unwrap().root, stats)
         }
         other => panic!("expected a snapshot, got {other:?}"),

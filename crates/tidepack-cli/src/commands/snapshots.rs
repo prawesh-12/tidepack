@@ -50,7 +50,24 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
         .engine
         .snap(&opened.checkout, options, &StageLines(out.progress))?;
     let mut report = match outcome {
-        SnapOutcome::Created { id, stats } => {
+        SnapOutcome::Created {
+            id,
+            stats,
+            side_ref,
+        } => {
+            if let Some(side) = &side_ref {
+                out.warn(match &side.owner_name {
+                    Some(owner) => format!(
+                        "this workspace was handed off to {}; saved as {}",
+                        output::path(owner.as_bytes()),
+                        side.name.as_str()
+                    ),
+                    None => format!(
+                        "this workspace was handed off; saved as {}",
+                        side.name.as_str()
+                    ),
+                });
+            }
             for path in &stats.unstable {
                 out.warn(format!(
                     "{} kept changing while read; left out of this snapshot",
@@ -73,6 +90,7 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
                 "method": stats.method.map(output::method),
                 "unstable": stats.unstable.iter().map(|path| output::path_json(path)).collect::<Vec<_>>(),
                 "elapsed_ms": stats.elapsed.as_millis() as u64,
+                "side_ref": side_ref.as_ref().map(|side| side.name.as_str()),
             })
         }
         SnapOutcome::NoChanges { head } => {

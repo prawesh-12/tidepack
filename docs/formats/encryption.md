@@ -113,7 +113,7 @@ Swap can still hold memory. Use encrypted swap; Tidepack does not `mlock`, which
 
 | Hidden | Visible |
 |---|---|
-| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the repository's workspace name | Number of packs and their padded sizes; when uploads happen; padded object sizes (an SSH remote's index); which objects are equal (same keyed id); which packs hold trees; ref version and fence numbers on SSH remotes (needed for compare-and-swap) |
+| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the repository's workspace name | Number of packs and their padded sizes; when uploads happen; padded object sizes (an SSH remote's index); which objects are equal (same keyed id); which packs hold trees; ref version and fence numbers, the owning machine's random id and its lease expiry on SSH remotes (needed for compare-and-swap with fencing) |
 
 Identical plaintext chunks produce identical keyed ids and padded sizes, so storage can tell that two pieces are equal without learning what they are. This is inherent to deduplication. Encryption also does not hide the fact that two snapshots are related, or the total amount stored.
 

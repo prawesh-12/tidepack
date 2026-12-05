@@ -7,7 +7,7 @@ use tidepack_transport::frame::{
     Frame, FrameError, MAX_BODY, MAX_HEADER, read_frame, read_frame_async, write_frame,
 };
 use tidepack_transport::proto::{
-    ErrorCode, OkReply, RemoteRefJson, Reply, Request, bitmap, bitmap_flags,
+    ErrorCode, OkReply, OwnerChangeJson, RemoteRefJson, Reply, Request, bitmap, bitmap_flags,
 };
 
 proptest! {
@@ -76,7 +76,20 @@ fn wire_message_shapes() {
             expect_version: Some(2),
             machine: "cd".repeat(16),
             fence: 1,
-            expect_new_fence: 1,
+            expect_new_fence: 2,
+            owner_change: Some(OwnerChangeJson::Claim {
+                lease_ms: 604_800_000,
+            }),
+            force: true,
+        },
+        Request::CasRef {
+            hidden: hex.clone(),
+            expect_version: Some(3),
+            machine: "cd".repeat(16),
+            fence: 2,
+            expect_new_fence: 3,
+            owner_change: Some(OwnerChangeJson::Release),
+            force: false,
         },
         Request::CasRef {
             hidden: hex.clone(),
@@ -84,6 +97,8 @@ fn wire_message_shapes() {
             machine: "cd".repeat(16),
             fence: 0,
             expect_new_fence: 0,
+            owner_change: None,
+            force: false,
         },
         Request::LeaseAcquire { ttl_ms: 3_600_000 },
         Request::LeaseRenew {
@@ -130,7 +145,10 @@ fn wire_message_shapes() {
             fence: 1,
         },
         Reply::CasConflict {
-            current: Some(remote_ref),
+            current: Some(remote_ref.clone()),
+        },
+        Reply::CasFenced {
+            current: remote_ref,
         },
         Reply::CasConflict { current: None },
         Reply::Lease {

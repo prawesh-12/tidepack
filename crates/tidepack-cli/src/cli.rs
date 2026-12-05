@@ -73,6 +73,28 @@ pub enum Command {
     Pull(SyncArgs),
     /// Serve this machine's store to one client over stdin and stdout (ssh runs this)
     Serve(ServeArgs),
+    /// Make this machine the owner of a ref on a remote
+    Take(TakeArgs),
+    /// List refs with their owners: a remote's, or this store's
+    Refs(RefsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TakeArgs {
+    /// The remote (may be left out if there is only one)
+    pub remote: Option<String>,
+    /// The ref to take (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// Take it even from an owner whose lease hasn't run out
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RefsArgs {
+    /// The remote to list (default: this store's own refs)
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

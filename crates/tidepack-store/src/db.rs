@@ -344,23 +344,25 @@ impl MetaDb {
         let hidden = hidden_ref_name(&crypto.keys, name);
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT version, fence, sealed FROM refs WHERE hidden = ?1")?;
+            .prepare_cached("SELECT version, fence, owner, sealed FROM refs WHERE hidden = ?1")?;
         let row = stmt
             .query_row([hidden.as_slice()], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
                 ))
             })
             .optional()?;
-        row.map(|(version, fence, sealed)| {
+        row.map(|(version, fence, owner, sealed)| {
             open_ref_record(
                 crypto,
                 &hidden,
                 Some(name),
                 version as u64,
                 fence as u64,
+                owner.as_deref(),
                 &sealed,
             )
         })
@@ -371,18 +373,19 @@ impl MetaDb {
     pub fn list_refs(&self, crypto: &RepoCrypto) -> Result<Vec<RefState>> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT hidden, version, fence, sealed FROM refs")?;
+            .prepare_cached("SELECT hidden, version, fence, owner, sealed FROM refs")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
             ))
         })?;
         let mut refs = Vec::new();
         for row in rows {
-            let (hidden, version, fence, sealed) = row?;
+            let (hidden, version, fence, owner, sealed) = row?;
             let hidden: [u8; 32] = hidden
                 .try_into()
                 .map_err(|_| StoreError::corrupt(None, None, "ref row has a bad hidden name"))?;
@@ -392,6 +395,7 @@ impl MetaDb {
                 None,
                 version as u64,
                 fence as u64,
+                owner.as_deref(),
                 &sealed,
             )?);
         }

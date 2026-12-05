@@ -40,6 +40,8 @@ pub const MAX_PACK_LEN: u64 = 64 * 1024 * 1024;
 pub const MAX_SMALL_BLOB: usize = 64 * 1024;
 /// Upload leases may not be asked for longer than this.
 pub const MAX_LEASE_MS: u64 = 24 * 60 * 60 * 1000;
+/// The longest ownership lease a ref may carry: 90 days.
+pub const MAX_OWNER_LEASE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 
 /// A ref's hidden name: `keyed_hash(name_key, name)`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,6 +83,17 @@ pub struct RemoteRef {
     pub sealed: Vec<u8>,
 }
 
+/// How a compare-and-swap changes a ref's owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerChange {
+    /// Nobody owns it any more; the fence goes up (a handoff).
+    Release,
+    /// The asking machine owns it, for `lease_ms`; the fence goes up.
+    Claim { lease_ms: u64 },
+    /// The owner keeps it for `lease_ms` more; only the owner may.
+    Renew { lease_ms: u64 },
+}
+
 /// Move a ref from `expect_version` to the sealed record `new_sealed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasRequest {
@@ -89,13 +102,17 @@ pub struct CasRequest {
     pub expect_version: Option<u64>,
     /// The machine asking (its random id).
     pub machine: String,
-    /// The fencing token the client holds (ownership); 0 for unowned refs.
+    /// The fencing token the client holds: a push carrying less than the
+    /// ref's fence is refused. 0 for a machine that never claimed the ref.
     pub fence: u64,
     pub new_sealed: Vec<u8>,
     /// The fence the client sealed into `new_sealed`. The remote refuses
     /// with a conflict if its own result differs, so a record's numbers
     /// always match the row they are stored in.
     pub expect_new_fence: u64,
+    pub owner_change: Option<OwnerChange>,
+    /// Claim even from a live owner.
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,9 +121,15 @@ pub enum CasOutcome {
         version: u64,
         fence: u64,
     },
-    /// The ref is not at the expected version (or the fence differs).
+    /// The ref is not at the expected version, is owned by another
+    /// machine whose lease is live, or the fence differs.
     Conflict {
         current: Option<RemoteRef>,
+    },
+    /// The request's fence is below the ref's: the ref was handed off
+    /// since this machine last held it.
+    Fenced {
+        current: RemoteRef,
     },
 }
 
@@ -514,37 +537,98 @@ impl StorageSide {
         rows.map(|row| row?).collect()
     }
 
-    /// Compare-and-swap one ref in one immediate transaction. The stored
-    /// record is the client's, as sealed; only the numbers are checked.
+    /// Compare-and-swap one ref in one immediate transaction, with
+    /// fencing and owner changes. Lease times are this machine's clock
+    /// only. The stored record is the client's, as sealed; only the
+    /// numbers are checked.
     pub fn cas_ref(&mut self, request: &CasRequest) -> Result<CasOutcome> {
         if request.new_sealed.len() > MAX_SMALL_BLOB {
             return Err(StoreError::Limit(
                 "sealed ref record is over 64 KiB".to_owned(),
             ));
         }
+        if request.machine.is_empty() || request.machine.len() > 64 {
+            return Err(StoreError::Limit(
+                "a machine id is 1 to 64 bytes".to_owned(),
+            ));
+        }
+        if let Some(OwnerChange::Claim { lease_ms } | OwnerChange::Renew { lease_ms }) =
+            request.owner_change
+            && (lease_ms == 0 || lease_ms > MAX_OWNER_LEASE_MS)
+        {
+            return Err(StoreError::Limit(
+                "an ownership lease lasts 1 ms to 90 days".to_owned(),
+            ));
+        }
+        let now = now_ms();
         let tx = self
             .db
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = read_ref_row(&tx, &request.hidden)?;
-        let (version, fence) = match (&current, request.expect_version) {
-            (None, None) => (1, 0),
-            (Some(current), Some(expected)) if current.version == expected => {
-                (expected + 1, current.fence)
+        let conflict = |current: Option<RemoteRef>| Ok(CasOutcome::Conflict { current });
+
+        // 1. The version.
+        if current.as_ref().map(|current| current.version) != request.expect_version {
+            return conflict(current);
+        }
+        // 2. The fence.
+        if let Some(cur) = &current
+            && request.fence < cur.fence
+        {
+            return Ok(CasOutcome::Fenced {
+                current: cur.clone(),
+            });
+        }
+        let live_owner = current.as_ref().and_then(|cur| {
+            cur.owner
+                .clone()
+                .filter(|_| cur.lease_expires_ms.is_some_and(|expires| expires > now))
+        });
+        // 3. A claim from a live owner needs `force`.
+        if matches!(request.owner_change, Some(OwnerChange::Claim { .. }))
+            && live_owner
+                .as_ref()
+                .is_some_and(|owner| *owner != request.machine)
+            && !request.force
+        {
+            return conflict(current);
+        }
+        // 4. and 5. The new numbers.
+        let version = current.as_ref().map_or(1, |cur| cur.version + 1);
+        let cur_fence = current.as_ref().map_or(0, |cur| cur.fence);
+        let cur_owner = current.as_ref().and_then(|cur| cur.owner.clone());
+        let cur_lease = current.as_ref().and_then(|cur| cur.lease_expires_ms);
+        let (fence, owner, lease_expires_ms) = match request.owner_change {
+            None => (cur_fence, cur_owner, cur_lease),
+            Some(OwnerChange::Release) => (cur_fence + 1, None, None),
+            Some(OwnerChange::Claim { lease_ms }) => (
+                cur_fence + 1,
+                Some(request.machine.clone()),
+                Some(now + lease_ms),
+            ),
+            Some(OwnerChange::Renew { lease_ms }) => {
+                if cur_owner.as_deref() != Some(request.machine.as_str()) {
+                    return conflict(current);
+                }
+                (cur_fence, cur_owner, Some(now + lease_ms))
             }
-            _ => return Ok(CasOutcome::Conflict { current }),
         };
         if fence != request.expect_new_fence {
-            return Ok(CasOutcome::Conflict { current });
+            return conflict(current);
         }
+        // 6. Store the numbers and the client's record.
         tx.execute(
             "INSERT INTO refs(hidden, version, owner, fence, lease_expires_ms, sealed)
-             VALUES (?1, ?2, NULL, ?3, NULL, ?4)
-             ON CONFLICT(hidden) DO UPDATE SET version = ?2, fence = ?3, sealed = ?4",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(hidden) DO UPDATE
+               SET version = ?2, owner = ?3, fence = ?4, lease_expires_ms = ?5, sealed = ?6",
             params![
                 request.hidden.0.as_slice(),
                 version as i64,
+                owner,
                 fence as i64,
+                lease_expires_ms.map(|ms| ms as i64),
                 request.new_sealed
             ],
         )?;
