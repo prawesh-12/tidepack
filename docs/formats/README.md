@@ -1,0 +1,16 @@
+# Formats
+
+Exact, versioned specifications of everything another program or another Tidepack version depends on. Each page is written when its part of Tidepack ships, and from then on it's the source of truth: a change to a format changes this page in the same pull request, with an ADR if the change is a new decision.
+
+| Page | Covers | Status |
+|---|---|---|
+| `object-encoding.md` | Byte encoding of chunks, trees and snapshots; how ids are computed | Not written yet |
+| `chunking.md` | Size rule and the keyed Chk-PHTE chunker's parameters (stored per repository) | Not written yet |
+| `encryption.md` | Key derivation, key files, recovery keys, Padmé padding, sealing objects, pack footers and records | Not written yet |
+| `pack.md` | Pack header, entries, footer and trailer | Not written yet |
+| `meta-db.md` | `meta.db` schema and pragmas | Not written yet |
+| `wire-protocol.md` | Frames and messages of `tidepack serve --stdio`, hidden ref names, sealed ref records | Not written yet |
+| `s3-layout.md` | Bucket layout: packs, `.idx` files, refs, leases | Not written yet |
+| `cli-exit-codes.md` | Exit codes and machine-readable output | Not written yet |
+
+For how these pieces fit together, see [architecture](../architecture.md). For why they're shaped this way, see the [ADRs](../adr/README.md).

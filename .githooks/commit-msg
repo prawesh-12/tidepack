@@ -1,0 +1,31 @@
+#!/bin/sh
+# Git commit-msg hook: remove AI-agent attribution lines from every commit message.
+# Backstop for .claude/settings.json "attribution" (Claude Code) and for Codex, whose
+# Co-authored-by trailer is controlled by an account-level policy, not a file in this repo.
+# Activate once per clone:  git config core.hooksPath .githooks
+#
+# Removed (case-insensitive):
+#   Co-authored-by: lines naming Claude, Anthropic, Codex, OpenAI or ChatGPT
+#   "Generated with Claude Code" / "Generated with Codex" lines (with or without the robot emoji or a link)
+#   claude.ai session links that Claude Code cloud sessions add
+set -eu
+
+msg_file="$1"
+tmp_file="${msg_file}.tidepack-tmp"
+
+awk '
+{
+  line = tolower($0)
+  if (line ~ /^[[:space:]]*co-authored-by:.*(claude|anthropic|codex|openai|chatgpt)/) next
+  if (line ~ /generated with \[?(claude code|codex)/) next
+  if (line ~ /^[[:space:]]*(https:\/\/)?claude\.ai\/code\/session/) next
+  lines[++n] = $0
+}
+END {
+  # drop trailing blank lines left behind by the removed trailers
+  while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+  for (i = 1; i <= n; i++) print lines[i]
+}
+' "$msg_file" > "$tmp_file"
+
+mv "$tmp_file" "$msg_file"

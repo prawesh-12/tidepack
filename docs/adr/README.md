@@ -1,0 +1,32 @@
+# Architecture decision records
+
+An ADR (architecture decision record) is a short page that records one design decision: the problem, the options, what was chosen, and what it costs. They explain *why* Tidepack is built the way it is, so a contributor doesn't undo a choice without knowing its reasons. The format follows [Michael Nygard's original proposal](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions), with an "Options considered" section added.
+
+## Rules
+- One decision per ADR. Copy [`0000-template.md`](0000-template.md) and take the next number.
+- An accepted ADR isn't edited except to fix typos or add a "Superseded by" line. To change a decision, write a new ADR that supersedes it.
+- **Until the first public release**, an ADR may be revised in place, with a "Revised" line saying what the earlier draft chose and why it changed. Nobody outside has built on the earlier drafts yet. This exception ends at the first release.
+- Link sources inline, next to the sentence that uses them.
+- A pull request that makes a new architectural choice (a format, a protocol, a dependency that shapes the design, a safety rule) includes its ADR.
+
+## Index
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-record-architecture-decisions.md) | Record architecture decisions as ADRs | Accepted |
+| [0002](0002-packs-for-bytes-sqlite-for-metadata.md) | Store bytes in append-only pack files and metadata in SQLite | Accepted |
+| [0003](0003-keyed-blake3-object-ids.md) | Name every object by a keyed BLAKE3 hash of its plaintext | Accepted |
+| [0004](0004-keyed-content-defined-chunking.md) | Keyed content-defined chunking (Chk-PHTE) for big files | Accepted |
+| [0005](0005-encryption-always-on-padded.md) | Encryption always on: master key wrapped with age, sealed and padded objects | Accepted |
+| [0006](0006-single-writer-single-commit-point.md) | One writer thread and one SQLite commit per snapshot | Accepted |
+| [0007](0007-sync-engine-async-transports.md) | Synchronous local engine, async transports | Accepted |
+| [0008](0008-what-a-snapshot-captures.md) | What a snapshot captures | Accepted |
+| [0009](0009-stat-cache-racy-rule-and-mtimes.md) | Stat cache with git's racy rule; store modification times | Accepted |
+| [0010](0010-sync-trees-first-closure-rule.md) | Sync compares trees first; remotes keep the closure rule | Accepted |
+| [0011](0011-refs-cas-ownership-fencing.md) | Refs move by compare-and-swap, with ownership and fencing tokens | Accepted |
+| [0012](0012-transports-ssh-stdio-and-s3.md) | SSH via `tidepack serve --stdio`; S3 via conditional writes | Accepted |
+| [0013](0013-agent-sessions-copy-and-rewrite-cwd.md) | Agent sessions: copy files, rewrite only working-folder fields | Accepted |
+| [0014](0014-hooks-on-stop-never-block.md) | Automatic snapshots on the agent's Stop hook, never blocking it | Accepted |
+| [0015](0015-gc-grace-leases-fresh-mark.md) | Garbage collection: grace period, fresh re-mark, upload leases | Accepted |
+| [0016](0016-remotes-are-untrusted-storage.md) | Every remote is untrusted storage | Accepted |
+| [0017](0017-release-supply-chain.md) | Release supply-chain security | Accepted |

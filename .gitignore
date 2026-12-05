@@ -1,0 +1,18 @@
+# Maintainer's private planning (implementation plan, design notes). Never pushed.
+/extras/
+
+# Rust build output
+/target/
+
+# Benchmark workloads fetched by bench/fetch.sh
+/bench/work/
+
+# Personal agent settings and notes
+/.claude/settings.local.json
+/CLAUDE.local.md
+
+# Restore's temporary files (layer 11), in case a test leaves one behind
+*.tidepack-tmp-*
+
+# OS clutter
+.DS_Store
