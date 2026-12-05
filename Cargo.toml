@@ -37,6 +37,7 @@ assert_cmd = "2.2"
 rand = "0.10"
 rand_chacha = "0.10"
 insta = "1.49"
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

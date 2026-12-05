@@ -1,0 +1,80 @@
+use std::io;
+
+use thiserror::Error;
+use tidepack_core::{DecodeError, ObjectId};
+
+use crate::crypto::CryptoError;
+use crate::keys::KeyError;
+
+/// Every way a store operation can fail.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// Bytes on disk failed a check. Never returned together with the bytes.
+    #[error("{} is corrupt{}: {reason}", what(.pack), at(.id))]
+    Corrupt {
+        pack: Option<String>,
+        id: Option<ObjectId>,
+        reason: String,
+    },
+    #[error("object {0} is not in the store")]
+    NotFound(ObjectId),
+    #[error("another tidepack process{} is writing to this store", holder(.holder_pid))]
+    StoreBusy { holder_pid: Option<u32> },
+    #[error("this store was made by a newer Tidepack (schema {found}); upgrade to write to it")]
+    ReadOnly { found: i64 },
+    #[error("no store at {0}; run `tidepack init` first")]
+    NoStore(String),
+    #[error("object is {len} bytes, over the {cap}-byte limit for its kind")]
+    TooLarge { len: usize, cap: usize },
+    #[error("snapshot root {0} is not in the store")]
+    MissingRoot(ObjectId),
+    #[error("the store writer stopped unexpectedly")]
+    WriterGone,
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error("database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+impl StoreError {
+    pub(crate) fn corrupt(
+        pack: Option<String>,
+        id: Option<ObjectId>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::Corrupt {
+            pack,
+            id,
+            reason: reason.into(),
+        }
+    }
+}
+
+fn what(pack: &Option<String>) -> String {
+    match pack {
+        Some(pack) => format!("pack {pack}"),
+        None => "store data".to_owned(),
+    }
+}
+
+fn at(id: &Option<ObjectId>) -> String {
+    match id {
+        Some(id) => format!(" (object {})", id.short()),
+        None => String::new(),
+    }
+}
+
+fn holder(pid: &Option<u32>) -> String {
+    match pid {
+        Some(pid) => format!(" (pid {pid})"),
+        None => String::new(),
+    }
+}
+
+pub type Result<T, E = StoreError> = std::result::Result<T, E>;

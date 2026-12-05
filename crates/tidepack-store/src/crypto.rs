@@ -26,6 +26,13 @@ pub fn padme(l: u64) -> u64 {
     (l + mask) & !mask
 }
 
+/// The repository id and its keys: everything needed to seal and open.
+#[derive(Debug)]
+pub struct RepoCrypto {
+    pub repo_id: RepoId,
+    pub keys: RepoKeys,
+}
+
 /// A decrypted object payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedObject {
