@@ -13,11 +13,16 @@ repository = "https://github.com/tidepack/tidepack"
 
 [workspace.dependencies]
 tidepack-core = { path = "crates/tidepack-core" }
+blake3 = "1.8"
+hex = "0.4"
+thiserror = "2.0"
+zeroize = "1.9"
 proptest = "1.12"
 tempfile = "3.27"
 assert_cmd = "2.2"
 rand = "0.10"
 rand_chacha = "0.10"
+insta = "1.49"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

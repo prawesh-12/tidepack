@@ -7,7 +7,20 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# Fixed test keys. Only dev-dependencies may enable this; CI checks that the
+# release CLI never sees it.
+testkit = []
+
 [dependencies]
+blake3 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+insta = { workspace = true }
 
 [lints]
 workspace = true
