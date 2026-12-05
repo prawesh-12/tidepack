@@ -66,6 +66,8 @@ pub enum DecodeError {
     BadSessionsFlag(u8),
     #[error("string field is not valid UTF-8")]
     InvalidUtf8,
+    #[error("permission bits {0:#o} are outside 0o777")]
+    BadPerm(u32),
 }
 
 /// Hand-written little-endian writer for the pinned primitive rules.

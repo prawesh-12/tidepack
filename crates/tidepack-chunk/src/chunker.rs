@@ -68,16 +68,24 @@ impl<R: Read> Iterator for ChunkIter<'_, R> {
         if !self.started {
             self.started = true;
             if self.size_hint <= self.phte.small_file_max as u64 {
+                // The file may have grown since it was stat'ed. Read one byte
+                // past the small-file limit: if it is there, the size rule says
+                // CDC, so hand what was read to the chunking loop instead of
+                // emitting one oversized chunk that no reader would accept.
+                let limit = self.phte.small_file_max as u64 + 1;
                 let mut bytes = Vec::with_capacity(self.size_hint as usize + 1);
-                if let Err(error) = self.reader.read_to_end(&mut bytes) {
+                if let Err(error) = (&mut self.reader).take(limit).read_to_end(&mut bytes) {
                     self.done = true;
                     return Some(Err(error));
                 }
-                self.done = true;
-                if bytes.is_empty() {
-                    return None;
+                if bytes.len() as u64 <= self.phte.small_file_max as u64 {
+                    self.done = true;
+                    if bytes.is_empty() {
+                        return None;
+                    }
+                    return Some(Ok(self.seal(bytes)));
                 }
-                return Some(Ok(self.seal(bytes)));
+                self.buffer = bytes;
             }
         }
 

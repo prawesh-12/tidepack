@@ -175,6 +175,18 @@ fn size_rule_table() {
             .iter()
             .all(|chunk| chunk.data.len() <= params.max_len as usize)
     );
+
+    // file_grew_after_stat_uses_cdc: the size rule follows the bytes actually
+    // read, not a stale size hint, so no chunk can exceed the reader's cap.
+    let grown = pattern(9 * 1_048_576, 3);
+    let stale_hint = chunk_reader(Cursor::new(&grown), 10, &params, &keys, &id_key())
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        stale_hint,
+        chunk_all(&grown, &params, &keys),
+        "file_grew_after_stat_uses_cdc"
+    );
 }
 
 proptest! {

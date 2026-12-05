@@ -61,8 +61,10 @@ impl TreeBuilder {
         Self::default()
     }
 
+    /// Add an entry, applying every rule the decoder applies, so a built tree
+    /// always decodes.
     pub fn add(&mut self, entry: Entry) -> Result<(), DecodeError> {
-        validate_name(entry.name())?;
+        validate_entry(&entry)?;
         self.entries.push(entry);
         Ok(())
     }
@@ -91,6 +93,43 @@ fn validate_name(name: &[u8]) -> Result<(), DecodeError> {
         Ok(())
     } else {
         Err(DecodeError::InvalidName)
+    }
+}
+
+const MAX_PERM: u32 = 0o777;
+const MAX_TARGET: usize = 4096;
+
+fn validate_entry(entry: &Entry) -> Result<(), DecodeError> {
+    validate_name(entry.name())?;
+    match entry {
+        Entry::File {
+            perm, mtime_nsec, ..
+        } => {
+            validate_perm(*perm)?;
+            if *mtime_nsec > 999_999_999 {
+                return Err(DecodeError::NsecOutOfRange);
+            }
+        }
+        Entry::Symlink { target, .. } => {
+            if target.is_empty() {
+                return Err(DecodeError::EmptyTarget);
+            }
+            if target.len() > MAX_TARGET {
+                return Err(DecodeError::TargetTooLong);
+            }
+        }
+        Entry::Dir { perm, .. } => validate_perm(*perm)?,
+    }
+    Ok(())
+}
+
+// setuid, setgid and sticky bits are never stored, so a tree carrying them was
+// not written by Tidepack and must not reach a restore.
+fn validate_perm(perm: u32) -> Result<(), DecodeError> {
+    if perm > MAX_PERM {
+        Err(DecodeError::BadPerm(perm))
+    } else {
+        Ok(())
     }
 }
 
@@ -175,14 +214,11 @@ fn decode_entry(reader: &mut Reader<'_>) -> Result<Entry, DecodeError> {
     let kind = reader.u8()?;
     let name = reader.bytes16()?.to_vec();
     validate_name(&name)?;
-    match kind {
+    let entry = match kind {
         1 => {
             let perm = reader.u32()?;
             let mtime_sec = reader.i64()?;
             let mtime_nsec = reader.u32()?;
-            if mtime_nsec > 999_999_999 {
-                return Err(DecodeError::NsecOutOfRange);
-            }
             let size = reader.u64()?;
             let nchunks = reader.u32()? as usize;
             if nchunks > reader.remaining() / 32 {
@@ -192,30 +228,26 @@ fn decode_entry(reader: &mut Reader<'_>) -> Result<Entry, DecodeError> {
             for _ in 0..nchunks {
                 chunks.push(reader.id()?);
             }
-            Ok(Entry::File {
+            Entry::File {
                 name,
                 perm,
                 mtime_sec,
                 mtime_nsec,
                 size,
                 chunks,
-            })
-        }
-        2 => {
-            let target = reader.bytes32()?.to_vec();
-            if target.is_empty() {
-                return Err(DecodeError::EmptyTarget);
             }
-            if target.len() > 4096 {
-                return Err(DecodeError::TargetTooLong);
-            }
-            Ok(Entry::Symlink { name, target })
         }
+        2 => Entry::Symlink {
+            name,
+            target: reader.bytes32()?.to_vec(),
+        },
         3 => {
             let perm = reader.u32()?;
             let tree = reader.id()?;
-            Ok(Entry::Dir { name, perm, tree })
+            Entry::Dir { name, perm, tree }
         }
-        other => Err(DecodeError::BadKind(other)),
-    }
+        other => return Err(DecodeError::BadKind(other)),
+    };
+    validate_entry(&entry)?;
+    Ok(entry)
 }

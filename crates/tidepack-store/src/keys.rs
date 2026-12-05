@@ -231,6 +231,8 @@ pub fn write_key_file(
         file.sync_all()?;
     }
     fs::rename(&temp, &path)?;
+    // The rename is only durable once the folder entry is.
+    File::open(keys_dir)?.sync_all()?;
     Ok(path)
 }
 

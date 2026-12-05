@@ -89,4 +89,4 @@ tool_version   bytes16   for example "tidepack 0.1.0"
 
 ## Errors
 
-A decoder returns one of: `BadMagic`, `Truncated`, `TrailingBytes`, `UnsortedOrDuplicateName`, `InvalidName`, `BadKind`, `BadMethod`, `TooManyParents`, `NsecOutOfRange`, `TargetTooLong`, `EmptyTarget`, `BadSessionsFlag`, `InvalidUtf8`. It never panics and never allocates from an untrusted count without first bounding that count by the bytes that remain.
+A decoder returns one of: `BadMagic`, `Truncated`, `TrailingBytes`, `UnsortedOrDuplicateName`, `InvalidName`, `BadKind`, `BadMethod`, `TooManyParents`, `NsecOutOfRange`, `TargetTooLong`, `EmptyTarget`, `BadSessionsFlag`, `InvalidUtf8`, `BadPerm` (a file or folder `perm` above `0o777`: setuid, setgid and sticky bits are never stored). `TreeBuilder` applies the same entry rules, so a tree it builds always decodes. It never panics and never allocates from an untrusted count without first bounding that count by the bytes that remain.

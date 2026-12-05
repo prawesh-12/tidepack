@@ -337,10 +337,13 @@ fn selector_parse_table() {
 #[test]
 fn decode_rejects_bad_inputs() {
     fn dir_entry(name: &[u8]) -> Vec<u8> {
+        dir_entry_with_perm(name, 0o755)
+    }
+    fn dir_entry_with_perm(name: &[u8], perm: u32) -> Vec<u8> {
         let mut bytes = vec![3];
         bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
         bytes.extend_from_slice(name);
-        bytes.extend_from_slice(&0o755u32.to_le_bytes());
+        bytes.extend_from_slice(&perm.to_le_bytes());
         bytes.extend_from_slice(&[0x33; 32]);
         bytes
     }
@@ -373,6 +376,52 @@ fn decode_rejects_bad_inputs() {
     assert_eq!(Tree::decode(b"BAD!\0\0\0\0"), Err(DecodeError::BadMagic));
     assert_eq!(Tree::decode(b"TPT1"), Err(DecodeError::Truncated));
     assert_eq!(Snapshot::decode(b"TPS1"), Err(DecodeError::Truncated));
+
+    // setuid / setgid / sticky are never stored: a tree carrying them is refused.
+    assert_eq!(
+        Tree::decode(&tree(&dir_entry_with_perm(b"a", 0o4755), 1)),
+        Err(DecodeError::BadPerm(0o4755))
+    );
+
+    // The builder applies the decoder's rules, so a tree it builds always decodes.
+    let bad_entries = [
+        (
+            Entry::Dir {
+                name: b"d".to_vec(),
+                perm: 0o2755,
+                tree: id(0),
+            },
+            DecodeError::BadPerm(0o2755),
+        ),
+        (
+            Entry::File {
+                name: b"f".to_vec(),
+                perm: 0o644,
+                mtime_sec: 0,
+                mtime_nsec: 1_000_000_000,
+                size: 0,
+                chunks: vec![],
+            },
+            DecodeError::NsecOutOfRange,
+        ),
+        (
+            Entry::Symlink {
+                name: b"l".to_vec(),
+                target: vec![],
+            },
+            DecodeError::EmptyTarget,
+        ),
+        (
+            Entry::Symlink {
+                name: b"l".to_vec(),
+                target: vec![b'x'; 4097],
+            },
+            DecodeError::TargetTooLong,
+        ),
+    ];
+    for (entry, expected) in bad_entries {
+        assert_eq!(TreeBuilder::new().add(entry), Err(expected));
+    }
 }
 
 #[test]
