@@ -33,7 +33,7 @@ There is no padding, alignment or optional trailing field. A decoder rejects tra
 
 | Kind | Code | Plaintext |
 |---|---|---|
-| Chunk | `1` | raw file bytes (see [chunking](chunking.md) when that page lands) |
+| Chunk | `1` | raw file bytes, split by [chunking](chunking.md) |
 | Tree | `2` | `TPT1` encoding |
 | Snapshot | `3` | `TPS1` encoding |
 
