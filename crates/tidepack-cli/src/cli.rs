@@ -60,6 +60,21 @@ pub enum Command {
     Key(KeyCommand),
     /// Check the store for damage; exits 4 if anything is wrong
     Verify(VerifyArgs),
+    /// Make a second working copy for a parallel agent, on its own ref
+    Fork(ForkArgs),
+    /// Check what this machine supports and how Tidepack is set up
+    Doctor,
+}
+
+#[derive(Debug, Args)]
+pub struct ForkArgs {
+    /// The fork's name; its ref is fork/<name>
+    pub name: String,
+    /// The snapshot to start from (default: snapshot the folder now)
+    pub snap: Option<String>,
+    /// The new folder (default: next to the workspace, named <workspace>-<name>)
+    #[arg(long, value_name = "DIR")]
+    pub to: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

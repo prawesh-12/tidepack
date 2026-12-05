@@ -1,6 +1,8 @@
 //! One module per group of commands.
 
 mod changes;
+mod doctor;
+mod fork;
 mod init;
 pub mod key;
 mod snapshots;
@@ -28,6 +30,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Restore(args) => changes::restore(&context, args),
         Command::Key(command) => key::run(&context, command),
         Command::Verify(args) => verify::run(&context, args),
+        Command::Fork(args) => fork::run(&context, args),
+        Command::Doctor => doctor::run(&context),
     }
 }
 

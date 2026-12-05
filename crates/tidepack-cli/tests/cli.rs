@@ -4,6 +4,7 @@
 )]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -423,4 +424,104 @@ fn verify_exit_codes_and_rebuild() {
         "{report}"
     );
     assert!(text(&damaged.stderr).contains("hint:"));
+}
+
+/// A fork is its own checkout: a snap inside it moves `fork/<name>` and
+/// leaves `main` alone.
+#[test]
+fn snap_in_fork_uses_fork_ref() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let forked = json(&env, &ws, &["fork", "try"]);
+    assert_eq!(forked["ref"], "fork/try");
+    let start = forked["snapshot"].clone();
+    let path = PathBuf::from(forked["path"]["path"].as_str().unwrap());
+    assert_eq!(path, ws.parent().unwrap().join("shop-api-try"));
+    assert_eq!(read_tree(&path).unwrap(), read_tree(&ws).unwrap());
+
+    fs::write(path.join("src/main.rs"), b"fn main() { redis(); }\n").unwrap();
+    let in_fork = json(&env, &path, &["snap"])["snapshot"].clone();
+    assert_ne!(in_fork, start);
+    assert_eq!(json(&env, &ws, &["show", "fork/try"])["id"], in_fork);
+    assert_eq!(json(&env, &ws, &["show", "main"])["id"], start);
+    assert_eq!(
+        json(&env, &ws, &["status"])["changes"],
+        serde_json::json!([])
+    );
+
+    let again = run(&env, &ws, &["fork", "try"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(text(&again.stderr).contains("hint:"));
+}
+
+#[test]
+fn doctor_json_has_every_check() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    // No agent binaries on PATH: doctor must not run the user's real ones.
+    let empty = env.root().join("empty-path");
+    fs::create_dir(&empty).unwrap();
+    let output = env
+        .cmd()
+        .current_dir(&ws)
+        .env("PATH", &empty)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let names: Vec<&str> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "version",
+            "store_space",
+            "filesystems",
+            "reflink",
+            "case_sensitivity",
+            "identity_file",
+            "store_permissions",
+            "key_wrapping",
+            "core_dumps",
+            "remotes",
+            "remote_gc",
+            "ssh",
+            "claude_code",
+            "codex",
+            "hooks",
+            "inotify",
+        ]
+    );
+    let status = |name: &str| {
+        checks.iter().find(|c| c["name"] == name).unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for name in ["identity_file", "store_permissions", "core_dumps"] {
+        assert_eq!(status(name), "ok", "{name}: {report}");
+    }
+    // A fresh store has only this machine's key: no recovery key yet.
+    assert_eq!(status("key_wrapping"), "warn");
+    assert_eq!(status("ssh"), "warn");
+
+    fs::set_permissions(
+        env.paths().config_dir().join("identity.txt"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let loose = env
+        .cmd()
+        .current_dir(&ws)
+        .env("PATH", &empty)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_eq!(loose.status.code(), Some(1));
+    assert!(
+        text(&loose.stdout).contains("chmod 600"),
+        "{}",
+        text(&loose.stdout)
+    );
 }

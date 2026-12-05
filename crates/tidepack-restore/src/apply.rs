@@ -16,6 +16,7 @@ use tidepack_engine::{Checkout, Engine};
 use tidepack_scan::{FileStat, now_ns};
 use tidepack_store::{CommitRequest, StatRow, Store};
 
+use crate::fork::ForkSource;
 use crate::plan::FileWrite;
 use crate::{RestoreError, RestorePlan, Result, SafeRoot, io_at, show, split_parent};
 
@@ -50,6 +51,29 @@ pub fn apply_restore(
     plan: &RestorePlan,
     options: &RestoreOptions,
 ) -> Result<RestoreStats> {
+    let (stats, rows) = apply_plan(engine, checkout, plan, options, None)?;
+    if !rows.is_empty() {
+        let txn = engine.store().begin_write()?;
+        txn.commit(CommitRequest {
+            snapshot: None,
+            ref_update: None,
+            stat_cache: rows,
+            checkout: None,
+        })?;
+    }
+    Ok(stats)
+}
+
+/// Run `plan`; returns the stats and the stat-cache rows to record. With a
+/// `source`, files it still holds unchanged are cloned or copied from it
+/// instead of read from the store.
+pub(crate) fn apply_plan(
+    engine: &Engine,
+    checkout: &Checkout,
+    plan: &RestorePlan,
+    options: &RestoreOptions,
+    source: Option<&ForkSource<'_>>,
+) -> Result<(RestoreStats, Vec<StatRow>)> {
     if !plan.losses.is_empty() && !options.force {
         return Err(RestoreError::OutOfScopeLosses {
             paths: plan.losses.clone(),
@@ -95,7 +119,14 @@ pub fn apply_restore(
     let mut rows: Vec<StatRow> = ordered
         .par_iter()
         .map(|file| {
-            let stat = write_file(store, &dirs, file, options.durable)?;
+            let copied = match source {
+                Some(source) => source.write(&dirs, file, options.durable)?,
+                None => None,
+            };
+            let stat = match copied {
+                Some(stat) => stat,
+                None => write_file(store, &dirs, file, options.durable)?,
+            };
             written.fetch_add(file.size, Ordering::Relaxed);
             if done.fetch_add(1, Ordering::Relaxed) + 1 == half {
                 tidepack_store::failpoint("restore.after_some_files");
@@ -131,17 +162,7 @@ pub fn apply_restore(
     if options.durable {
         dirs.sync_all()?;
     }
-
-    if !rows.is_empty() {
-        let txn = store.begin_write()?;
-        txn.commit(CommitRequest {
-            snapshot: None,
-            ref_update: None,
-            stat_cache: rows,
-            checkout: None,
-        })?;
-    }
-    Ok(stats)
+    Ok((stats, rows))
 }
 
 fn row(plan: &RestorePlan, file: &FileWrite, (stat, cached_at_ns): (FileStat, i64)) -> StatRow {
@@ -179,7 +200,7 @@ fn pack_order<'a>(store: &Store, files: &'a [FileWrite]) -> Result<Vec<&'a FileW
 }
 
 /// Open parent folders, shared by the writing threads.
-struct DirCache<'r> {
+pub(crate) struct DirCache<'r> {
     root: &'r SafeRoot,
     open: Mutex<HashMap<Vec<u8>, Arc<OwnedFd>>>,
 }
@@ -257,13 +278,33 @@ fn temp_name(name: &[u8]) -> Result<Vec<u8>> {
     Ok([b".", kept, TEMP_MARK, hex::encode(random).as_bytes()].concat())
 }
 
-/// Write one file to a temp name, check its size, set mode and mtime, and
-/// rename it into place. Returns its stats and the stat-cache time.
+/// Write one file from the store to a temp name, check its size, set mode
+/// and mtime, and rename it into place. Returns its stats and the
+/// stat-cache time.
 fn write_file(
     store: &Store,
     dirs: &DirCache<'_>,
     file: &FileWrite,
     durable: bool,
+) -> Result<(FileStat, i64)> {
+    write_with(dirs, file, durable, |out| {
+        let mut got = 0u64;
+        for id in &file.chunks {
+            let bytes = store.get(id)?;
+            out.write_all(&bytes).map_err(io_at(&file.path))?;
+            got += bytes.len() as u64;
+        }
+        Ok(got)
+    })
+}
+
+/// The temp-name, size-check, mode, mtime and rename rules for one file;
+/// `fill` writes the content and returns how many bytes it wrote.
+pub(crate) fn write_with(
+    dirs: &DirCache<'_>,
+    file: &FileWrite,
+    durable: bool,
+    fill: impl FnOnce(&mut File) -> Result<u64>,
 ) -> Result<(FileStat, i64)> {
     let (parent_path, name) = split_parent(&file.path);
     let parent = dirs.get(parent_path)?;
@@ -281,12 +322,7 @@ fn write_file(
     .map_err(|errno| io_at(&file.path)(errno.into()))?;
     let mut out = File::from(fd);
     let at = io_at(&file.path);
-    let mut got = 0u64;
-    for id in &file.chunks {
-        let bytes = store.get(id)?;
-        out.write_all(&bytes).map_err(io_at(&file.path))?;
-        got += bytes.len() as u64;
-    }
+    let got = fill(&mut out)?;
     // Never rename a short or long file into place.
     if got != file.size {
         return Err(RestoreError::SizeMismatch {

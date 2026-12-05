@@ -6,6 +6,7 @@
 
 mod apply;
 mod diff;
+mod fork;
 mod plan;
 mod safe;
 
@@ -16,6 +17,7 @@ use tidepack_store::StoreError;
 
 pub use apply::{RestoreOptions, RestoreStats, apply_restore};
 pub use diff::{Change, DiffOptions, TreeSource, diff_trees, diff_with_folder};
+pub use fork::{ForkStats, fork};
 pub use plan::{RestorePlan, plan_restore};
 pub use safe::SafeRoot;
 
@@ -57,6 +59,12 @@ pub enum RestoreError {
     CaseCollision { pairs: Vec<(Vec<u8>, Vec<u8>)> },
     #[error("the restore needs {needed} bytes but only {available} are free")]
     NoSpace { needed: u64, available: u64 },
+    #[error("{path} already exists")]
+    TargetExists { path: String },
+    #[error("{path} is inside the workspace")]
+    InsideWorkspace { path: String },
+    #[error("the ref '{name}' already exists")]
+    RefExists { name: String },
 }
 
 impl RestoreError {
@@ -70,6 +78,15 @@ impl RestoreError {
                 Some("restore on a case-sensitive filesystem, or rename one of each pair")
             }
             Self::NoSpace { .. } => Some("free some disk space and run the restore again"),
+            Self::TargetExists { .. } => {
+                Some("pick another fork name, or give a new folder with --to")
+            }
+            Self::InsideWorkspace { .. } => {
+                Some("put the fork outside the workspace, or snapshots would capture it")
+            }
+            Self::RefExists { .. } => {
+                Some("pick another fork name; `tidepack log --all-refs` lists refs")
+            }
             _ => None,
         }
     }

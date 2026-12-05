@@ -36,3 +36,7 @@ Examples:
 ```
 
 `verify`'s problem types are listed in [verify](verify.md).
+
+`fork --json` prints `{"fork", "ref", "path", "snapshot", "reflinked", "copied", "from_store", "symlinks", "folders"}`.
+
+`doctor --json` prints `{"checks": [{"name", "status", "detail", "hint"}]}`, where `status` is `ok`, `warn` or `fail`, `hint` may be `null`, and the names, in order, are: `version`, `store_space`, `filesystems`, `reflink`, `case_sensitivity`, `identity_file`, `store_permissions`, `key_wrapping`, `core_dumps`, `remotes`, `remote_gc`, `ssh`, `claude_code`, `codex`, `hooks`, `inotify`. `doctor` exits 1 when any check fails.

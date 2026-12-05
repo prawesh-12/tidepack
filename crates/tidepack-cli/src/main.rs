@@ -29,6 +29,10 @@ fn main() -> ExitCode {
         .with_target(false)
         .without_time()
         .init();
+    // Before any key is loaded: no core dumps, not ptrace-readable.
+    if let Err(error) = tidepack_store::harden_process() {
+        tracing::warn!("could not disable core dumps: {error}");
+    }
 
     match commands::run(cli) {
         Ok(()) => ExitCode::SUCCESS,

@@ -112,7 +112,7 @@ fn key_id(path: &Path) -> String {
 }
 
 /// The recipient types in an age file's header, from its `-> ` lines.
-fn recipient_types(path: &Path) -> Result<Vec<String>> {
+pub(crate) fn recipient_types(path: &Path) -> Result<Vec<String>> {
     let mut header = Vec::new();
     fs::File::open(path)?
         .take(64 * 1024)
@@ -145,7 +145,7 @@ fn recipient_types(path: &Path) -> Result<Vec<String>> {
     Ok(types)
 }
 
-fn key_files(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
+pub(crate) fn key_files(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
         let path = entry?.path();

@@ -19,6 +19,10 @@ Tidepack snapshots a coding agent's whole workspace — files, chosen build fold
 
 **Status: pre-alpha.** The workspace, tests and documentation are being built piece by piece.
 
+## Parallel agents
+
+`tidepack fork <name>` makes a second working copy of the workspace on its own ref, sharing disk blocks with the original where the filesystem can clone files ([guide](docs/guides/parallel-agents.md)). For heavier local branching of whole folders, [graft](https://github.com/projekt11th/graft) does more.
+
 ## Checking a store
 
 ```sh

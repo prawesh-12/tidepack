@@ -48,6 +48,17 @@ A restore killed mid-write can leave temp files behind. The scanner always skips
 
 Owner, setuid, setgid and sticky bits are never restored. Hard links come back as separate files.
 
+## Fork
+
+`tidepack fork <name> [<snap>] [--to <dir>]` makes a second working copy for a parallel agent.
+
+1. The ref is `fork/<name>`; it must not exist yet. The folder is `--to`, or `<parent of workspace>/<workspace folder>-<name>`. It must not exist and must not be inside the workspace (snapshots would capture it).
+2. Without `<snap>`, the folder is snapshotted first, so the fork starts from an exact recorded point.
+3. The folder is created, then filled as a restore into an empty folder (the rules above). For each file, if the source folder's file still matches its stat-cache row (size, mtime, ctime, inode, device, mode, and the racy-timestamp margin) and the row's chunks are the snapshot's, it is opened with `O_NOFOLLOW` and cloned into the temp file with `FICLONE` (Linux), or copied where cloning isn't supported. If its stat changed while it was read, the temp file is rewritten from the store. Every other file comes from the store. Hard links are never used.
+4. One commit creates the ref (compare-and-swap: it must not exist), the checkout row for the new folder, and its stat-cache rows.
+
+The fork keeps the same `.tidepack.toml`, so it uses the same store (dedupe between forks is automatic) and snapshots inside it move `fork/<name>`.
+
 ## Diff
 
 Each changed path is one line, sorted by path bytes:
