@@ -9,10 +9,10 @@ Scripts and agent hooks depend on these.
 | 0 | success, including "no changes" |
 | 1 | error; stderr says what failed (`error:`) and what to do (`hint:`) |
 | 2 | usage error (unknown command or flag, bad arguments) |
-| 3 | conflict: the ref moved, the machine is fenced off, or isn't the owner |
-| 4 | corruption: bytes in the store failed a check |
+| 3 | conflict: the ref moved, the machine is fenced off, or isn't the owner; a push the remote is ahead of ("pull first") |
+| 4 | corruption: bytes in the store failed a check, or a remote sent data or a ref that failed one (tampered, rolled back, incomplete) |
 | 5 | blocked by the secret scan |
-| 6 | store busy: another process held the store lock for 30 s |
+| 6 | store busy: another process held the store lock for 30 s (here, or on the remote) |
 
 ## JSON
 
@@ -38,5 +38,11 @@ Examples:
 `verify`'s problem types are listed in [verify](verify.md).
 
 `fork --json` prints `{"fork", "ref", "path", "snapshot", "reflinked", "copied", "from_store", "symlinks", "folders"}`.
+
+`push --json` prints `{"remote", "url", "ref", "snapshot", "up_to_date", "version", "snapshots", "packs_sent", "whole_packs", "objects_sent", "bytes_sent", "trees_visited"}`.
+
+`pull --json` prints `{"remote", "url", "ref", "snapshot", "outcome", "side_ref", "snapshots", "objects_fetched", "bytes_fetched"}`, where `outcome` is `up_to_date`, `created`, `fast_forward` or `diverged`, and `side_ref` names the ref this machine's own head was kept under when it diverged (else `null`).
+
+`remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.
 
 `doctor --json` prints `{"checks": [{"name", "status", "detail", "hint"}]}`, where `status` is `ok`, `warn` or `fail`, `hint` may be `null`, and the names, in order, are: `version`, `store_space`, `filesystems`, `reflink`, `case_sensitivity`, `identity_file`, `store_permissions`, `key_wrapping`, `core_dumps`, `remotes`, `remote_gc`, `ssh`, `claude_code`, `codex`, `hooks`, `inotify`. `doctor` exits 1 when any check fails.

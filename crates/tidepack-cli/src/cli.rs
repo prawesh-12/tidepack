@@ -64,6 +64,53 @@ pub enum Command {
     Fork(ForkArgs),
     /// Check what this machine supports and how Tidepack is set up
     Doctor,
+    /// Manage the remotes this workspace syncs with
+    #[command(subcommand)]
+    Remote(RemoteCommand),
+    /// Send a ref's snapshots to a remote
+    Push(SyncArgs),
+    /// Fetch a ref's snapshots from a remote (the folder is left as it is)
+    Pull(SyncArgs),
+    /// Serve this machine's store to one client over stdin and stdout (ssh runs this)
+    Serve(ServeArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RemoteCommand {
+    /// Add a remote: ssh://[user@]host[:port][/path] or file:///abs/path
+    Add {
+        name: String,
+        url: String,
+        /// The tidepack binary on the remote machine
+        #[arg(long, value_name = "PATH")]
+        remote_bin: Option<String>,
+    },
+    /// List the remotes
+    List,
+    /// Remove a remote (nothing on it is deleted)
+    Remove { name: String },
+}
+
+#[derive(Debug, Args)]
+pub struct SyncArgs {
+    /// The remote (may be left out if there is only one)
+    pub remote: Option<String>,
+    /// The ref to sync (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Speak the protocol over stdin and stdout
+    #[arg(long)]
+    pub stdio: bool,
+    /// The store root to serve (default: this machine's)
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<String>,
+    /// Refuse every write: a key that may only pull
+    #[arg(long)]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Args)]

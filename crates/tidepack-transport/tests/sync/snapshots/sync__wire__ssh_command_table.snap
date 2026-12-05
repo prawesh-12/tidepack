@@ -1,0 +1,42 @@
+---
+source: crates/tidepack-transport/tests/sync/wire.rs
+expression: "lines.join(\"\\n\")"
+---
+ssh://devbox
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "tidepack serve --stdio"]
+  normal form: ssh://devbox
+ssh://me@devbox:2222
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-p", "2222", "me@devbox", "--", "tidepack serve --stdio"]
+  normal form: ssh://me@devbox:2222
+ssh://devbox/srv/tidepack
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "/opt/tidepack/bin/tidepack serve --stdio --root '/srv/tidepack'"]
+  normal form: ssh://devbox/srv/tidepack
+ssh://devbox/~/stores/tp
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "tidepack serve --stdio --root '~/stores/tp'"]
+  normal form: ssh://devbox/~/stores/tp
+ssh://[::1]:2200/data
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-p", "2200", "::1", "--", "tidepack serve --stdio --root '/data'"]
+  normal form: ssh://[::1]:2200/data
+ssh://devbox
+  ["sh", "-c", "ssh -i ~/.ssh/storage_key \"$@\"", "sh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "tidepack serve --stdio"]
+  normal form: ssh://devbox
+devbox:/srv/x
+  "devbox:/srv/x" looks like scp syntax, which is ambiguous; write it as ssh://devbox/srv/x
+ssh://-oProxyCommand=evil/x
+  "ssh://-oProxyCommand=evil/x" is not a remote URL: the host may only use a-z A-Z 0-9 . - _
+ssh://devbox:0
+  "ssh://devbox:0" is not a remote URL: the port must be a number from 1 to 65535
+ssh://dev box
+  "ssh://dev box" is not a remote URL: the host may only use a-z A-Z 0-9 . - _
+ssh://-l@devbox
+  "ssh://-l@devbox" is not a remote URL: the user name may only use a-z A-Z 0-9 . _ -
+file://relative/path
+  "file://relative/path" is not a remote URL: a file:// URL needs an absolute path (file:///abs/path)
+http://devbox
+  "http://devbox" is not a remote URL: use file://, ssh:// or s3://
+remote_bin "tidepack; rm -rf ~"
+  remote_bin "tidepack; rm -rf ~" may only use a-z A-Z 0-9 / . _ - + ~
+remote_bin "$(evil)"
+  remote_bin "$(evil)" may only use a-z A-Z 0-9 / . _ - + ~
+remote_bin "-x"
+  remote_bin "-x" may only use a-z A-Z 0-9 / . _ - + ~

@@ -10,9 +10,8 @@ use tidepack_core::{Decode, Entry, ObjectId, ObjectKind, RefName, Tree};
 use tidepack_engine::Checkout;
 use tidepack_restore::{RestoreOptions, apply_restore, plan_restore};
 use tidepack_scan::ScanRules;
-use tidepack_store::{PackEntry, VerifyOptions, verify};
+use tidepack_store::{VerifyOptions, verify};
 use tidepack_testkit::read_tree;
-use tidepack_transport::plan::{PackChoice, choose};
 use tidepack_transport::proto::ErrorCode;
 use tidepack_transport::{PushOptions, Remote, SyncError, SyncTarget, pull, push, refresh_index};
 
@@ -34,7 +33,7 @@ fn restore_into(engine: &tidepack_engine::Engine, folder: &Path, snapshot: Objec
 
 #[tokio::test]
 async fn push_then_pull_roundtrip() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     write(&world.ws, "src/main.rs", b"fn main() {}\n");
     write(&world.ws, "src/deep/er/mod.rs", &random_bytes(1, 300_000));
@@ -68,7 +67,7 @@ async fn push_then_pull_roundtrip() {
 
 #[tokio::test]
 async fn second_push_sends_little() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     for file in 0..50 {
         write(
@@ -115,7 +114,7 @@ async fn second_push_sends_little() {
 /// on that file's path, and sends them and the new chunk.
 #[tokio::test]
 async fn walk_prunes_present_subtrees() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     for top in 0..4 {
         for mid in 0..4 {
@@ -157,55 +156,9 @@ async fn walk_prunes_present_subtrees() {
     assert_eq!(report.snapshots, 1);
 }
 
-#[test]
-fn plan_whole_pack_threshold() {
-    let entry = |n: u8, stored_len: u32| PackEntry {
-        id: ObjectId::from_bytes([n; 32]),
-        kind: ObjectKind::Chunk,
-        offset: 8,
-        stored_len,
-    };
-    let pack = [entry(1, 500), entry(2, 300), entry(3, 200)];
-    let many_small: Vec<PackEntry> = (10..60).map(|n| entry(n, 10)).collect();
-    let mut big_and_small = many_small.clone();
-    big_and_small.push(entry(9, 4_000_000));
-    for (name, entries, missing, whole) in [
-        (
-            "exactly half the bytes",
-            &pack[..],
-            vec![entry(1, 500)],
-            true,
-        ),
-        (
-            "just under half",
-            &pack[..],
-            vec![entry(2, 300), entry(3, 200 - 1)],
-            false,
-        ),
-        ("all of it", &pack[..], pack.to_vec(), true),
-        // Bytes, not entries: one big chunk outweighs fifty small ones…
-        (
-            "one big chunk",
-            &big_and_small[..],
-            vec![entry(9, 4_000_000)],
-            true,
-        ),
-        // …and fifty small ones don't make a pack worth sending whole.
-        (
-            "many small chunks",
-            &big_and_small[..],
-            many_small.clone(),
-            false,
-        ),
-    ] {
-        let choice = choose(entries, &missing);
-        assert_eq!(choice == PackChoice::Whole, whole, "{name}: {choice:?}");
-    }
-}
-
 #[tokio::test]
 async fn remote_sees_no_plaintext() {
-    let world = World::new();
+    let world = super::world();
     let secret_ref = RefName::parse("feature/quiet-zebra-refname").unwrap();
     let names = ["quiet-walrus-filename.txt", "quiet-heron-dirname"];
     let content = b"quiet-otter-file-content-0123456789";
@@ -281,7 +234,7 @@ fn ten_snapshots(world: &World) {
 
 #[tokio::test]
 async fn push_resumes_without_resending() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     ten_snapshots(&world);
     let options = PushOptions::default();
@@ -334,7 +287,7 @@ async fn push_resumes_without_resending() {
 /// this true.
 #[tokio::test]
 async fn interrupted_push_keeps_closure() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     ten_snapshots(&world);
     let options = PushOptions {
@@ -359,8 +312,7 @@ async fn interrupted_push_keeps_closure() {
 
     for stop in 0..total {
         let remote_home = world.env.root.path().join(format!("remote-{stop}"));
-        let remote: Arc<dyn Remote> =
-            Arc::new(tidepack_transport::LocalRemote::new(&remote_home, None));
+        let remote: Arc<dyn Remote> = world.remote_at(&remote_home);
         let recorder = Recorder::failing(remote, Some(stop));
         let name = format!("remote-{stop}");
         let target = SyncTarget {
@@ -417,7 +369,7 @@ async fn interrupted_push_keeps_closure() {
 
 #[tokio::test]
 async fn push_takes_and_releases_lease() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     for fail_after in [None, Some(0)] {
         write(&world.ws, "a.txt", format!("{fail_after:?}").as_bytes());
@@ -448,7 +400,7 @@ async fn push_takes_and_releases_lease() {
 /// with the key: objects, snapshots and refs all read back.
 #[tokio::test]
 async fn catch_up_indexes_served_packs() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     write(&world.ws, "a/b.txt", b"served");
     let first = snap(&world.a, &world.ws);
@@ -479,7 +431,7 @@ async fn catch_up_indexes_served_packs() {
 
 #[tokio::test]
 async fn remote_index_refresh() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     let store = world.a.store();
     for n in 0..3 {

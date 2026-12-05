@@ -17,6 +17,8 @@ pub const PROTOCOL: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteInfo {
     pub protocol: u32,
+    /// The remote's tidepack version, when it runs one.
+    pub tool_version: String,
     /// Whether the remote holds this repository already.
     pub exists: bool,
     /// The serving machine's id; `None` for object storage.
@@ -61,4 +63,9 @@ pub trait Remote: Send + Sync {
     async fn acquire_upload_lease(&self, ttl: Duration) -> Result<Lease>;
     async fn renew_lease(&self, lease: &Lease, ttl: Duration) -> Result<Lease>;
     async fn release_lease(&self, lease: Lease) -> Result<()>;
+    /// End the session cleanly. A remote that is simply dropped ends it too,
+    /// less politely.
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
 }

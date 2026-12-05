@@ -11,7 +11,7 @@ repository.workspace = true
 tidepack-core = { workspace = true }
 tidepack-store = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 data-encoding = { workspace = true }
@@ -25,7 +25,7 @@ tidepack-engine = { workspace = true }
 tidepack-restore = { workspace = true }
 tidepack-scan = { workspace = true }
 tidepack-chunk = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "net"] }
 age = { workspace = true }
 rusqlite = { workspace = true }
 insta = { workspace = true }

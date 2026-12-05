@@ -75,18 +75,8 @@ where
 /// What a remote's refusal looks like to the client: a code and a message,
 /// as `serve` sends it.
 pub fn remote_error(error: StoreError) -> SyncError {
-    let code = match &error {
-        StoreError::BadUpload(_) => ErrorCode::CorruptUpload,
-        StoreError::Limit(_) => ErrorCode::Limit,
-        StoreError::PackNotFound(_) | StoreError::NoStore(_) | StoreError::LeaseGone(_) => {
-            ErrorCode::NotFound
-        }
-        StoreError::StoreBusy { .. } => ErrorCode::Busy,
-        StoreError::RepoMismatch { .. } => ErrorCode::RepoMismatch,
-        _ => ErrorCode::Internal,
-    };
     SyncError::Remote {
-        code,
+        code: ErrorCode::of(&error),
         message: error.to_string(),
     }
 }
@@ -112,6 +102,7 @@ impl Remote for LocalRemote {
         .await?;
         Ok(RemoteInfo {
             protocol: PROTOCOL,
+            tool_version: tidepack_store::tool_version(),
             exists,
             machine_id: self.machine_id.clone(),
         })

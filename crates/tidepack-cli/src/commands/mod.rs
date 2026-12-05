@@ -6,6 +6,7 @@ mod fork;
 mod init;
 pub mod key;
 mod snapshots;
+mod sync;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -32,6 +33,10 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Verify(args) => verify::run(&context, args),
         Command::Fork(args) => fork::run(&context, args),
         Command::Doctor => doctor::run(&context),
+        Command::Remote(command) => sync::remote(&context, command),
+        Command::Push(args) => sync::push_command(&context, args),
+        Command::Pull(args) => sync::pull_command(&context, args),
+        Command::Serve(args) => sync::serve_command(&context, args),
     }
 }
 

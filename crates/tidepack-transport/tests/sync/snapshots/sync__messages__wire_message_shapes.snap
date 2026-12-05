@@ -1,5 +1,5 @@
 ---
-source: crates/tidepack-transport/tests/sync/remote_side.rs
+source: crates/tidepack-transport/tests/sync/messages.rs
 expression: "lines.join(\"\\n\")"
 ---
 {"t":"hello","protocol":1,"tool_version":"tidepack 0.1.0","repo_id":"01010101010101010101010101010101"}
@@ -21,8 +21,8 @@ expression: "lines.join(\"\\n\")"
 {"t":"lease_renew","lease_id":"efefefefefefefefefefefefefefefef","ttl_ms":3600000}
 {"t":"lease_release","lease_id":"efefefefefefefefefefefefefefefef"}
 {"t":"bye"}
-{"t":"hello_ok","protocol":1,"exists":true,"machine_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}
-{"t":"hello_ok","protocol":1,"exists":false}
+{"t":"hello_ok","protocol":1,"tool_version":"tidepack 0.1.0","exists":true,"machine_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}
+{"t":"hello_ok","protocol":1,"tool_version":"tidepack 0.1.0","exists":false}
 {"t":"ok"}
 {"t":"ok","packs":[["abababababababababababababababababababababababababababababababab",4096,false],["cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",512,true]],"more":false}
 {"t":"ok","ref":{"hidden":"abababababababababababababababababababababababababababababababab","version":3,"fence":1,"owner":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","lease_expires_ms":1764950000000,"sealed":"c2VhbGVk"}}
@@ -37,4 +37,6 @@ expression: "lines.join(\"\\n\")"
 "busy"
 "not_found"
 "limit"
+"protocol"
+"read_only"
 "internal"

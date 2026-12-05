@@ -6,15 +6,19 @@
 //! Nothing here can decrypt anything, and nothing here needs to.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 use std::str::FromStr;
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::db::{DbInit, MetaDb};
-use crate::dirs::{FILE_MODE, StoreDirs, create_private_dir, fsync_dir};
+use crate::dirs::{StoreDirs, fsync_dir};
 use crate::error::{Result, StoreError};
 use crate::keys::RepoId;
 use crate::lock::{LOCK_TIMEOUT, StoreLock};
@@ -132,16 +136,20 @@ impl fmt::Debug for KeyFile {
 }
 
 impl KeyFile {
+    /// A key file named after its contents.
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            name: key_file_name(&bytes),
+            bytes,
+        }
+    }
+
     /// Check the name is the one its bytes give it.
     pub fn check(&self) -> Result<()> {
         if self.bytes.len() > MAX_SMALL_BLOB {
             return Err(StoreError::Limit("key file is over 64 KiB".to_owned()));
         }
-        let expected = format!(
-            "{}.age",
-            hex::encode(&blake3::hash(&self.bytes).as_bytes()[..8])
-        );
-        if self.name != expected {
+        if self.name != key_file_name(&self.bytes) {
             return Err(StoreError::BadUpload(
                 "key file name does not match its contents".to_owned(),
             ));
@@ -176,20 +184,33 @@ pub struct Lease {
     pub expires_ms: u64,
 }
 
-/// A store opened without keys.
+/// A store opened without keys. Every file inside it is reached from the
+/// store folder one name at a time, never following a symlink, so nothing
+/// it reads or writes can be outside that folder.
 #[derive(Debug)]
 pub struct StorageSide {
     dirs: StoreDirs,
+    root: OwnedFd,
     db: MetaDb,
 }
 
 impl StorageSide {
     /// Open the store at `dirs`; `None` if there is none.
     pub fn open(dirs: StoreDirs, repo_id: RepoId) -> Result<Option<Self>> {
-        if !dirs.meta_db().is_file() {
-            return Ok(None);
+        match fs::symlink_metadata(dirs.root()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(metadata) if !metadata.is_dir() => return Err(unsafe_path(dirs.root())),
+            Ok(_) => {}
+        }
+        match fs::symlink_metadata(dirs.meta_db()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(metadata) if !metadata.is_file() => return Err(unsafe_path(&dirs.meta_db())),
+            Ok(_) => {}
         }
         dirs.check_private()?;
+        let root = open_dir(rustix::fs::CWD, dirs.root())?;
         let db = MetaDb::open(&dirs.meta_db())?;
         if db.meta().repo_id != repo_id {
             return Err(StoreError::RepoMismatch {
@@ -197,7 +218,21 @@ impl StorageSide {
                 found: db.meta().repo_id,
             });
         }
-        Ok(Some(Self { dirs, db }))
+        Ok(Some(Self { dirs, root, db }))
+    }
+
+    /// The folder `names` below the store folder, created (mode 0700) if
+    /// asked. A symlink or a file anywhere on the way is refused.
+    fn dir(&self, names: &[&str], create: bool) -> Result<OwnedFd> {
+        let mut current = rustix::io::dup(&self.root)?;
+        for name in names {
+            current = dir_at(current.as_fd(), name, create)?;
+        }
+        Ok(current)
+    }
+
+    fn lock(&self) -> Result<StoreLock> {
+        StoreLock::acquire(&self.dirs.lock_file(), LOCK_TIMEOUT)
     }
 
     /// Create an empty store holding only a sealed config and key files.
@@ -220,7 +255,7 @@ impl StorageSide {
         for key_file in key_files {
             key_file.check()?;
         }
-        if dirs.root().exists() {
+        if fs::symlink_metadata(dirs.root()).is_ok() {
             return Err(StoreError::StoreExists(dirs.root().display().to_string()));
         }
         let parent = dirs
@@ -241,8 +276,9 @@ impl StorageSide {
                     created_by_version: tool_version(),
                 },
             )?);
+            let keys = open_dir(rustix::fs::CWD, &staging.keys())?;
             for key_file in key_files {
-                write_new(&staging.keys().join(&key_file.name), &key_file.bytes)?;
+                write_new(keys.as_fd(), &key_file.name, &key_file.bytes)?;
             }
             fsync_dir(&staging.keys())?;
             fsync_dir(staging.root())?;
@@ -254,8 +290,9 @@ impl StorageSide {
             let _ = fs::remove_dir_all(staging.root());
             return Err(error);
         }
+        let root = open_dir(rustix::fs::CWD, dirs.root())?;
         let db = MetaDb::open(&dirs.meta_db())?;
-        Ok(Self { dirs, db })
+        Ok(Self { dirs, root, db })
     }
 
     pub fn repo_id(&self) -> RepoId {
@@ -266,23 +303,43 @@ impl StorageSide {
         &self.db.meta().sealed_config
     }
 
+    /// Every key file, sorted by name.
     pub fn key_files(&self) -> Result<Vec<KeyFile>> {
-        KeyFile::read_all(&self.dirs)
+        let keys = self.dir(&["keys"], false)?;
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&keys)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.len() == 20 && name.ends_with(".age") && !name.starts_with('.') {
+                names.push(name);
+            }
+        }
+        names.sort();
+        let mut files = Vec::with_capacity(names.len());
+        for name in names {
+            let mut file = open_file(keys.as_fd(), &name)?;
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(MAX_SMALL_BLOB as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            files.push(KeyFile { name, bytes });
+        }
+        Ok(files)
     }
 
     /// Add a key file. Create-only: the same file again is a no-op, and a
     /// name is never overwritten (it is a hash of the contents).
     pub fn put_key_file(&self, key_file: &KeyFile) -> Result<()> {
         key_file.check()?;
-        let path = self.dirs.keys().join(&key_file.name);
-        if path.exists() {
+        let _lock = self.lock()?;
+        let keys = self.dir(&["keys"], true)?;
+        if open_file(keys.as_fd(), &key_file.name).is_ok() {
             return Ok(());
         }
-        let _lock = StoreLock::acquire(&self.dirs.lock_file(), LOCK_TIMEOUT)?;
-        let temp = self.dirs.keys().join(format!(".{}.tmp", key_file.name));
-        write_new(&temp, &key_file.bytes)?;
-        fs::rename(&temp, &path)?;
-        fsync_dir(&self.dirs.keys())?;
+        let temp = format!(".{}.tmp", key_file.name);
+        let _ = rustix::fs::unlinkat(&keys, &temp, rustix::fs::AtFlags::empty());
+        write_new(keys.as_fd(), &temp, &key_file.bytes)?;
+        rustix::fs::renameat(&keys, &temp, &keys, &key_file.name)?;
+        File::from(keys).sync_all()?;
         Ok(())
     }
 
@@ -331,48 +388,48 @@ impl StorageSide {
     /// Receive one pack, hashing it as it arrives. A pack the store already
     /// has is a no-op; a pack that fails a check leaves nothing behind.
     pub fn put_pack(&mut self, id: PackId, source: &mut dyn Read) -> Result<()> {
-        let _lock = StoreLock::acquire(&self.dirs.lock_file(), LOCK_TIMEOUT)?;
+        let _lock = self.lock()?;
         if self.has_packs(&[id])?.first() == Some(&true) {
             return Ok(());
         }
-        let mut name = [0u8; 8];
-        getrandom::fill(&mut name).map_err(|error| io::Error::other(error.to_string()))?;
-        create_private_dir(&self.dirs.tmp())?;
-        let temp = self
-            .dirs
-            .tmp()
-            .join(format!("{}.upload.tmp", hex::encode(name)));
-        let received = receive(&temp, id, source);
-        let size = match received {
-            Ok(size) => size,
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+        let tmp = self.dir(&["tmp"], true)?;
+        let temp = format!("{}.upload.tmp", hex::encode(random));
+        let remove_temp = || {
+            let _ = rustix::fs::unlinkat(&tmp, &temp, rustix::fs::AtFlags::empty());
+        };
+        let checked = receive(tmp.as_fd(), &temp, id, source).and_then(|size| {
+            let mut file = open_file(tmp.as_fd(), &temp)?;
+            match check_pack_structure(&mut file, size) {
+                Ok(shape) => Ok((size, shape.is_tree_pack)),
+                Err(StoreError::Corrupt { reason, .. }) => Err(StoreError::BadUpload(reason)),
+                Err(other) => Err(other),
+            }
+        });
+        let (size, is_tree) = match checked {
+            Ok(checked) => checked,
             Err(error) => {
-                let _ = fs::remove_file(&temp);
+                remove_temp();
                 return Err(error);
             }
         };
-        let is_tree = {
-            let mut file = File::open(&temp)?;
-            match check_pack_structure(&mut file, size) {
-                Ok(shape) => shape.is_tree_pack,
-                Err(StoreError::Corrupt { reason, .. }) => {
-                    let _ = fs::remove_file(&temp);
-                    return Err(StoreError::BadUpload(reason));
-                }
-                Err(other) => {
-                    let _ = fs::remove_file(&temp);
-                    return Err(other);
-                }
+
+        let name = id.to_string();
+        let packs = self.dir(&["packs"], true)?;
+        let pack_dir = match dir_at(packs.as_fd(), &name[..2], false) {
+            Ok(dir) => dir,
+            Err(_) => {
+                let dir = dir_at(packs.as_fd(), &name[..2], true)?;
+                File::from(packs).sync_all()?;
+                dir
             }
         };
-
-        let pack_dir = self.dirs.pack_dir(&id);
-        if !pack_dir.is_dir() {
-            create_private_dir(&self.dirs.packs())?;
-            create_private_dir(&pack_dir)?;
-            fsync_dir(&self.dirs.packs())?;
+        if let Err(error) = rustix::fs::renameat(&tmp, &temp, &pack_dir, format!("{name}.pack")) {
+            remove_temp();
+            return Err(error.into());
         }
-        fs::rename(&temp, self.dirs.pack_path(&id))?;
-        fsync_dir(&pack_dir)?;
+        File::from(pack_dir).sync_all()?;
 
         let tx = self
             .db
@@ -439,7 +496,9 @@ impl StorageSide {
         if self.has_packs(&[*id])?.first() != Some(&true) {
             return Err(StoreError::PackNotFound(id.to_string()));
         }
-        Ok(File::open(self.dirs.pack_path(id))?)
+        let name = id.to_string();
+        let dir = self.dir(&["packs", &name[..2]], false)?;
+        open_file(dir.as_fd(), &format!("{name}.pack"))
     }
 
     pub fn read_ref(&self, hidden: &HiddenRef) -> Result<Option<RemoteRef>> {
@@ -549,14 +608,16 @@ impl StorageSide {
     }
 }
 
-/// Stream `source` into a new file at `temp`, hashing as it goes; the hash
-/// must be `id`. Returns the size. The file is synced.
-fn receive(temp: &std::path::Path, id: PackId, source: &mut dyn Read) -> Result<u64> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(FILE_MODE)
-        .open(temp)?;
+// A key file's name: the first 8 bytes of its plain BLAKE3, in hex. This
+// is a content name for an age file, not an object id.
+fn key_file_name(bytes: &[u8]) -> String {
+    format!("{}.age", hex::encode(&blake3::hash(bytes).as_bytes()[..8]))
+}
+
+/// Stream `source` into a new file `name` in `dir`, hashing as it goes; the
+/// hash must be `id`. Returns the size. The file is synced.
+fn receive(dir: BorrowedFd<'_>, name: &str, id: PackId, source: &mut dyn Read) -> Result<u64> {
+    let mut file = create_file(dir, name)?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut size = 0u64;
@@ -583,15 +644,74 @@ fn receive(temp: &std::path::Path, id: PackId, source: &mut dyn Read) -> Result<
     Ok(size)
 }
 
-fn write_new(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(FILE_MODE)
-        .open(path)?;
+fn write_new(dir: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut file = create_file(dir, name)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
+}
+
+fn unsafe_path(path: &Path) -> StoreError {
+    StoreError::UnsafePath(path.display().to_string())
+}
+
+/// Open a folder, refusing a symlink.
+fn open_dir(parent: BorrowedFd<'_>, path: &Path) -> Result<OwnedFd> {
+    rustix::fs::openat(
+        parent,
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| match errno {
+        Errno::NOTDIR | Errno::LOOP => unsafe_path(path),
+        other => io::Error::from(other).into(),
+    })
+}
+
+/// The folder `name` in `parent`, created if asked and missing.
+fn dir_at(parent: BorrowedFd<'_>, name: &str, create: bool) -> Result<OwnedFd> {
+    match open_dir(parent, Path::new(name)) {
+        Err(StoreError::Io(error)) if create && error.kind() == io::ErrorKind::NotFound => {
+            match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(errno) => return Err(io::Error::from(errno).into()),
+            }
+            open_dir(parent, Path::new(name))
+        }
+        other => other,
+    }
+}
+
+/// Open an existing file for reading, refusing a symlink.
+fn open_file(dir: BorrowedFd<'_>, name: &str) -> Result<File> {
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| match errno {
+        Errno::LOOP => unsafe_path(Path::new(name)),
+        other => io::Error::from(other).into(),
+    })?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(unsafe_path(Path::new(name)));
+    }
+    Ok(file)
+}
+
+/// Create a new file (mode 0600); fails if anything has the name.
+fn create_file(dir: BorrowedFd<'_>, name: &str) -> Result<File> {
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    Ok(File::from(fd))
 }
 
 fn check_count(count: usize, cap: usize, what: &str) -> Result<()> {

@@ -5,6 +5,8 @@ use std::fmt;
 use tidepack_engine::EngineError;
 use tidepack_restore::RestoreError;
 use tidepack_store::{KeyError, StoreError};
+use tidepack_transport::SyncError;
+use tidepack_transport::proto::ErrorCode;
 
 pub const ERROR: u8 = 1;
 pub const CONFLICT: u8 = 3;
@@ -61,6 +63,9 @@ fn store_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a S
     if let Some(error) = cause.downcast_ref::<StoreError>() {
         return Some(error);
     }
+    if let Some(SyncError::Store(error)) = cause.downcast_ref::<SyncError>() {
+        return Some(error);
+    }
     if let Some(error) = cause.downcast_ref::<EngineError>() {
         return engine_store(error);
     }
@@ -71,10 +76,80 @@ fn store_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a S
     }
 }
 
+/// The exit code for a sync error, if it has its own.
+fn sync_code(error: &SyncError) -> Option<u8> {
+    match error {
+        SyncError::Diverged { .. } | SyncError::Conflict { .. } => Some(CONFLICT),
+        SyncError::RemoteTampered { .. }
+        | SyncError::RemoteRolledBack { .. }
+        | SyncError::CorruptRemote { .. }
+        | SyncError::RemoteIncomplete { .. } => Some(CORRUPT),
+        SyncError::Remote {
+            code: ErrorCode::Busy,
+            ..
+        } => Some(BUSY),
+        _ => None,
+    }
+}
+
+/// What to do next after a sync error.
+fn sync_hint(error: &SyncError) -> Option<String> {
+    Some(match error {
+        SyncError::SshFailed { host, .. } => format!(
+            "try `ssh {host}` by hand. If ssh asks about the host key, check the fingerprint \
+             and accept it there once; Tidepack never skips that check"
+        ),
+        SyncError::RemoteBinMissing { .. } => "install tidepack there, or point to it with \
+             `tidepack remote add <name> <url> --remote-bin /path/to/tidepack`"
+            .to_owned(),
+        SyncError::NoisyLogin { .. } => "make the shell there print nothing for \
+             non-interactive logins (for example, return early in .bashrc when $- has no i)"
+            .to_owned(),
+        SyncError::Timeout { .. } | SyncError::Disconnected { .. } => {
+            "run it again; a push resumes where it stopped".to_owned()
+        }
+        SyncError::ProtocolMismatch { .. } => "upgrade the older side".to_owned(),
+        SyncError::Diverged { .. } => {
+            "the remote has snapshots this machine lacks: pull first, then push".to_owned()
+        }
+        SyncError::Conflict { .. } => "someone pushed meanwhile: pull, then push again".to_owned(),
+        SyncError::RemoteTampered { .. }
+        | SyncError::RemoteRolledBack { .. }
+        | SyncError::CorruptRemote { .. }
+        | SyncError::RemoteIncomplete { .. } => "nothing from the remote was kept. Treat that \
+             remote as untrustworthy, and push from a machine you trust to a fresh one"
+            .to_owned(),
+        SyncError::NoRemoteRepo => "push this workspace to it first".to_owned(),
+        SyncError::RefNotOnRemote { .. } => {
+            "push it from the machine that has it, or check the name with --ref".to_owned()
+        }
+        SyncError::NoLocalRef { .. } => "take a snapshot first with `tidepack snap`".to_owned(),
+        SyncError::BadUrl(_) => {
+            "write ssh://[user@]host[:port][/path] or file:///abs/path".to_owned()
+        }
+        SyncError::Remote { code, .. } => match code {
+            ErrorCode::RepoMismatch => {
+                "that remote holds a different workspace under this id; check the URL".to_owned()
+            }
+            ErrorCode::ReadOnly => "that remote is served read-only (a pull-only key)".to_owned(),
+            ErrorCode::Busy => "another push to that remote is running; try again".to_owned(),
+            ErrorCode::ProtocolMismatch | ErrorCode::Protocol => {
+                "the two sides run incompatible tidepack versions; upgrade the older side"
+                    .to_owned()
+            }
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 pub fn exit_code(error: &anyhow::Error) -> u8 {
     for cause in error.chain() {
         if let Some(hinted) = cause.downcast_ref::<Hinted>() {
             return hinted.code;
+        }
+        if let Some(code) = cause.downcast_ref::<SyncError>().and_then(sync_code) {
+            return code;
         }
         match store_error(cause) {
             Some(StoreError::StoreBusy { .. }) => return BUSY,
@@ -96,6 +171,9 @@ pub fn hint(error: &anyhow::Error) -> Option<String> {
             && let Some(hint) = restore.hint()
         {
             return Some(hint.to_owned());
+        }
+        if let Some(hint) = cause.downcast_ref::<SyncError>().and_then(sync_hint) {
+            return Some(hint);
         }
         let key = match store_error(cause) {
             Some(StoreError::StoreBusy { holder_pid }) => {
@@ -198,6 +276,51 @@ mod tests {
                 anyhow::Error::from(StoreError::StoreBusy { holder_pid: None })
                     .context("cannot snapshot"),
                 BUSY,
+            ),
+            (
+                "push behind the remote",
+                SyncError::Diverged {
+                    name: "main".to_owned(),
+                    local: tidepack_core::ObjectId::from_bytes([1; 32]),
+                    remote: tidepack_core::ObjectId::from_bytes([2; 32]),
+                }
+                .into(),
+                CONFLICT,
+            ),
+            (
+                "ref moved during sync",
+                SyncError::Conflict {
+                    name: "main".to_owned(),
+                }
+                .into(),
+                CONFLICT,
+            ),
+            (
+                "remote rolled back",
+                SyncError::RemoteRolledBack {
+                    name: "main".to_owned(),
+                    seen: 3,
+                    found: 2,
+                }
+                .into(),
+                CORRUPT,
+            ),
+            (
+                "remote sent bad data",
+                SyncError::CorruptRemote {
+                    reason: "bad footer".to_owned(),
+                }
+                .into(),
+                CORRUPT,
+            ),
+            (
+                "ssh failed",
+                SyncError::SshFailed {
+                    host: "devbox".to_owned(),
+                    detail: String::new(),
+                }
+                .into(),
+                ERROR,
             ),
             (
                 "restore refused",

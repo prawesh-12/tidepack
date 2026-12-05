@@ -39,7 +39,7 @@ The code is a Cargo workspace:
 | `tidepack-scan` | Walking the folder, ignore rules, the stat cache, the secret scan |
 | `tidepack-engine` | Building snapshots from scan + chunk + store; reading trees back |
 | `tidepack-restore` | Diff, minimal restore, forks |
-| `tidepack-transport` | The sync protocol, `file://`, `ssh://` and `s3://` remotes |
+| `tidepack-transport` | The sync protocol (push, pull, the client's index of a remote), frames, `serve`, the pipelined stream client, and `file://`, `ssh://` and `s3://` remotes |
 | `tidepack-agents` | Session adapters for Claude Code and Codex |
 | `tidepack-cli` | The `tidepack` command |
 | `tidepack-testkit` | Test helpers only: random trees, tree comparison, fixtures |

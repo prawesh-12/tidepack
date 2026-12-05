@@ -1,13 +1,13 @@
 //! Wire messages: one JSON header per request and reply, with any bulk
-//! bytes in a body after it (framing is `serve`'s). The table in
+//! bytes in a body after it (see `frame`). The table in
 //! `docs/formats/wire-protocol.md` is the contract.
 
 use std::fmt;
 
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
-use tidepack_store::storage::MAX_SMALL_BLOB;
-use tidepack_store::{HiddenRef, PackId, PackInfo, RemoteRef};
+use tidepack_store::storage::{MAX_IDS, MAX_SMALL_BLOB};
+use tidepack_store::{HiddenRef, PackId, PackInfo, RemoteRef, StoreError};
 
 use crate::error::{Result, SyncError};
 
@@ -78,6 +78,8 @@ pub enum Request {
 pub enum Reply {
     HelloOk {
         protocol: u32,
+        /// The serving tidepack's version, for messages.
+        tool_version: String,
         exists: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine_id: Option<String>,
@@ -128,7 +130,27 @@ pub enum ErrorCode {
     CorruptUpload,
     NotFound,
     Limit,
+    /// A frame or message the remote can't read; it closes the connection.
+    Protocol,
+    /// A write to a remote served with `--read-only`.
+    ReadOnly,
     Internal,
+}
+
+impl ErrorCode {
+    /// The code a remote answers a store error with.
+    pub fn of(error: &StoreError) -> Self {
+        match error {
+            StoreError::BadUpload(_) => Self::CorruptUpload,
+            StoreError::Limit(_) => Self::Limit,
+            StoreError::PackNotFound(_) | StoreError::NoStore(_) | StoreError::LeaseGone(_) => {
+                Self::NotFound
+            }
+            StoreError::StoreBusy { .. } => Self::Busy,
+            StoreError::RepoMismatch { .. } => Self::RepoMismatch,
+            _ => Self::Internal,
+        }
+    }
 }
 
 impl fmt::Display for ErrorCode {
@@ -140,6 +162,8 @@ impl fmt::Display for ErrorCode {
             Self::CorruptUpload => "corrupt_upload",
             Self::NotFound => "not_found",
             Self::Limit => "limit",
+            Self::Protocol => "protocol",
+            Self::ReadOnly => "read_only",
             Self::Internal => "internal",
         };
         f.write_str(text)
@@ -234,4 +258,91 @@ pub fn bitmap_flags(bytes: &[u8], count: usize) -> Result<Vec<bool>> {
     Ok((0..count)
         .map(|index| bytes[index / 8] & (1 << (index % 8)) != 0)
         .collect())
+}
+
+/// Blobs as `u32 len + bytes` each.
+pub fn encode_blobs<'a>(blobs: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut body = Vec::new();
+    for blob in blobs {
+        body.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        body.extend_from_slice(blob);
+    }
+    body
+}
+
+/// The blobs of [`encode_blobs`]: at most `max_count`, each at most
+/// [`MAX_SMALL_BLOB`], filling `body` exactly.
+pub fn decode_blobs(mut body: &[u8], max_count: usize) -> Result<Vec<Vec<u8>>, String> {
+    let mut blobs = Vec::new();
+    while !body.is_empty() {
+        if blobs.len() == max_count {
+            return Err(format!("more than {max_count} blobs"));
+        }
+        let (len, rest) = body
+            .split_first_chunk::<4>()
+            .ok_or("a blob length is cut short")?;
+        let len = u32::from_le_bytes(*len) as usize;
+        if len > MAX_SMALL_BLOB || len > rest.len() {
+            return Err("a blob is too long".to_owned());
+        }
+        blobs.push(rest[..len].to_vec());
+        body = &rest[len..];
+    }
+    Ok(blobs)
+}
+
+/// Pack ids, 32 bytes each.
+pub fn encode_ids(ids: &[PackId]) -> Vec<u8> {
+    ids.iter().flat_map(|id| id.0).collect()
+}
+
+/// Exactly `count` ids, at most [`MAX_IDS`].
+pub fn decode_ids(body: &[u8], count: u32) -> Result<Vec<PackId>, String> {
+    let count = count as usize;
+    if count > MAX_IDS {
+        return Err(format!("more than {MAX_IDS} ids"));
+    }
+    if body.len() != count * 32 {
+        return Err("the id list has the wrong length".to_owned());
+    }
+    Ok(body
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|id| PackId(*id))
+        .collect())
+}
+
+/// `get_footers` reply: per pack `id (32) len (u32) blob`.
+pub fn encode_footers(footers: &[(PackId, Vec<u8>)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (id, blob) in footers {
+        body.extend_from_slice(&id.0);
+        body.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        body.extend_from_slice(blob);
+    }
+    body
+}
+
+/// The footers of [`encode_footers`], at most `max_count`.
+pub fn decode_footers(mut body: &[u8], max_count: usize) -> Result<Vec<(PackId, Vec<u8>)>, String> {
+    let mut footers = Vec::new();
+    while !body.is_empty() {
+        if footers.len() == max_count {
+            return Err("more footers than asked for".to_owned());
+        }
+        let (id, rest) = body
+            .split_first_chunk::<32>()
+            .ok_or("a footer's pack id is cut short")?;
+        let (len, rest) = rest
+            .split_first_chunk::<4>()
+            .ok_or("a footer's length is cut short")?;
+        let len = u32::from_le_bytes(*len) as usize;
+        if len > rest.len() {
+            return Err("a footer is cut short".to_owned());
+        }
+        footers.push((PackId(*id), rest[..len].to_vec()));
+        body = &rest[len..];
+    }
+    Ok(footers)
 }

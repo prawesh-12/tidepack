@@ -1,178 +1,16 @@
-//! The rules a remote enforces on its own, without a key, and the wire
-//! shapes of the messages that carry them.
+//! The rules a remote enforces on its own, without a key.
 
 use std::fs;
 use std::sync::Arc;
 
-use proptest::prelude::*;
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{
     CasOutcome, CasRequest, HiddenRef, KeyFile, PackId, RefState, seal_ref_record,
 };
-use tidepack_transport::proto::{
-    ErrorCode, OkReply, RemoteRefJson, Reply, Request, bitmap, bitmap_flags,
-};
+use tidepack_transport::proto::ErrorCode;
 use tidepack_transport::{Remote, SyncError, push};
 
 use crate::support::{Recorder, World, main_ref, snap, target, write};
-
-proptest! {
-    #[test]
-    fn bitmap_roundtrip(flags in proptest::collection::vec(any::<bool>(), 0..200)) {
-        let bytes = bitmap(&flags);
-        prop_assert_eq!(bytes.len(), flags.len().div_ceil(8));
-        prop_assert_eq!(bitmap_flags(&bytes, flags.len()).unwrap(), flags);
-    }
-}
-
-#[test]
-fn bitmap_rejects_bad_lengths_and_stray_bits() {
-    assert_eq!(bitmap(&[true, false, true]), vec![0b101]);
-    assert!(bitmap_flags(&[0b101, 0], 3).is_err(), "too long");
-    assert!(bitmap_flags(&[], 3).is_err(), "too short");
-    assert!(
-        bitmap_flags(&[0b1000_0101], 3).is_err(),
-        "bit past the count"
-    );
-}
-
-/// One of each message, as the wire carries it.
-#[test]
-fn wire_message_shapes() {
-    let hex = "ab".repeat(32);
-    let remote_ref = RemoteRefJson {
-        hidden: hex.clone(),
-        version: 3,
-        fence: 1,
-        owner: Some("cd".repeat(16)),
-        lease_expires_ms: Some(1_764_950_000_000),
-        sealed: "c2VhbGVk".to_owned(),
-    };
-    let requests = vec![
-        Request::Hello {
-            protocol: 1,
-            tool_version: "tidepack 0.1.0".to_owned(),
-            repo_id: "01".repeat(16),
-        },
-        Request::InitRepo {
-            repo_id: "01".repeat(16),
-        },
-        Request::SealedConfig {},
-        Request::KeyFiles {},
-        Request::PutKeyFile {},
-        Request::ListPacks { after: None },
-        Request::ListPacks {
-            after: Some(hex.clone()),
-        },
-        Request::HasPacks { count: 2 },
-        Request::PutPack {
-            pack_id: hex.clone(),
-        },
-        Request::GetFooters { count: 2 },
-        Request::GetRanges {
-            pack_id: hex.clone(),
-            ranges: vec![(8, 100), (108, 42)],
-        },
-        Request::ReadRef {
-            hidden: hex.clone(),
-        },
-        Request::ListRefs {},
-        Request::CasRef {
-            hidden: hex.clone(),
-            expect_version: Some(2),
-            machine: "cd".repeat(16),
-            fence: 1,
-            expect_new_fence: 1,
-        },
-        Request::CasRef {
-            hidden: hex.clone(),
-            expect_version: None,
-            machine: "cd".repeat(16),
-            fence: 0,
-            expect_new_fence: 0,
-        },
-        Request::LeaseAcquire { ttl_ms: 3_600_000 },
-        Request::LeaseRenew {
-            lease_id: "ef".repeat(16),
-            ttl_ms: 3_600_000,
-        },
-        Request::LeaseRelease {
-            lease_id: "ef".repeat(16),
-        },
-        Request::Bye {},
-    ];
-    let replies = vec![
-        Reply::HelloOk {
-            protocol: 1,
-            exists: true,
-            machine_id: Some("cd".repeat(16)),
-        },
-        Reply::HelloOk {
-            protocol: 1,
-            exists: false,
-            machine_id: None,
-        },
-        Reply::Ok(OkReply::default()),
-        Reply::Ok(OkReply {
-            packs: Some(vec![
-                (hex.clone(), 4096, false),
-                ("cd".repeat(32), 512, true),
-            ]),
-            more: Some(false),
-            ..OkReply::default()
-        }),
-        Reply::Ok(OkReply {
-            found: Some(remote_ref.clone()),
-            ..OkReply::default()
-        }),
-        Reply::Ok(OkReply {
-            refs: Some(vec![remote_ref.clone()]),
-            ..OkReply::default()
-        }),
-        Reply::CasOk {
-            version: 4,
-            fence: 1,
-        },
-        Reply::CasConflict {
-            current: Some(remote_ref),
-        },
-        Reply::CasConflict { current: None },
-        Reply::Lease {
-            lease_id: "ef".repeat(16),
-            expires_ms: 1_764_953_600_000,
-        },
-        Reply::Err {
-            code: ErrorCode::CorruptUpload,
-            message: "pack bytes do not hash to its id".to_owned(),
-        },
-    ];
-
-    let mut lines = Vec::new();
-    for request in &requests {
-        let json = serde_json::to_string(request).unwrap();
-        assert_eq!(&serde_json::from_str::<Request>(&json).unwrap(), request);
-        lines.push(json);
-    }
-    for reply in &replies {
-        let json = serde_json::to_string(reply).unwrap();
-        assert_eq!(&serde_json::from_str::<Reply>(&json).unwrap(), reply);
-        lines.push(json);
-    }
-    for code in [
-        ErrorCode::RepoMismatch,
-        ErrorCode::ProtocolMismatch,
-        ErrorCode::Busy,
-        ErrorCode::NotFound,
-        ErrorCode::Limit,
-        ErrorCode::Internal,
-    ] {
-        lines.push(serde_json::to_string(&code).unwrap());
-    }
-    insta::assert_snapshot!(lines.join("\n"));
-
-    // Unknown fields are refused, not ignored.
-    assert!(serde_json::from_str::<Request>(r#"{"t":"list_refs","x":1}"#).is_err());
-}
 
 /// A real pack from a store, to upload as is or damaged.
 fn some_pack(world: &World) -> Vec<u8> {
@@ -210,7 +48,7 @@ fn id_of(bytes: &[u8]) -> PackId {
 
 #[tokio::test]
 async fn put_pack_checks() {
-    let world = World::new();
+    let world = super::world();
     let good = some_pack(&world);
     let remote = empty_remote(&world).await;
 
@@ -293,7 +131,7 @@ fn sealed(world: &World, version: u64, fence: u64) -> Vec<u8> {
 
 #[tokio::test]
 async fn cas_ref_rules() {
-    let world = World::new();
+    let world = super::world();
     let remote = empty_remote(&world).await;
     let hidden = HiddenRef(tidepack_store::hidden_ref_name(
         &world.a.store().crypto().keys,
@@ -366,7 +204,7 @@ async fn cas_ref_rules() {
 /// update it, and the other machine's state stays.
 #[tokio::test]
 async fn cas_ref_conflict() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     write(&world.ws, "a.txt", b"one");
     snap(&world.a, &world.ws);

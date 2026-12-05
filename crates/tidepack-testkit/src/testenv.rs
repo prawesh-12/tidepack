@@ -102,7 +102,7 @@ impl TestEnv {
     clippy::expect_used,
     reason = "a missing CLI binary is a broken test setup, not a recoverable case"
 )]
-fn tidepack_binary() -> PathBuf {
+pub fn tidepack_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("CARGO_BIN_EXE_tidepack") {
         return PathBuf::from(path);
     }

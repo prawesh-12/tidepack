@@ -525,3 +525,79 @@ fn doctor_json_has_every_check() {
         text(&loose.stdout)
     );
 }
+
+/// `remote add`, `list` and `remove` edit `.tidepack.toml` in place: the
+/// rest of the file, comments included, stays as it was, and bad names,
+/// URLs and remote binaries are refused before anything is written.
+#[test]
+fn remote_add_list_remove() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let config = ws.join(".tidepack.toml");
+    let before = fs::read_to_string(&config).unwrap();
+
+    ok(
+        &env,
+        &ws,
+        &["remote", "add", "devbox", "ssh://me@devbox:22/~/tp/"],
+    );
+    ok(
+        &env,
+        &ws,
+        &[
+            "remote",
+            "add",
+            "nas",
+            "file:///srv/tp",
+            "--remote-bin",
+            "/opt/tp/tidepack",
+        ],
+    );
+    let listed = json(&env, &ws, &["remote", "list"]);
+    assert_eq!(
+        listed["remotes"],
+        serde_json::json!([
+            {"name": "devbox", "url": "ssh://me@devbox/~/tp", "remote_bin": null},
+            {"name": "nas", "url": "file:///srv/tp", "remote_bin": "/opt/tp/tidepack"},
+        ])
+    );
+    let edited = fs::read_to_string(&config).unwrap();
+    assert!(
+        edited.starts_with(&before),
+        "the existing text changed:\n{edited}"
+    );
+
+    for (name, args) in [
+        ("duplicate", &["remote", "add", "devbox", "ssh://other"][..]),
+        ("bad name", &["remote", "add", "../x", "ssh://other"]),
+        ("scp syntax", &["remote", "add", "other", "devbox:/srv"]),
+        (
+            "shell in remote_bin",
+            &[
+                "remote",
+                "add",
+                "other",
+                "ssh://other",
+                "--remote-bin",
+                "tp;rm -rf ~",
+            ],
+        ),
+        ("remove unknown", &["remote", "remove", "other"]),
+    ] {
+        let output = run(&env, &ws, args);
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert!(text(&output.stderr).contains("hint:"), "{name}");
+    }
+    assert_eq!(
+        fs::read_to_string(&config).unwrap(),
+        edited,
+        "a refusal wrote"
+    );
+
+    ok(&env, &ws, &["remote", "remove", "devbox"]);
+    ok(&env, &ws, &["remote", "remove", "nas"]);
+    let listed = json(&env, &ws, &["remote", "list"]);
+    assert_eq!(listed["remotes"], serde_json::json!([]));
+    let after = fs::read_to_string(&config).unwrap();
+    assert!(after.starts_with(&before), "{after}");
+}

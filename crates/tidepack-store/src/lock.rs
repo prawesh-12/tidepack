@@ -34,6 +34,9 @@ impl StoreLock {
             .create(true)
             .truncate(false)
             .mode(FILE_MODE)
+            // A symlink planted as `store.lock` must not make the lock
+            // truncate and write some other file.
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(path)?;
         let started = Instant::now();
         loop {

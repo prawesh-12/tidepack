@@ -3,6 +3,7 @@
 //! sent and can fail or race on cue.
 
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,13 +24,25 @@ use tidepack_store::{
 use tidepack_testkit::TestEnv;
 use tidepack_transport::proto::{Request, pack_row};
 use tidepack_transport::{
-    LocalRemote, PackPage, Remote, RemoteInfo, Result, SyncError, SyncTarget,
+    LocalRemote, PackPage, Remote, RemoteInfo, Result, ServeOptions, StreamRemote, SyncError,
+    SyncTarget, serve,
 };
+use tokio::net::unix::pipe::{Receiver, Sender};
 
 pub const REMOTE: &str = "origin";
 
 pub fn main_ref() -> RefName {
     RefName::parse("main").unwrap()
+}
+
+/// How the tests reach the remote folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// `LocalRemote`, in this process.
+    InProcess,
+    /// `serve` on a thread, spoken to through a pipe pair by
+    /// `StreamRemote`: every frame crosses a real byte stream.
+    Wire,
 }
 
 /// A repository on machine A, a remote folder, and room for more machines.
@@ -38,10 +51,15 @@ pub struct World {
     identity: age::pq::Identity,
     pub a: Engine,
     pub ws: PathBuf,
+    pub transport: Transport,
 }
 
 impl World {
     pub fn new() -> Self {
+        Self::over(Transport::InProcess)
+    }
+
+    pub fn over(transport: Transport) -> Self {
         let env = TestEnv::new();
         let identity = age::pq::Identity::generate();
         let store = Store::init(
@@ -66,6 +84,7 @@ impl World {
             identity,
             a,
             ws,
+            transport,
         }
     }
 
@@ -83,10 +102,21 @@ impl World {
 
     /// A new session with the remote folder, as a new connection would be.
     pub fn remote(&self) -> Arc<dyn Remote> {
-        Arc::new(LocalRemote::new(
-            self.remote_home(),
-            Some("remote-machine".to_owned()),
-        ))
+        self.remote_at(&self.remote_home())
+    }
+
+    /// A new session with a remote rooted at `home`.
+    pub fn remote_at(&self, home: &Path) -> Arc<dyn Remote> {
+        match self.transport {
+            Transport::InProcess => {
+                Arc::new(LocalRemote::new(home, Some("remote-machine".to_owned())))
+            }
+            Transport::Wire => Arc::new(serve_on_thread(ServeOptions {
+                root: home.to_path_buf(),
+                read_only: false,
+                machine_id: Some("remote-machine".to_owned()),
+            })),
+        }
     }
 
     pub fn remote_dirs(&self) -> StoreDirs {
@@ -131,6 +161,24 @@ impl World {
             },
         )
     }
+}
+
+/// `serve` on its own thread, reading and writing a pipe pair, with a
+/// `StreamRemote` on the other ends. The thread ends when the client
+/// closes its side.
+pub fn serve_on_thread(options: ServeOptions) -> StreamRemote {
+    let (from_client, to_serve) = std::io::pipe().unwrap();
+    let (from_serve, to_client) = std::io::pipe().unwrap();
+    std::thread::spawn(move || {
+        let mut input = from_client;
+        let mut output = to_client;
+        // A client that breaks the protocol ends the thread; the test
+        // sees that through the client.
+        let _ = serve(&mut input, &mut output, &options);
+    });
+    let reader = Receiver::from_owned_fd(OwnedFd::from(from_serve)).unwrap();
+    let writer = Sender::from_owned_fd(OwnedFd::from(to_serve)).unwrap();
+    StreamRemote::new(reader, writer, "test-remote")
 }
 
 pub fn target<'a>(engine: &'a Engine, name: &'a RefName) -> SyncTarget<'a> {

@@ -191,6 +191,75 @@ pub fn load(file: &Path) -> Result<WorkspaceConfig> {
     })
 }
 
+/// Add `[remotes.<name>]` to the config file, keeping everything else
+/// in it (comments, order) as it was.
+pub fn add_remote(file: &Path, name: &str, url: &str, remote_bin: Option<&str>) -> Result<()> {
+    edit(file, |document| {
+        let remotes = document
+            .entry("remotes")
+            .or_insert_with(|| {
+                let mut table = toml_edit::Table::new();
+                table.set_implicit(true);
+                toml_edit::Item::Table(table)
+            })
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("[remotes] in {CONFIG_FILE} is not a table"))?;
+        let mut section = toml_edit::Table::new();
+        section.insert("url", toml_edit::value(url));
+        if let Some(remote_bin) = remote_bin {
+            section.insert("remote_bin", toml_edit::value(remote_bin));
+        }
+        remotes.insert(name, toml_edit::Item::Table(section));
+        Ok(())
+    })
+}
+
+/// Remove `[remotes.<name>]` from the config file.
+pub fn remove_remote(file: &Path, name: &str) -> Result<()> {
+    edit(file, |document| {
+        if let Some(remotes) = document
+            .get_mut("remotes")
+            .and_then(toml_edit::Item::as_table_mut)
+        {
+            remotes.remove(name);
+        }
+        Ok(())
+    })
+}
+
+/// Change the config file through `change`, check the result still loads,
+/// and replace the file atomically.
+fn edit(file: &Path, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+    let text =
+        fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| {
+        Hinted::error(
+            format!("invalid {}: {error}", file.display()),
+            "fix the file first",
+        )
+    })?;
+    change(&mut document)?;
+    let text = document.to_string();
+    toml::from_str::<WorkspaceConfig>(&text)
+        .map_err(|error| anyhow::anyhow!("the edited config would not load: {error}"))?;
+    let folder = file.parent().unwrap_or(Path::new("."));
+    let temp = folder.join(format!(".{CONFIG_FILE}.{}.tmp", std::process::id()));
+    let permissions = fs::metadata(file)?.permissions();
+    {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&temp)
+            .with_context(|| format!("cannot write {}", temp.display()))?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+    }
+    fs::set_permissions(&temp, permissions)?;
+    fs::rename(&temp, file).with_context(|| format!("cannot replace {}", file.display()))?;
+    Ok(())
+}
+
 /// The text `init` writes.
 pub fn initial_config(id: RepoId, name: &str, recipients: &[String]) -> String {
     let recipients = recipients

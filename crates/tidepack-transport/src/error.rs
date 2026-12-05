@@ -10,8 +10,31 @@ pub enum SyncError {
     /// The remote refused a request.
     #[error("the remote refused: {message} ({code})")]
     Remote { code: ErrorCode, message: String },
-    #[error("the remote speaks protocol {remote}; this tidepack speaks {ours}")]
-    ProtocolMismatch { ours: u32, remote: u32 },
+    #[error(
+        "the remote runs tidepack {version} with protocol {remote}; this tidepack speaks {ours}"
+    )]
+    ProtocolMismatch {
+        ours: u32,
+        remote: u32,
+        version: String,
+    },
+    /// `ssh` failed before the remote said anything (exit status 255).
+    #[error("could not connect to {host} over ssh{detail}")]
+    SshFailed { host: String, detail: String },
+    /// The remote shell could not find the tidepack binary.
+    #[error("tidepack is not installed on {host}")]
+    RemoteBinMissing { host: String },
+    /// The first bytes from the remote were not a frame.
+    #[error("something on {host} prints text on login, which breaks the connection")]
+    NoisyLogin { host: String },
+    #[error("{host} stopped responding")]
+    Timeout { host: String },
+    /// The connection ended or broke.
+    #[error("the connection to {host} broke: {detail}")]
+    Disconnected { host: String, detail: String },
+    /// A remote URL that can't be used.
+    #[error("{0}")]
+    BadUrl(String),
     #[error("the remote has no copy of this repository")]
     NoRemoteRepo,
     #[error("ref {name} is not on the remote")]

@@ -4,10 +4,10 @@
 use std::fs;
 use std::os::unix::fs::FileExt;
 
-use tidepack_core::{ObjectId, RefName};
+use tidepack_core::RefName;
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{RefState, seal_ref_record};
-use tidepack_transport::{PullOutcome, PushOptions, SyncError, is_ancestor, pull, push};
+use tidepack_transport::{PullOutcome, PushOptions, SyncError, pull, push};
 
 use crate::support::{World, head, main_ref, object_ids, snap, snap_ref, target, write};
 
@@ -24,7 +24,7 @@ async fn push_main(world: &World) {
 
 #[tokio::test]
 async fn pull_fast_forwards() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     let b = world.machine("desk");
     write(&world.ws, "a.txt", b"one");
@@ -56,7 +56,7 @@ async fn pull_fast_forwards() {
 
 #[tokio::test]
 async fn pull_saves_diverged_local_as_side_ref() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     let b = world.machine("desk");
     write(&world.ws, "a.txt", b"one");
@@ -92,7 +92,7 @@ async fn pull_saves_diverged_local_as_side_ref() {
 
 #[tokio::test]
 async fn pull_rejects_tampered_object() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     write(
         &world.ws,
@@ -164,7 +164,7 @@ fn write_row(world: &World, hidden: &[u8], row: &Row) {
 
 #[tokio::test]
 async fn ref_check_table() {
-    let world = World::new();
+    let world = super::world();
     let main = main_ref();
     let other = RefName::parse("other").unwrap();
     let b = world.machine("desk");
@@ -249,34 +249,4 @@ async fn ref_check_table() {
     pull(b.store(), world.remote().as_ref(), &target(&b, &main))
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn ancestor_cases() {
-    let world = World::new();
-    let store = world.a.store();
-    write(&world.ws, "a.txt", b"1");
-    let s1 = snap(&world.a, &world.ws);
-    write(&world.ws, "a.txt", b"2");
-    snap(&world.a, &world.ws);
-    write(&world.ws, "a.txt", b"3");
-    let s3 = snap(&world.a, &world.ws);
-    let elsewhere = snap_ref(
-        &world.a,
-        &world.env.workspace("other"),
-        &RefName::parse("other").unwrap(),
-    );
-    for (name, ancestor, head, expected) in [
-        ("equal", s3, s3, true),
-        ("ancestor", s1, s3, true),
-        ("descendant", s3, s1, false),
-        ("unknown", ObjectId::from_bytes([7; 32]), s3, false),
-        ("diverged", elsewhere, s3, false),
-    ] {
-        assert_eq!(
-            is_ancestor(store, ancestor, head).unwrap(),
-            expected,
-            "{name}"
-        );
-    }
 }

@@ -2,7 +2,7 @@
 
 How two stores exchange snapshots through a remote: what a remote stores, the messages a client sends it, the rules a remote enforces without a key, and the checks a client makes on everything it gets back. Every remote (another machine over SSH, a folder, an S3 bucket) is **untrusted storage** ([ADR 0016](../adr/0016-remotes-are-untrusted-storage.md)): it never sees an object id, an object boundary, a file name, a file size or a ref name.
 
-The messages below are what `tidepack serve` will receive over a pipe; their framing on the pipe is specified when `serve` ships. In-process, the same calls go through the `Remote` trait in `tidepack-transport`, and `LocalRemote` serves a folder directly with the same rules.
+Over `ssh://` and `file://`, the messages below travel as [frames](#frames) between the client and `tidepack serve --stdio` ([below](#serve)). In-process, the same calls go through the `Remote` trait in `tidepack-transport`, and `LocalRemote` serves a folder directly with the same rules; the sync tests run over both.
 
 ## What a remote stores
 
@@ -38,7 +38,7 @@ Each request and reply is one JSON object with a type field `t`. Unknown fields 
 
 | Request `t` | Fields | Body | Reply |
 |---|---|---|---|
-| `hello` | `protocol: 1`, `tool_version`, `repo_id` | — | `hello_ok { protocol, exists, machine_id? }` |
+| `hello` | `protocol: 1`, `tool_version`, `repo_id` | — | `hello_ok { protocol, tool_version, exists, machine_id? }` |
 | `init_repo` | `repo_id` | `u32 len + sealed config`, then each key file as `u32 len + bytes` | `ok` |
 | `sealed_config` / `key_files` | — | — | `ok`, body: the config / the key files, each `u32 len + bytes` |
 | `put_key_file` | — | the key file | `ok` |
@@ -53,7 +53,7 @@ Each request and reply is one JSON object with a type field `t`. Unknown fields 
 | `lease_acquire` / `lease_renew` / `lease_release` | `ttl_ms` / `lease_id`, `ttl_ms` / `lease_id` | — | `lease { lease_id, expires_ms }` / `lease { … }` / `ok` |
 | `bye` | — | — | (the connection closes) |
 
-A ref in a reply is `{hidden, version, fence, owner, lease_expires_ms, sealed}`, with `sealed` in base64. Integers are little-endian. Every call other than `hello` needs a `hello` first.
+A ref in a reply is `{hidden, version, fence, owner, lease_expires_ms, sealed}`, with `sealed` in base64. Integers are little-endian. Every call other than `hello` needs a `hello` first. A remote answers `hello` with `hello_ok` even when the client's protocol differs, so the client can name the remote's version; every later call is then refused with `protocol_mismatch`.
 
 Any request can get `err { code, message }`:
 
@@ -65,6 +65,8 @@ Any request can get `err { code, message }`:
 | `corrupt_upload` | A pack's bytes don't hash to its id, or its header, trailer or size are wrong |
 | `not_found` | No such pack, lease or repository |
 | `limit` | Over a limit below |
+| `protocol` | A frame or message the remote can't read, a request id that doesn't increase, a call before `hello`, a bad id; the remote closes the connection after this |
+| `read_only` | A write (`init_repo`, `put_key_file`, `put_pack`, `cas_ref`, a lease) to a remote served with `--read-only` |
 | `internal` | Anything else |
 
 ### Limits
@@ -76,10 +78,68 @@ Everything a remote sends back is bounded, so a hostile remote can't make a clie
 | Packs per `list_packs` page | 10,000 |
 | Ids per `has_packs` or `get_footers` | 10,000 (clients ask for 16 footers at a time) |
 | Ranges per `get_ranges` | 1,024, at most 64 MiB in all; each reply exactly the length asked |
+| A frame header / body | 1 MiB / 64 MiB |
+| Requests in flight on one connection | 4 |
 | A pack | 64 MiB |
 | A sealed footer | 16 MiB |
 | A key file, the sealed config, a sealed ref record | 64 KiB |
 | An upload lease | 1 ms to 24 hours |
+
+## Frames
+
+```text
+frame := header_len u32 LE | header (UTF-8 JSON object) | body_len u64 LE | body
+```
+
+- The header is one message of the table above, with a request id `rid` (u64) after its fields: `{"t":"put_pack","pack_id":"…","rid":7}`. A reply echoes its request's `rid`.
+- Request ids start at 1 and increase on each connection. `serve` handles requests strictly in order, one at a time; the client keeps up to 4 in flight and matches replies by `rid`, in order.
+- Limits are checked before anything is allocated, and a body is read as it arrives, never allocated up front from the length the peer sent.
+- An over-limit frame, a header that isn't a JSON object of a known message, or a frame cut short: `serve` answers `err { code: "protocol" }` and closes. A clean end of the stream between frames is a normal close.
+
+## `serve`
+
+`tidepack serve --stdio [--root <path>] [--read-only]` serves one client on stdin and stdout. It is synchronous; it writes nothing to stdout but frames, and logs to stderr.
+
+- **The store root** is `--root` (a leading `~/` is the serving user's home) or the machine's default (`TIDEPACK_HOME`, usually `~/.local/share/tidepack`). The repository is `<root>/<repo id>/`, named by `hello`'s `repo_id`, which must be exactly 32 lowercase hex digits. If that folder doesn't exist, `hello_ok` says `exists: false` and the client may send `init_repo`.
+- **No key.** `serve` never loads a key or an identity and never opens the index half of a store; it reads `machine.toml` only for the machine id, and creates nothing in the config folder.
+- **The client is untrusted too.** Every path is built from the root and ids `serve` has parsed, never from client text. Inside the repository folder, every file and folder is opened one name at a time with `O_NOFOLLOW`; a symlink anywhere (the repository folder, `packs/`, a pack's folder, a pack, a key file, `meta.db`) is refused. Frame, id-count and range limits are checked before reading or allocating.
+- **`--read-only`** refuses every write with `read_only`; reads work as usual. For a key that may only pull.
+- **On `bye` or the end of input,** the upload leases this connection took are released, and `serve` exits 0. After a `protocol` error it exits 1.
+
+## Remote URLs
+
+| Form | Meaning |
+|---|---|
+| `file:///abs/path` | A store root on this machine. `serve` runs as a child process of this tidepack. |
+| `ssh://[user@]host[:port]` | The remote machine's default store root, so a push lands in that machine's own store. |
+| `ssh://[user@]host[:port]/abs/path`, `…/~/path` | A store root on the remote; `/~/` is the remote user's home. |
+| `s3://bucket/prefix` | Object storage (not in this build yet). |
+
+scp syntax (`host:path`) is refused as ambiguous; the error shows the `ssh://` spelling. A user name and host may only use `a-z A-Z 0-9 . _ -` (an IPv6 address goes in brackets), and neither may start with `-`, so nothing in a URL can reach `ssh` as an option. A URL is stored, and its refs remembered, in its normal form (default port 22 dropped, no trailing `/`).
+
+### Starting `serve` over SSH
+
+```text
+<ssh> -o BatchMode=yes -o ServerAliveInterval=15 [-p port] [user@]host -- <remote_bin> serve --stdio [--root '<path>']
+```
+
+- `<ssh>` is `$TIDEPACK_SSH_COMMAND` if set, run as `sh -c '<value> "$@"' sh <args…>` (as git runs `GIT_SSH_COMMAND`), else `ssh`.
+- `<remote_bin>` is the remote's `remote_bin` from `.tidepack.toml`, else `tidepack`. It may only use `a-z A-Z 0-9 / . _ - + ~` and may not start with `-`: it ends up in a remote shell command, and the config file may have come with someone else's project.
+- `<path>` is single-quoted, each `'` written `'\''`, because ssh joins its arguments into one shell string on the remote.
+- Host-key checking is never turned off. An unknown host fails under `BatchMode`; the fix is to `ssh host` once by hand and check the fingerprint.
+
+### What the client reports
+
+| Situation | How it is told apart | Error |
+|---|---|---|
+| ssh couldn't log in | `ssh` exits 255 before any reply | could not connect to `host` over ssh (with ssh's last stderr line) |
+| No tidepack on the remote | exit 127, or stderr says "not found", before any reply | tidepack is not installed on `host` |
+| A login script prints text | the first bytes aren't a frame | something on `host` prints text on login |
+| Another protocol | `hello_ok.protocol` ≠ 1 | `host` runs tidepack X with protocol P |
+| No reply for 120 s | a timer per request; the connection is then dropped | `host` stopped responding |
+| The stream ends or breaks later | | the connection to `host` broke |
+
+The client keeps the last 16 KiB of the remote's stderr for these messages and logs it at debug level. A `serve` child is killed if the client exits without closing the connection.
 
 ## What a remote enforces
 

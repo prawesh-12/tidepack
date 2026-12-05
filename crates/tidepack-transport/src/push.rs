@@ -70,6 +70,7 @@ pub(crate) async fn connect(store: &Store, remote: &dyn Remote, create: bool) ->
         return Err(SyncError::ProtocolMismatch {
             ours: PROTOCOL,
             remote: info.protocol,
+            version: info.tool_version,
         });
     }
     if info.exists {

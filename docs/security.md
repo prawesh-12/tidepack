@@ -41,5 +41,7 @@ Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.o
 - No `unsafe` code in Tidepack's own crates.
 - Every decoder of untrusted bytes is fuzzed, and never panics.
 - Everything a remote sends back is bounded and checked before it's used: page and reply sizes, footers that must fit their pack exactly, ranges of exactly the length asked ([sync protocol](formats/wire-protocol.md#limits)).
+- `tidepack serve` treats its client as untrusted too, since a storage box may serve several people's keys: ids are validated before they name anything, no path comes from client text, nothing is opened through a symlink (`O_NOFOLLOW`, one name at a time), and limits are checked before allocating ([serve](formats/wire-protocol.md#serve)). `--read-only` and an `authorized_keys` forced command lock a key down ([storage box guide](guides/storage-box.md)).
+- SSH host-key checking is never turned off, and nothing in a remote URL or a config file can become an `ssh` option or remote shell syntax ([remote URLs](formats/wire-protocol.md#remote-urls)).
 - Releases carry signed build-provenance attestations and an SBOM; crates are published with short-lived tokens only; CI actions are pinned to commit SHAs ([ADR 0017](adr/0017-release-supply-chain.md)).
 - An outside security review happens before 1.0.

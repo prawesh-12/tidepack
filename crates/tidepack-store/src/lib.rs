@@ -44,6 +44,6 @@ pub use remotes::{IndexedPack, SeenRef};
 pub use storage::{
     CasOutcome, CasRequest, HiddenRef, KeyFile, Lease, PackInfo, RemoteRef, StorageSide,
 };
-pub use store::{InitParams, Store};
+pub use store::{InitParams, Store, tool_version};
 pub use verify::{Problem, VerifyOptions, VerifyReport, verify};
 pub use writer::{CommitOutcome, CommitRequest, RefUpdate, StoredEntry, WriteOptions, WriteTxn};

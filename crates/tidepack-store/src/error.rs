@@ -47,6 +47,9 @@ pub enum StoreError {
     },
     #[error("upload lease {0} is not held (expired or released)")]
     LeaseGone(String),
+    /// A symlink or a non-folder where the store expects a folder or file.
+    #[error("refusing {0}: it is a symlink or not what the store expects there")]
+    UnsafePath(String),
     #[error(transparent)]
     Decode(#[from] DecodeError),
     #[error(transparent)]
@@ -95,3 +98,9 @@ fn holder(pid: &Option<u32>) -> String {
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+impl From<rustix::io::Errno> for StoreError {
+    fn from(errno: rustix::io::Errno) -> Self {
+        Self::Io(io::Error::from(errno))
+    }
+}

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 pub use mutate::mutate;
 pub use strategy::{TreeGenConfig, arb_tree};
-pub use testenv::TestEnv;
+pub use testenv::{TestEnv, tidepack_binary};
 pub use tree::{TreeDiff, diff_trees, materialize, read_tree};
 
 /// A folder described independently of any filesystem.

@@ -40,6 +40,8 @@ allow = []                # paths allowed through the secret scan
 
 Every section except `[workspace]` may be left out; the values above are the defaults (except the examples in `[include]` and `[remotes]`).
 
+`tidepack remote add|remove` edit `[remotes]` in place, keeping the rest of the file (comments and order) as it was. A remote's name is 1 to 32 of `a-z A-Z 0-9 - _`, starting with a letter or digit; its `url` is one of the [remote URLs](wire-protocol.md#remote-urls), stored in its normal form; `remote_bin` may only use `a-z A-Z 0-9 / . _ - + ~` and may not start with `-`.
+
 ## `machine.toml`
 
 In `$TIDEPACK_CONFIG_DIR` (default `~/.config/tidepack/`), made on first use, mode `0600`:
