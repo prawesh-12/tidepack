@@ -2,7 +2,7 @@
 
 Every Tidepack repository is encrypted. There is no plaintext mode: a master key is made at `init`, wrapped with `age` for each identity allowed to open the store, and every working key is derived from it. Object contents, pack footers and small metadata records are sealed with XChaCha20-Poly1305, and their lengths are padded with Padmé.
 
-Status: **implemented** (layer 05). Everything on this page is part of the format.
+Status: **implemented**. Everything on this page is part of the format.
 
 ## Keys
 
@@ -62,7 +62,7 @@ aad    = "tidepack pack footer v1" || repo_id (16 bytes) || pack header (8 bytes
 stored = nonce (24) || XChaCha20Poly1305(footer_key).encrypt(nonce, inner, aad)
 ```
 
-The footer plaintext starts with its entry count (see the pack format, layer 06), so the zero padding can be removed unambiguously.
+The footer plaintext starts with its entry count (see the [pack format](pack.md)), so the zero padding can be removed unambiguously.
 
 ## Sealing a record
 

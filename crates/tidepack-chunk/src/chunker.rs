@@ -9,7 +9,7 @@ use crate::field::{add_mod_p, mul_mod_p, sub_mod_p};
 use crate::keys::ChunkKeys;
 use crate::params::ChunkParams;
 
-/// The batch width for the AES step. The paper allows any batching that keeps
+/// The batch width for the AES stage. The paper allows any batching that keeps
 /// the canonical decisions; 64 fills the AES pipeline once per 64 positions.
 const AES_BATCH: usize = 64;
 

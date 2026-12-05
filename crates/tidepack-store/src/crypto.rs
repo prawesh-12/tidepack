@@ -126,7 +126,7 @@ fn cap_for(kind: ObjectKind) -> usize {
 }
 
 /// Seal a pack footer. The plaintext starts with its own entry count, so the
-/// zero padding can be stripped by the pack parser (layer 06).
+/// zero padding can be stripped by the pack parser.
 pub fn seal_footer(
     keys: &RepoKeys,
     repo_id: RepoId,

@@ -52,7 +52,7 @@ pub enum ObjectIdError {
 
 /// The secret key that turns plaintext into object ids.
 ///
-/// Stored in key files (layer 05); zeroed on drop and never printed.
+/// Derived from the master key held in key files; zeroed on drop and never printed.
 pub struct IdKey([u8; 32]);
 
 impl IdKey {

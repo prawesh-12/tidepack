@@ -2,7 +2,7 @@
 
 A pack is one append-only file of sealed objects, a sealed footer that indexes them, and a short plaintext trailer. The same bytes are used on local disk, on an SSH remote and in S3: pushes copy packs as they are.
 
-Status: **implemented** (layer 06). Everything on this page is part of the format.
+Status: **implemented**. Everything on this page is part of the format.
 
 ## Layout
 
@@ -63,7 +63,7 @@ A writer seals a pack when the next entry would take its entry bytes past **32 M
 5. Rename the file to `packs/ab/<id>.pack`.
 6. `fsync` `packs/ab/`.
 
-After step 6 the pack is durable and immutable, but it is **not part of the store** until the single SQLite commit that records it (see [architecture](../architecture.md)). A pack on disk with no row in `meta.db` is an orphan that gc removes.
+After the folder fsync the pack is durable and immutable, but it is **not part of the store** until the single SQLite commit that records it (see [architecture](../architecture.md)). A pack on disk with no row in `meta.db` is an orphan that gc removes.
 
 ## Opening a pack
 

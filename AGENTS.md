@@ -1,6 +1,6 @@
 # Tidepack: instructions for Codex and other agents
 
-**Read [CLAUDE.md](CLAUDE.md) in full before doing anything.** It's the one set of instructions for every agent in this repo: what Tidepack is, the layer-by-layer workflow, commands, rules and gotchas.
+**Read [CLAUDE.md](CLAUDE.md) in full before doing anything.** It's the one set of instructions for every agent in this repo: what Tidepack is, the plan-driven workflow, commands, rules and gotchas.
 
 This file exists only because Codex looks for `AGENTS.md`. Don't add instructions here; add them to `CLAUDE.md`, so the two never drift apart.
 

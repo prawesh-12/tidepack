@@ -2,7 +2,7 @@
 
 This page fixes the bytes of every object Tidepack stores: chunks, trees and snapshots. The same object must encode to the same bytes on every machine and every version, because an object's id is the keyed hash of those bytes.
 
-Status: **implemented** (layer 03). The source of truth for object ids and encodings.
+Status: **implemented**. The source of truth for object ids and encodings.
 
 ## Ids
 

@@ -320,7 +320,7 @@ for value in &mut value {
 
 ### When to prefer `iterators` loops (`.iter()` and `.into_iter()`)
 * When you are `transforming collections` or `Option/Results`.
-* You can **compose multiple steps** elegantly.
+* You can **compose multiple operations** elegantly.
 * No need for early exits.
 * You need support for indexed values with `.enumerate`.
 ```rust
@@ -353,7 +353,7 @@ for value in vec.iter().enumerate()
 * Prefer `iter` over `into_iter` unless you don't need the ownership of the collection.
 * Prefer `iter` over `into_iter` for collections that inner type implements `Copy`, e.g. `Vec<i32>`.
 * **Never implement (or derive) both `Copy` and `Iterator` on the same type.** Copying an iterator and advancing one copy leaves the other untouched, which silently yields wrong results -- it is a well-known footgun. The standard library hit exactly this: it is why `Range` historically could not be `Copy`, and why the new `core::range` types (stabilized in Rust 1.96) implement `IntoIterator` instead of `Iterator` so they *can* be `Copy`. If you need an iterator on a `Copy` type, implement `IntoIterator` and return a separate iterator struct.
-* For summing numbers prefer `.sum` over `.fold`. `.sum` is specialized for summing values, so the compiler knows it can make optimizations on that front, while fold has a blackbox closure that needs to be applied at every step. If you need to sum by an initial value, just added in the expression `let my_sum = [1, 2, 3].sum() + 3`.
+* For summing numbers prefer `.sum` over `.fold`. `.sum` is specialized for summing values, so the compiler knows it can make optimizations on that front, while fold has a blackbox closure that needs to be applied to every element. If you need to sum by an initial value, just added in the expression `let my_sum = [1, 2, 3].sum() + 3`.
 
 ## 1.6 Comments: Context, not Clutter
 
@@ -419,7 +419,7 @@ fn computation() {
 
 ### ✅ Breaking up long functions over commenting them
 
-If you find yourself writing a long comment explaining "what", "how" or "each step" in a function, it might be time to split it. So the suggestion is to refactor. This can be beneficial not only for readability, but testability:
+If you find yourself writing a long comment explaining "what", "how" or "each stage" in a function, it might be time to split it. So the suggestion is to refactor. This can be beneficial not only for readability, but testability:
 
 #### ❌ Instead of:
 ```rust

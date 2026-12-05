@@ -520,7 +520,7 @@ impl PackReport {
     }
 }
 
-/// Re-hash the whole file and check every object (layer 13's `verify`).
+/// Re-hash the whole file and check every object (used by `verify`).
 pub fn verify_pack_file(path: &Path, crypto: Arc<RepoCrypto>) -> Result<PackReport> {
     let mut hasher = blake3::Hasher::new();
     let mut file = File::open(path)?;

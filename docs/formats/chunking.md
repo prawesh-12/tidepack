@@ -2,7 +2,7 @@
 
 Tidepack splits file content into chunks so that a small edit changes only a few of them. Chunk boundaries are a **keyed** function of the content: the same bytes cut at the same places for one repository, and at unrelated places for another. A storage server cannot recompute the boundaries, so it cannot fingerprint files from their cut points.
 
-Status: **implemented** (layer 04). Parameters below are part of the format.
+Status: **implemented**. Parameters below are part of the format.
 
 ## Size rule
 
@@ -28,7 +28,7 @@ A small file costs one keyed hash and no chunker work. The size rule is key-inde
 
 Chunk lengths are `min_len + X`, where `X` is geometric with mean `lambda` and capped at `max_len - min_len`. The mean chunk is about 768 KiB. The cap is hit with probability `e^-7.5 ≈ 0.06%`.
 
-These values and the algorithm name are stored in `meta.db` at `init` (layer 07) and always read back from the store. A newer Tidepack with different defaults must not move boundaries in an existing repository.
+These values and the algorithm name are stored in `meta.db` at `init` and always read back from the store. A newer Tidepack with different defaults must not move boundaries in an existing repository.
 
 ## Chk-PHTE
 
@@ -79,7 +79,7 @@ This does not hide everything:
 - identical plaintext chunks have identical ids and lengths;
 - a file's total length follows from its chunks.
 
-Layer 05's padding and layer 06's packing reduce what a storage server sees. A server that cannot compute ids also cannot use the size rule to fingerprint small files.
+Padding ([encryption](encryption.md)) and packing ([pack format](pack.md)) reduce what a storage server sees. A server that cannot compute ids also cannot use the size rule to fingerprint small files.
 
 ## Compression
 

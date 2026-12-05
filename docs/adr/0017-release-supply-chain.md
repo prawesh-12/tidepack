@@ -22,5 +22,5 @@ Tidepack holds people's keys and moves their code between machines. A compromise
 
 ## Consequences
 - A user can check that a binary was built from this repository by its CI.
-- Releasing takes a manual approval step, and dependency updates arrive as small reviewed pull requests.
+- Releasing needs a manual approval, and dependency updates arrive as small reviewed pull requests.
 - Fuzzing and the outside review cost time before 1.0; they're release gates, not nice-to-haves.

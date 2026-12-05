@@ -12,7 +12,7 @@ Old snapshots must be forgotten and unused data deleted, or stores grow forever.
 |---|---|---|
 | Delete as soon as unused | Simple | Races with concurrent pushes and snapshots |
 | A global lock for the whole gc run | Safe | Blocks pushes and hook snapshots for the whole run |
-| **Two phases: mark, then delete only after a grace period, a fresh re-mark and a lease check** (in the spirit of [restic's prune design](https://restic.readthedocs.io/en/stable/100_references.html)) | Safe without long locks | Space is freed later, not at once |
+| **Mark, then delete only after a grace period, a fresh re-mark and a lease check** (in the spirit of [restic's prune design](https://restic.readthedocs.io/en/stable/100_references.html)) | Safe without long locks | Space is freed later, not at once |
 
 ## Decision
 - Retention forgets old snapshots. By default it keeps every ref's head (side refs and forks included), the newest 50, the newest per hour for 48 hours and the newest per day for 30 days. Side refs are deleted only by the user, never by gc.

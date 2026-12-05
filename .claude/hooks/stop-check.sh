@@ -21,7 +21,7 @@ if links=$(grep -rEn --include='*.md' --exclude-dir=extras --exclude-dir=target 
   exit 2
 fi
 
-# Before layer 01 there's no Cargo workspace yet, so there's nothing to check.
+# Before the workspace is scaffolded there's no Cargo.toml yet, so there's nothing to check.
 [ -f Cargo.toml ] || exit 0
 command -v cargo >/dev/null 2>&1 || exit 0
 

@@ -12,7 +12,7 @@ Snapshots go to other machines, backup disks and S3 buckets. A stolen bucket mus
 |---|---|---|
 | Optional encryption (a plaintext mode) | Simpler debugging | Two formats to secure and test; keyed ids and keyed chunking need a key anyway |
 | [age](https://age-encryption.org/v1) for every object | One well-reviewed tool | About 200 bytes and a public-key operation per object |
-| **One master key wrapped with age per recipient; XChaCha20-Poly1305 per object; Padmé padding** | 40 bytes plus at most 12% per object, over 1 GB/s; many people, machines or hardware keys can each unwrap the master key; sizes are blurred | Two layers of cryptography to get right |
+| **One master key wrapped with age per recipient; XChaCha20-Poly1305 per object; Padmé padding** | 40 bytes plus at most 12% per object, over 1 GB/s; many people, machines or hardware keys can each unwrap the master key; sizes are blurred | Two kinds of cryptography to get right |
 
 The master-key pattern is the one [restic](https://restic.readthedocs.io/en/stable/100_references.html) and Borg use.
 

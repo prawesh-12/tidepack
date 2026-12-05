@@ -3,11 +3,11 @@
 A command-line tool, `tidepack`, that snapshots a coding agent's whole workspace (files, chosen build folders, the agent's session), restores it, forks it, and hands it off between machines over SSH or S3. The product is the CLI; Rust is the language it's written in.
 
 - **How it works and why:** [`docs/`](docs/README.md): [architecture](docs/architecture.md), [decisions (ADRs)](docs/adr/README.md), [formats](docs/formats/README.md).
-- **The build plan:** `extras/implementation/00_README.md`. `extras/` is the maintainer's private planning folder: git-ignored, never pushed, and missing from public clones. If it isn't there, work from `docs/` and the issue you were given, and skip the plan-only steps below.
+- **The build plan:** `extras/implementation/00_README.md`. `extras/` is the maintainer's private planning folder: git-ignored, never pushed, and missing from public clones. If it isn't there, work from `docs/` and the issue you were given, and skip the plan-only items below.
 
 ## Public `docs/` vs private `extras/`
 - **`docs/` is public** and is committed. It holds everything a contributor or user needs: architecture, ADRs, format specs, guides, diagrams.
-- **`extras/` is private** (design notes, the layer-by-layer plan, task lists). Nothing in it is ever committed.
+- **`extras/` is private** (design notes, the build plan, task lists). Nothing in it is ever committed.
 - **No committed file may link to or depend on `extras/`.** Naming it in plain text, as here, is fine. When plan content is needed publicly, rewrite it for `docs/`; don't copy planning notes, task lists or personal notes.
 - Keep `docs/` true to the code in the same pull request:
   - a new architectural decision gets an ADR (copy `docs/adr/0000-template.md`);
@@ -16,11 +16,11 @@ A command-line tool, `tidepack`, that snapshots a coding agent's whole workspace
   - a feature that ships gets its guide in `docs/guides/`.
 
 ## How to work in this repo
-1. Open `extras/implementation/00_README.md` (if present). Find the first layer not ticked in **Progress**.
-2. Read that layer file top to bottom before writing code. Do its **Tasks** in order. Each task names a test: write it, make it pass, then move on.
-3. Stay inside the layer's "In this layer" list. Don't build anything from a later layer early.
-4. The layer is done only when every box in its **Done checklist** is ticked and the full test suite passes. Then tick it in Progress.
-5. Specs marked 🔒 (byte formats, SQL schema, protocol messages, exit codes, paths) are pinned. To change one: edit the spec first (the `docs/formats/` page once that part has shipped, otherwise the layer file), add a row to the change log in `00_README.md`, add an ADR if it's a new decision, then change the code. Never change a format silently.
+1. Open `extras/implementation/00_README.md` (if present). Find the first plan file not ticked in **Progress**.
+2. Read that plan file top to bottom before writing code. Do its **Tasks** in order. Each task names a test: write it, make it pass, then move on.
+3. Stay inside the plan file's in-scope list. Don't build anything from a later plan file early.
+4. A plan file is done only when every box in its **Done checklist** is ticked and the full test suite passes. Then tick it in Progress.
+5. Specs marked 🔒 (byte formats, SQL schema, protocol messages, exit codes, paths) are pinned. To change one: edit the spec first (the `docs/formats/` page once that part has shipped, otherwise the plan file), add a row to the change log in `00_README.md`, add an ADR if it's a new decision, then change the code. Never change a format silently.
 6. A Stop hook (`.claude/hooks/stop-check.sh`, set up in `.claude/settings.json`) won't let you finish a turn while `cargo fmt --check` or `clippy -D warnings` fails. Fix the code; don't bypass the hook. When a lint really doesn't apply, use `#[expect(lint, reason = "…")]`, never a bare `#[allow]`.
 7. Not sure about a format or a rule? Check `docs/formats/` and `docs/adr/`, then `grep -rn "🔒" extras/implementation/`. Still unsure: ask, don't guess, and write the answer into the right file.
 
@@ -28,11 +28,11 @@ A command-line tool, `tidepack`, that snapshots a coding agent's whole workspace
 | When you are… | Use | What it decides |
 |---|---|---|
 | writing, changing or reviewing Rust code | `rust-best-practices` | ownership, errors, lints, dispatch, comments. Read only the chapter you need |
-| writing, changing, reviewing or deleting **any** test | `test-audit` | run its authoring gate (questions 1.1–1.4 and the junk-pattern list) before each test; its "Tidepack" section says how it fits the layer files |
+| writing, changing, reviewing or deleting **any** test | `test-audit` | run its authoring gate (questions 1.1–1.4 and the junk-pattern list) before each test; its "Tidepack" section says how it fits the plan files |
 
 - Load the skill **before** the work, not after.
-- Order of authority: this file and the current layer file, then the skills' "Tidepack" sections, then the rest of the skills.
-- If a planned test in a layer file fails the test-audit gate, don't write it. Fold it into the test that owns the contract, update the layer's Tests table, and add a change-log row.
+- Order of authority: this file and the current plan file, then the skills' "Tidepack" sections, then the rest of the skills.
+- If a planned test in a plan file fails the test-audit gate, don't write it. Fold it into the test that owns the contract, update that file's Tests table, and add a change-log row.
 
 ## Commands
 ```bash
@@ -75,7 +75,7 @@ cargo deny check
 - Every test that touches a store uses `TestEnv` from `tidepack-testkit`. Never `std::env::set_var` in tests; pass `Paths`, set env vars only on child `Command`s.
 - Tests must never touch the real `~/.local/share/tidepack`, `~/.claude`, `~/.codex` or the user's identity file.
 - Fake secrets in tests are built at runtime from pieces, never written as literals (GitHub push protection and our own scanner would flag them).
-- New behaviour gets an EARS acceptance line in its layer file and a named test that passes the `test-audit` gate.
+- New behaviour gets an EARS acceptance line in its plan file and a named test that passes the `test-audit` gate.
 - `insta` snapshots only for byte and output contracts (golden encodings, `--json` shapes, merged hook JSON), never for internal values.
 
 ## Gotchas (each one has bitten someone)
@@ -89,4 +89,4 @@ cargo deny check
 - Agent session formats change between versions: keep fixtures per version, and copy unknown formats untouched.
 
 ## Keep this file short
-Only commands, rules and gotchas that apply to most sessions. Layer-specific detail belongs in the layer files; design detail belongs in `docs/`. If you correct the same mistake twice, add one line under Gotchas.
+Only commands, rules and gotchas that apply to most sessions. Plan-specific detail belongs in the plan files; design detail belongs in `docs/`. If you correct the same mistake twice, add one line under Gotchas.

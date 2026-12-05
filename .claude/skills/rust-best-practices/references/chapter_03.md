@@ -6,7 +6,7 @@ The **golden rule** of performance work:
 
 Rust code is often already pretty fast - don't "optimize" without evidence. Optimize only after finding bottlenecks.
 
-### A good first steps
+### Good first moves
 * Use `--release` flag on you builds (might sound dummy, but it is quite common to hear people complaining that their Rust code is slower than their X language code, and 99% of the time is because they didn't use the `--release` flag).
 * `$ cargo clippy -- -D clippy::perf` gives you important tips on best practices for performance.
 * [`cargo bench`](https://doc.rust-lang.org/cargo/commands/cargo-bench.html) is a cargo tool to create micro-benchmarks and test different code solutions. Write a test scenario and bench you solution against the original code, if your improvement is larger than 5%, might be a good performance improvement.

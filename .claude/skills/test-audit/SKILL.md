@@ -36,7 +36,7 @@ Do not accept vague answers such as:
 - "makes sure it works"
 - "protects the implementation"
 
-The answer should identify what a user, caller, protocol, package, platform, storage layer, release artifact, or other independent consumer can observe.
+The answer should identify what a user, caller, protocol, package, platform, storage backend, release artifact, or other independent consumer can observe.
 
 ### 1.2 What credible regression makes it fail?
 
@@ -48,7 +48,7 @@ A useful test has a concrete failure mode. If no plausible regression can be ide
 
 Identify the current primary owner of the contract.
 
-Each contract should have one primary test owner at the strongest boundary that can observe the behavior. Another layer is justified only when it protects a distinct risk that the stronger owner cannot reach, such as a transport, lifecycle, packaging, persistence, compatibility, or integration failure.
+Each contract should have one primary test owner at the strongest boundary that can observe the behavior. Another test level is justified only when it protects a distinct risk that the stronger owner cannot reach, such as a transport, lifecycle, packaging, persistence, compatibility, or integration failure.
 
 Prefer extending an existing table-driven case, fixture, or boundary suite over creating a near-duplicate test. Consolidate duplicated setup when making the change.
 
@@ -81,7 +81,7 @@ A bug regression test must fail on the pre-fix code for the intended reason and 
 
 A regression test that never demonstrably failed proves the test setup or mock more than the fix.
 
-One regression test at the owner boundary should cover the bug. Do not replay the same bug scenario at every layer the behavior crosses unless another layer has a distinct contract of its own.
+One regression test at the owner boundary should cover the bug. Do not replay the same bug scenario at every level the behavior crosses unless another level has a distinct contract of its own.
 
 ---
 
@@ -96,7 +96,7 @@ The following patterns are the shared audit checklist. A new test matching one o
 - **Private predicate or call-shape tests duplicated at real boundaries**: tests for an internal helper when a stronger boundary already verifies the resulting behavior.
 - **Duplicate invocations of the same contract**: multiple tests that execute the same behavior without a distinct failure mode.
 - **Provider-local replays of shared helpers**: tests that prove a shared helper through every provider instead of testing the shared contract once and the provider-specific behavior separately.
-- **Tests whose only purpose is preserving test-only exports, globals, wrappers, or indirection layers**.
+- **Tests whose only purpose is preserving test-only exports, globals, wrappers, or indirection levels**.
 - **Dead production code whose only callers are tests**.
 - **Expected values produced by the helper, renderer, formatter, or generator under test**: the test obtains the expected answer from the implementation instead of an independent oracle.
 - **Mocks that implement the asserted behavior**: a mock can make the test pass without exercising the real contract.
@@ -144,31 +144,31 @@ A retained test that fails on the baseline is a possible product bug, not an aut
 
 # Tidepack
 
-In this repository the current layer file of the maintainer's private plan (`extras/implementation/NN_*.md`,
+In this repository the current plan file of the maintainer's private plan (`extras/implementation/NN_*.md`,
 git-ignored; if it's missing, the issue or ADR you're working from) decides which tests should
 exist: its **Tests** table and its **Acceptance criteria** (each criterion names the test that owns it).
 This skill decides whether a given test earns its place and what shape it takes.
 
-- **Planned tests still pass the gate.** Answer 1.1–1.4 for each one before writing it. The layer's
+- **Planned tests still pass the gate.** Answer 1.1–1.4 for each one before writing it. The plan file's
   acceptance criterion is usually the answer to 1.1. If a planned test fails the gate (for example it only
   counts cache hits or restates a constant), don't write it: fold it into the real owner, or drop it, and
-  update the layer file's Tests table and the change log in `extras/implementation/00_README.md`.
+  update the plan file's Tests table and the change log in `extras/implementation/00_README.md`.
 - **Several planned names can be one test.** Names in the Tests table that protect the same contract
-  become rows of one table-driven test; keep each planned name as the row name so the layer file still
+  become rows of one table-driven test; keep each planned name as the row name so the plan file still
   maps to code.
-- **A test that isn't in the layer file** needs a row added to that file's Tests table, saying which
+- **A test that isn't in the plan file** needs a row added to that file's Tests table, saying which
   acceptance criterion or credible regression it guards.
 - **Strongest owners in this codebase:** byte formats → golden vectors in `tidepack-core` / pack tests;
   snapshot ↔ restore correctness → `snap_restore_property`; crash safety → the failpoint and crash-loop
-  tests; sync → the layer 15 suite run over every transport; user stories → `tidepack-e2e` `story_*` tests.
-  Don't replay these contracts at other layers.
+  tests; sync → the sync-protocol suite run over every transport; user stories → `tidepack-e2e` `story_*` tests.
+  Don't replay these contracts at other levels.
 - **Allowed seams:** the `failpoints` cargo feature, `TestEnv` / `Paths`, and `TIDEPACK_SSH_COMMAND` are
   deliberate test seams listed in the plan. Don't add new test-only seams without a change-log row.
 - Run only what changed: `cargo nextest run -p <crate>` (or `-p <crate> <module>::`); the full suite at
-  the end of the layer.
+  the end of the plan file.
 
 # Auditing or pruning tests
 
 For an audit of existing tests or a campaign over a whole area (discovery, candidate evidence,
-layer planning, cutover, preservation review, validation and the handoff report), read
+level planning, cutover, preservation review, validation and the handoff report), read
 `references/audit-and-campaign.md` first.

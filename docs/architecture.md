@@ -145,7 +145,7 @@ flowchart LR
     D --> E["5. COMMIT (synchronous = FULL)"]
 ```
 
-A crash before step 5 leaves the previous state untouched (the new packs are orphans that gc removes). After step 5 the snapshot fully exists. The SQLite commit is the single moment a snapshot starts to exist.
+A crash before the SQLite commit (5) leaves the previous state untouched (the new packs are orphans that gc removes). After it the snapshot fully exists. The SQLite commit is the single moment a snapshot starts to exist.
 
 ## Restore and fork
 Restore takes a snapshot first (so it can be undone), writes only files that differ, reads chunks in pack order, writes each file to a temporary name and renames it into place, and never follows a symlink while writing, so it can't write outside the workspace. Fork makes a new folder for a parallel agent, using reflinks (copy-on-write clones) where the filesystem supports them.

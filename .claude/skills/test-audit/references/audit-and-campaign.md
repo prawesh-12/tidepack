@@ -10,7 +10,7 @@ Before judging a candidate, read enough surrounding context to understand owners
 
 At minimum inspect:
 
-1. the repository's `CLAUDE.md` and the layer file in `extras/implementation/` that owns the area (private, may be absent; then the ADRs in `docs/adr/`) (Tidepack keeps its rules there; `AGENTS.md` only points to `CLAUDE.md`);
+1. the repository's `CLAUDE.md` and the plan file in `extras/implementation/` that owns the area (private, may be absent; then the ADRs in `docs/adr/`) (Tidepack keeps its rules there; `AGENTS.md` only points to `CLAUDE.md`);
 2. the complete test under consideration, including parameter tables and fixtures;
 3. the production owner and its entry point;
 4. relevant callers and callees;
@@ -51,11 +51,11 @@ The evidence should be specific enough that a reviewer can independently underst
 
 ---
 
-# 6. Layer planning
+# 6. Level planning
 
 The per-test ledger is input, not the edit list.
 
-After the first read-only pass, perform a second pass looking for redundant **layers** of proof.
+After the first read-only pass, perform a second pass looking for redundant **levels** of proof.
 
 For every meaningful contract, identify the keeper suite: the strongest boundary that should remain responsible for proving that contract.
 
@@ -66,7 +66,7 @@ Prefer a real production boundary over a mocked collaborator where practical. In
 - prefer one authoritative contract test over repeated provider-specific assertions;
 - keep provider or platform tests only when they add distinct provider or platform risk.
 
-The layer plan should name:
+The level plan should name:
 
 - retired files or test groups;
 - the keeper for each protected contract;
@@ -81,31 +81,31 @@ Correct ledger errors during this pass before editing.
 
 Audit mode is for focused pruning outside a full subsystem campaign.
 
-### Step 1: inventory
+### 1. inventory
 
 Identify a narrow coherent owner boundary and enumerate its tests, support code, and related production seams.
 
-### Step 2: read-only evidence pass
+### 2. read-only evidence pass
 
 Build the candidate evidence described above without editing.
 
-### Step 3: identify the keeper
+### 3. identify the keeper
 
-For every retained contract, name one primary owner suite. Mark duplicate layers for consolidation or deletion.
+For every retained contract, name one primary owner suite. Mark duplicate levels for consolidation or deletion.
 
-### Step 4: edit one owner-boundary batch
+### 4. edit one owner-boundary batch
 
 Delete obsolete tests and test-only seams together where practical. Move retained regressions to their canonical owner rather than duplicating them.
 
-### Step 5: validate locally
+### 5. validate locally
 
 Run the smallest relevant owner and sibling suites first, then the repository's changed-file gate and broader required checks.
 
-### Step 6: review the diff
+### 6. review the diff
 
 Verify that deletion did not remove the only proof of a meaningful contract. Check line counts, production simplification, and test-support changes separately.
 
-### Step 7: repeat as a new coherent audit
+### 7. repeat as a new coherent audit
 
 After landing or completing one focused batch, refresh from the current main branch before beginning another batch.
 
@@ -124,9 +124,9 @@ Before starting a campaign, establish:
 - its test surface, including QA/live scenarios and shared-boundary tests it owns;
 - the relevant repository and CI rules.
 
-Each campaign step ends on its completion criterion. Do not start the next step early.
+Each campaign stage ends on its completion criterion. Do not start the next stage early.
 
-## 8.1 Step 1: Baseline
+## 8.1 Baseline
 
 Pin the campaign to a specific `main` SHA.
 
@@ -143,7 +143,7 @@ Treat baseline failures as potentially real product defects. Do not delete faili
 
 **Done when:** every in-scope test file has a recorded baseline result.
 
-## 8.2 Step 2: Lanes and inventory
+## 8.2 Lanes and inventory
 
 Split the campaign into lanes along **production ownership boundaries**, not arbitrary directory or filename prefixes.
 
@@ -155,7 +155,7 @@ Include shared-core boundary cases when the subsystem owns their behavior.
 
 **Done when:** every in-scope test file and QA/live scenario belongs to exactly one lane.
 
-## 8.3 Step 3: Read-only ledger per lane
+## 8.3 Read-only ledger per lane
 
 Give each lane a read-only evidence pass.
 
@@ -183,11 +183,11 @@ A misleading name is itself useful evidence that the suite may not test what rev
 
 **Done when:** every declaration in every lane has a mark and an evidence line.
 
-## 8.4 Step 4: Layer plan per lane
+## 8.4 Level plan per lane
 
 Treat the ledger as an input to a second read-only pass.
 
-Look for redundant layers where multiple suites replay the same contract through weaker mocks or intermediate helpers while a stronger boundary already proves the behavior.
+Look for redundant levels where multiple suites replay the same contract through weaker mocks or intermediate helpers while a stronger boundary already proves the behavior.
 
 For each contract, name the **keeper** suite.
 
@@ -203,7 +203,7 @@ Prefer real boundary proof with controlled external dependencies over deep colla
 
 **Done when:** each lane plan is complete and reviewable before editing begins.
 
-## 8.5 Step 5: Cutover
+## 8.5 Cutover
 
 Edit one lane at a time.
 
@@ -215,16 +215,16 @@ For each lane:
 4. remove the test-only production seams unlocked by the change;
 5. update CI routing and test inventories for moved suites;
 6. update shrink-only test/support line-cap baselines when the repository uses them;
-7. record durable test-ownership rules in the owning layer file (or in `CLAUDE.md` if they apply everywhere) when the campaign uncovered a reusable mistake or rule;
+7. record durable test-ownership rules in the owning plan file (or in `CLAUDE.md` if they apply everywhere) when the campaign uncovered a reusable mistake or rule;
 8. run the lane's focused validation.
 
 Shared harnesses and support files should have one explicit owner per edit sequence to avoid conflicting changes.
 
-Prefer net-negative production LOC. Do not preserve aliases, wrappers, or compatibility layers solely because deleted tests used them.
+Prefer net-negative production LOC. Do not preserve aliases, wrappers, or compatibility shims solely because deleted tests used them.
 
 **Done when:** the lane plan is applied and the lane's keepers pass.
 
-## 8.6 Step 6: Preservation review
+## 8.6 Preservation review
 
 Before claiming the campaign complete, perform an independent preservation review by boundary group.
 
@@ -234,7 +234,7 @@ Reviewers compare deleted coverage against the keepers and look specifically for
 - tests whose new assertions cannot fail;
 - unreachable rejection or error paths;
 - fixtures that manufacture the very receipt or state the owner is supposed to produce;
-- behavior that moved layers without moving its actual assertion;
+- behavior that moved levels without moving its actual assertion;
 - a keeper that passes for an unrelated reason.
 
 For every reported preservation gap:
@@ -249,7 +249,7 @@ A reported gap may be rejected only with source-level evidence showing that the 
 
 **Done when:** every reported gap is restored or rejected with evidence, and every restored contract has caught a deliberate mutation.
 
-## 8.7 Step 7: Product defects
+## 8.7 Product defects
 
 If a baseline failure survives into a keeper, treat it as a product defect.
 
@@ -266,7 +266,7 @@ Do not fix unrelated product discrepancies discovered during the campaign. Recor
 
 **Done when:** every repaired defect has a failing control and a passing candidate on the same relevant harness.
 
-## 8.8 Step 8: Reconcile and hand off
+## 8.8 Reconcile and hand off
 
 Long-running campaigns will often encounter new commits on `main`.
 
@@ -389,7 +389,7 @@ Every completed audit or campaign should report:
 - retained false positives and why they remain valuable;
 - baseline and final test/support line counts;
 - production/tooling line counts separately;
-- lanes and retired layers when campaign mode was used;
+- lanes and retired levels when campaign mode was used;
 - keeper suites for the retained contracts;
 - preservation gaps found;
 - mutations performed and whether the keeper caught them;

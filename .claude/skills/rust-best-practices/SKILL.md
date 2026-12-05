@@ -21,10 +21,10 @@ Apply these guidelines when writing or reviewing Rust code. Based on Apollo Grap
 
 ## Tidepack overrides
 
-The repository's `CLAUDE.md`, the ADRs in `docs/adr/` and the current layer file in `extras/implementation/` (private; may be absent) win over this skill.
+The repository's `CLAUDE.md`, the ADRs in `docs/adr/` and the current plan file in `extras/implementation/` (private; may be absent) win over this skill.
 Where this handbook says otherwise, Tidepack does this:
 
-- Tests: the layer file's **Tests** table lists the tests that should exist; every test also passes the
+- Tests: the plan file's **Tests** table lists the tests that should exist; every test also passes the
   `test-audit` skill's authoring gate. Extend an existing test or table before adding one. No
   one-assertion-per-test splitting, no doc tests, no test of a private helper when a public boundary
   already shows the behaviour. A table test with several rows is the normal shape.
@@ -86,7 +86,7 @@ Use `#[expect(clippy::lint)]` over `#[allow(...)]` with justification comment.
 
 ### Testing
 - Name tests descriptively: `process_should_return_error_when_input_empty()`
-- (Tidepack: see the overrides above for what tests may exist and their shape; test names come from the layer file)
+- (Tidepack: see the overrides above for what tests may exist and their shape; test names come from the plan file)
 
 ### Generics & Dispatch
 - Prefer generics (static dispatch) for performance-critical code

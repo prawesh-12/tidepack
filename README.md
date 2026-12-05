@@ -17,7 +17,7 @@ Tidepack snapshots a coding agent's whole workspace — files, chosen build fold
 - stop storage from deleting your data (it notices; keep a versioned bucket or a second remote)
 - understand agent session formats it hasn't seen (it copies them untouched and warns)
 
-**Status: pre-alpha.** The workspace, tests and documentation are being built layer by layer.
+**Status: pre-alpha.** The workspace, tests and documentation are being built piece by piece.
 
 Documentation lives in [`docs/`](docs/README.md): [architecture](docs/architecture.md), [security](docs/security.md), [decisions](docs/adr/README.md), [formats](docs/formats/README.md) and [guides](docs/guides/README.md).
 
