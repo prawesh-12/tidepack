@@ -9,6 +9,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+tidepack-core = { workspace = true }
+proptest = { workspace = true }
+tempfile = { workspace = true }
+assert_cmd = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+rand_chacha = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,3 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Placeholder crate for the Tidepack workspace; filled in by later layers.
+//! Shared types for Tidepack: object ids and encodings (later layers) and the
+//! filesystem locations every command resolves through [`Paths`].
+
+pub mod paths;
+
+pub use paths::Paths;

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9d7c94322eeaeb733e8939caa2559f8d8169c18884d91116d611ea96e73ece34 # shrinks to model = TreeModel { entries: {[82, 69, 65, 68, 77, 69]: File { bytes: [99, 97, 115, 101, 32, 112, 97, 105, 114, 10], perm: 420 }, [82, 101, 97, 100, 109, 101]: File { bytes: [99, 97, 115, 101, 32, 112, 97, 105, 114, 10], perm: 420 }, [101, 204, 129]: File { bytes: [117, 110, 105, 99, 111, 100, 101, 10], perm: 420 }, [102, 105, 108, 101]: Dir { perm: 493, children: TreeModel { entries: {[102, 105, 108, 101]: Dir { perm: 493, children: TreeModel { entries: {[46]: File { bytes: [], perm: 420 }} } }} } }, [195, 169]: File { bytes: [117, 110, 105, 99, 111, 100, 101, 10], perm: 420 }} }

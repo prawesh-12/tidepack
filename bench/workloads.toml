@@ -1,0 +1,25 @@
+# Benchmark workspaces. Pins are written once and never changed silently:
+# changing one changes the bytes every release is measured against.
+
+[[workload]]
+name = "nextjs"
+kind = "next-app"
+version = "15.5.4"
+heavy = ["node_modules", ".next"]
+build = "npm ci && npm run build"
+
+[[workload]]
+name = "rust"
+kind = "git"
+repo = "https://github.com/BurntSushi/ripgrep"
+commit = "4649aa9700619f94cf9c66876e9549d83420e16c"
+heavy = ["target"]
+build = "cargo build"
+
+[[workload]]
+name = "python"
+kind = "git"
+repo = "https://github.com/encode/httpx"
+commit = "26d48e0634e6ee9cdc0533996db289ce4b430177"
+heavy = [".venv"]
+build = "python3 -m venv .venv && .venv/bin/pip install -e ."
