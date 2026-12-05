@@ -28,6 +28,10 @@ impl Hinted {
         Self::with_code(CONFLICT, message, hint)
     }
 
+    pub fn corrupt(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+        Self::with_code(CORRUPT, message, hint)
+    }
+
     fn with_code(code: u8, message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
         anyhow::Error::new(Self {
             message: message.into(),
@@ -159,6 +163,11 @@ mod tests {
                 "conflict",
                 Hinted::conflict("ref moved", "try again"),
                 CONFLICT,
+            ),
+            (
+                "verify found damage",
+                Hinted::corrupt("2 problems", "keep a copy"),
+                CORRUPT,
             ),
             ("corrupt store", corrupt().into(), CORRUPT),
             (

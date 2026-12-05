@@ -14,6 +14,7 @@ use crate::crypto::RepoCrypto;
 use crate::db::{CheckoutRow, MetaDb, SnapshotRow, StatRow, join_ids};
 use crate::dirs::StoreDirs;
 use crate::error::{Result, StoreError};
+use crate::failpoint::failpoint;
 use crate::lock::StoreLock;
 use crate::pack::{PACK_TARGET, PackEntry, PackId, PackReader, PackWriter, SealedPack, seal_plain};
 use crate::refs::{DEFAULT_LEASE_MS, RefState, hidden_ref_name, open_ref_record, seal_ref_record};
@@ -343,6 +344,7 @@ impl Writer {
             }
         }
 
+        failpoint("commit.after_seal_before_begin");
         let crypto = self.crypto.clone();
         let created_at = now_ms() as i64;
         let new_trees = self.new_tree_ids();
@@ -459,7 +461,9 @@ impl Writer {
         }
 
         // 8. COMMIT: synchronous = FULL fsyncs the WAL before returning.
+        failpoint("commit.after_inserts_before_commit");
         tx.commit()?;
+        failpoint("commit.after_commit_before_reply");
         self.sealed.clear();
         Ok(CommitOutcome::Committed { new_ref_version })
     }

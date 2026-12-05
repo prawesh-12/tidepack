@@ -149,6 +149,8 @@ flowchart LR
 
 A crash before the SQLite commit (5) leaves the previous state untouched (the new packs are orphans that gc removes). After it the snapshot fully exists. The SQLite commit is the single moment a snapshot starts to exist.
 
+Each arrow is a crash point in test builds. The crash tests kill `tidepack` at every one of them and at random moments, and a power-loss test on [LazyFS](https://github.com/dsrhaslab/lazyfs) drops every unsynced write. After each, `tidepack verify` must pass and the last confirmed snapshot must restore ([ADR 0018](adr/0018-crash-testing-failpoints-and-lazyfs.md), [verify](formats/verify.md)). A restore killed halfway can simply be run again; it also removes the temp files the killed one left.
+
 ## Restore and fork
 Restore takes a snapshot first (so it can be undone), writes only files that differ, reads chunks in pack order, writes each file to a temporary name and renames it into place, and never follows a symlink while writing, so it can't write outside the workspace. It plans every change before making one, so a restore that would lose files no snapshot tracks stops with nothing changed ([restore rules](formats/restore.md)). Fork makes a new folder for a parallel agent, using reflinks (copy-on-write clones) where the filesystem supports them.
 

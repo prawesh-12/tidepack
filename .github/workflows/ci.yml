@@ -60,6 +60,8 @@ jobs:
           tool: cargo-nextest
       - name: cargo nextest
         run: cargo nextest run --workspace --no-tests=pass
+      - name: crash tests (every crash point, a short kill loop)
+        run: cargo nextest run -p tidepack-e2e --features failpoints
 
   slow:
     name: Slow tests (nightly)
@@ -82,3 +84,37 @@ jobs:
         run: cargo nextest run --workspace
         env:
           TIDEPACK_SLOW_TESTS: "1"
+      - name: crash loop, 500 rounds
+        run: cargo nextest run -p tidepack-e2e --features failpoints --no-capture
+        env:
+          TIDEPACK_SLOW_TESTS: "1"
+
+  power-loss:
+    name: Power-loss test on LazyFS (nightly)
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - name: build LazyFS
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfuse3-dev fuse3 cmake g++
+          git clone https://github.com/dsrhaslab/lazyfs.git "$RUNNER_TEMP/lazyfs"
+          git -C "$RUNNER_TEMP/lazyfs" checkout 3edad01aa936b81fed9bd64e47e725fc5ef6c977
+          (cd "$RUNNER_TEMP/lazyfs/libs/libpcache" && ./build.sh)
+          (cd "$RUNNER_TEMP/lazyfs/lazyfs" && ./build.sh)
+      - name: power-loss test
+        run: tests/lazyfs/run.sh
+        env:
+          LAZYFS_DIR: ${{ runner.temp }}/lazyfs
+          ROUNDS: "200"

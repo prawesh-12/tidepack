@@ -58,6 +58,18 @@ pub enum Command {
     /// Manage who can open this workspace's store
     #[command(subcommand)]
     Key(KeyCommand),
+    /// Check the store for damage; exits 4 if anything is wrong
+    Verify(VerifyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    /// Also re-read every byte: pack hashes and every object
+    #[arg(long)]
+    pub read_data: bool,
+    /// Rebuild the index (meta.db) from the packs first; the old one is kept
+    #[arg(long)]
+    pub rebuild_index: bool,
 }
 
 #[derive(Debug, Args)]

@@ -8,11 +8,14 @@ pub mod crypto;
 pub mod db;
 pub mod dirs;
 pub mod error;
+pub mod failpoint;
 pub mod keys;
 pub mod lock;
 pub mod pack;
+pub mod rebuild;
 pub mod refs;
 pub mod store;
+pub mod verify;
 pub mod writer;
 
 pub use config::RepoConfig;
@@ -23,6 +26,7 @@ pub use crypto::{
 pub use db::{CheckoutRow, MetaDb, ObjectLocation, RepoMeta, SnapshotRow, StatRow};
 pub use dirs::StoreDirs;
 pub use error::{Result, StoreError};
+pub use failpoint::{FAILPOINTS, failpoint};
 pub use keys::{
     KeyError, MasterKey, RecoveryKey, RepoId, RepoIdError, RepoKeys, check_user_passphrase,
     generate_passphrase, load_or_create_identity, unlock, unlock_master, write_key_file,
@@ -32,6 +36,8 @@ pub use pack::{
     PACK_TARGET, PackEntry, PackId, PackReader, PackReport, PackShape, PackWriter, SealedPack,
     check_pack_structure, verify_pack_file,
 };
+pub use rebuild::{RebuildReport, RefsSource, rebuild_index};
 pub use refs::RefState;
 pub use store::{InitParams, Store};
+pub use verify::{Problem, VerifyOptions, VerifyReport, verify};
 pub use writer::{CommitOutcome, CommitRequest, RefUpdate, StoredEntry, WriteOptions, WriteTxn};

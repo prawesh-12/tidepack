@@ -2351,6 +2351,16 @@ dependencies = [
 name = "tidepack-e2e"
 version = "0.1.0"
 dependencies = [
+ "age",
+ "proptest",
+ "rand",
+ "rand_chacha",
+ "serde_json",
+ "tidepack-core",
+ "tidepack-engine",
+ "tidepack-restore",
+ "tidepack-scan",
+ "tidepack-store",
  "tidepack-testkit",
 ]
 

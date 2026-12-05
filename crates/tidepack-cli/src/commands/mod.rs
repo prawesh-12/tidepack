@@ -4,6 +4,7 @@ mod changes;
 mod init;
 pub mod key;
 mod snapshots;
+mod verify;
 
 use std::collections::BTreeMap;
 
@@ -26,6 +27,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Diff(args) => changes::diff(&context, args),
         Command::Restore(args) => changes::restore(&context, args),
         Command::Key(command) => key::run(&context, command),
+        Command::Verify(args) => verify::run(&context, args),
     }
 }
 

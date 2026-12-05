@@ -6,6 +6,7 @@ Task-focused pages for people using Tidepack. Each one is written when the featu
 |---|---|---|
 | `install.md` | Installing on Linux and macOS | Not written yet |
 | `first-undo.md` | Snapshot, restore, and undoing one agent turn | [Written](first-undo.md) |
+| `check-and-repair.md` | Checking a store for damage and rebuilding its index | [Written](check-and-repair.md) |
 | `agent-hooks.md` | Automatic snapshots from Claude Code and Codex | Not written yet |
 | `handoff.md` | Moving a workspace and its agent session to another machine | Not written yet |
 | `remotes.md` | `file://`, `ssh://` and `s3://` remotes, including S3-compatible services | Not written yet |

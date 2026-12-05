@@ -372,3 +372,55 @@ fn no_secret_in_argv() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert!(!text(&output.stdout).contains(&passphrase));
 }
+
+/// `verify` wiring: 0 when clean, the index rebuilt before the store is
+/// opened, 4 (with the pack named in `--json`) when a byte is flipped.
+#[test]
+fn verify_exit_codes_and_rebuild() {
+    let env = TestEnv::new();
+    let ws = env.workspace("w");
+    fs::write(ws.join("notes.txt"), vec![b'n'; 3_000]).unwrap();
+    let repo: RepoId = json(&env, &ws, &["init"])["repository"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let snap = json(&env, &ws, &["snap"])["snapshot"].clone();
+    let clean = json(&env, &ws, &["verify", "--read-data"]);
+    assert_eq!(clean["ok"], true);
+    assert_eq!(clean["snapshots"], 1);
+
+    let dirs = tidepack_store::StoreDirs::new(&env.paths(), repo);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", dirs.meta_db().display()));
+    }
+    assert_eq!(run(&env, &ws, &["log"]).status.code(), Some(1));
+    let rebuilt = json(&env, &ws, &["verify", "--rebuild-index"]);
+    assert_eq!(rebuilt["ok"], true);
+    assert_eq!(rebuilt["rebuild"]["refs"]["source"], "heads");
+    assert_eq!(rebuilt["rebuild"]["refs"]["main"], snap);
+    assert_eq!(json(&env, &ws, &["show", "@"])["id"], snap);
+
+    let pack = fs::read_dir(dirs.packs())
+        .unwrap()
+        .flat_map(|folder| fs::read_dir(folder.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().path())
+        .find(|path| !fs::read(path).unwrap().is_empty())
+        .unwrap();
+    let mut bytes = fs::read(&pack).unwrap();
+    bytes[20] ^= 0x01;
+    fs::write(&pack, &bytes).unwrap();
+    let damaged = run(&env, &ws, &["verify", "--read-data", "--json"]);
+    assert_eq!(damaged.status.code(), Some(4), "{}", text(&damaged.stderr));
+    let report: Value = serde_json::from_slice(&damaged.stdout).unwrap();
+    let name = pack.file_stem().unwrap().to_str().unwrap();
+    assert!(
+        report["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|problem| problem["type"] == "corrupt_pack" && problem["pack"] == name),
+        "{report}"
+    );
+    assert!(text(&damaged.stderr).contains("hint:"));
+}

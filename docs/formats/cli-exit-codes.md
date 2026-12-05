@@ -32,4 +32,7 @@ Examples:
 {"snapshots":[{"id":"…","parent":"…","created_at_ms":1764500000000,"machine":"laptop","method":"hook","message":"…"}]}
 {"a":"…","b":null,"changes":[{"path":"src/main.rs","path_b64":"c3JjL21haW4ucnM=","change":"modified"}]}
 {"restored":"…","saved":"…","files_written":3,"bytes_written":5120,"files_fixed":0,"symlinks_written":0,"folders_created":0,"paths_deleted":2}
+{"packs":3,"objects":120,"snapshots":5,"trees":40,"refs":2,"problems":[],"ok":true}
 ```
+
+`verify`'s problem types are listed in [verify](verify.md).

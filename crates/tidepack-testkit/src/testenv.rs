@@ -56,15 +56,22 @@ impl TestEnv {
     /// The `tidepack` binary with every Tidepack and agent-home variable
     /// pointed inside this environment.
     pub fn cmd(&self) -> Command {
+        Command::from_std(self.command(&tidepack_binary()))
+    }
+
+    /// Like [`TestEnv::cmd`], for another build of `tidepack` (such as one
+    /// with the `failpoints` feature).
+    pub fn command(&self, binary: &Path) -> std::process::Command {
         let paths = self.paths();
-        let mut command = Command::new(tidepack_binary());
+        let mut command = std::process::Command::new(binary);
         command
             .env("HOME", self.root.path())
             .env("TIDEPACK_HOME", paths.home())
             .env("TIDEPACK_CONFIG_DIR", paths.config_dir())
             .env("TIDEPACK_STATE_DIR", paths.state_dir())
             .env("CLAUDE_CONFIG_DIR", paths.claude_config_dir())
-            .env("CODEX_HOME", paths.codex_home());
+            .env("CODEX_HOME", paths.codex_home())
+            .env_remove("TIDEPACK_FAILPOINT");
         command
     }
 

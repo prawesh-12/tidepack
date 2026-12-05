@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use tidepack_core::{ObjectId, Paths, RefName, SnapshotSelector};
 use tidepack_engine::{Checkout, Engine, Machine};
-use tidepack_store::{Store, load_or_create_identity};
+use tidepack_store::{RepoId, Store, StoreDirs, load_or_create_identity};
 
 use crate::cli::Global;
 use crate::config;
@@ -46,6 +46,13 @@ impl Context {
     pub fn identity(&self) -> Result<age::pq::Identity> {
         load_or_create_identity(self.paths.config_dir())
             .context("cannot load this machine's identity")
+    }
+
+    /// Where this workspace's store lives, without opening it.
+    pub fn store_location(&self) -> Result<(StoreDirs, RepoId)> {
+        let workspace = config::discover(&self.start_dir()?)?;
+        let repo_id = workspace.config.repo_id()?;
+        Ok((StoreDirs::new(&self.paths, repo_id), repo_id))
     }
 
     pub fn open(&self) -> Result<Opened> {

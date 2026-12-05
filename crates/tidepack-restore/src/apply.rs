@@ -73,7 +73,10 @@ pub fn apply_restore(
     for (path, mode) in &plan.unlock {
         set_mode(&root.open_dir(path)?, *mode, path)?;
     }
-    // 1. Paths whose type changes.
+    // 1. Temp files a killed restore left, then paths whose type changes.
+    for path in &plan.stale_temps {
+        root.remove_all(path)?;
+    }
     for path in &plan.remove {
         root.remove_all(path)?;
     }
@@ -87,11 +90,16 @@ pub fn apply_restore(
     let store = engine.store();
     let ordered = pack_order(store, &plan.writes)?;
     let written = AtomicU64::new(0);
+    let done = AtomicU64::new(0);
+    let half = (ordered.len() as u64).div_ceil(2);
     let mut rows: Vec<StatRow> = ordered
         .par_iter()
         .map(|file| {
             let stat = write_file(store, &dirs, file, options.durable)?;
             written.fetch_add(file.size, Ordering::Relaxed);
+            if done.fetch_add(1, Ordering::Relaxed) + 1 == half {
+                tidepack_store::failpoint("restore.after_some_files");
+            }
             Ok(row(plan, file, stat))
         })
         .collect::<Result<_>>()?;
@@ -220,6 +228,24 @@ impl Drop for TempName<'_> {
     }
 }
 
+const TEMP_MARK: &[u8] = b".tidepack-tmp-";
+
+/// Whether `name` is exactly a name [`temp_name`] makes.
+pub(crate) fn is_temp_name(name: &[u8]) -> bool {
+    let Some(rest) = name.strip_prefix(b".") else {
+        return false;
+    };
+    let Some(split) = rest.len().checked_sub(TEMP_MARK.len() + 8) else {
+        return false;
+    };
+    let (kept, tail) = rest.split_at(split);
+    (1..=TEMP_NAME_KEEP).contains(&kept.len())
+        && tail.starts_with(TEMP_MARK)
+        && tail[TEMP_MARK.len()..]
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// `.<name>.tidepack-tmp-<8 hex>`, next to the target.
 fn temp_name(name: &[u8]) -> Result<Vec<u8>> {
     let mut random = [0u8; 4];
@@ -228,13 +254,7 @@ fn temp_name(name: &[u8]) -> Result<Vec<u8>> {
         source: std::io::Error::other(error.to_string()),
     })?;
     let kept = &name[..name.len().min(TEMP_NAME_KEEP)];
-    Ok([
-        b".",
-        kept,
-        b".tidepack-tmp-",
-        hex::encode(random).as_bytes(),
-    ]
-    .concat())
+    Ok([b".", kept, TEMP_MARK, hex::encode(random).as_bytes()].concat())
 }
 
 /// Write one file to a temp name, check its size, set mode and mtime, and

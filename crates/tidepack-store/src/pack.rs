@@ -16,6 +16,7 @@ use tidepack_core::{ObjectId, ObjectKind};
 use crate::crypto::{RepoCrypto, open_footer, open_object, seal_footer};
 use crate::dirs::{FILE_MODE, StoreDirs, create_private_dir, fsync_dir};
 use crate::error::{Result, StoreError};
+use crate::failpoint::failpoint;
 
 pub const PACK_MAGIC: &[u8; 4] = b"TDPK";
 pub const TRAILER_MAGIC: &[u8; 4] = b"TDPE";
@@ -298,6 +299,7 @@ impl PackWriter {
         };
         self.write(stored)?;
         self.entries.push(entry);
+        failpoint("pack.after_append");
         Ok(entry)
     }
 
@@ -328,6 +330,7 @@ impl PackWriter {
         let file = out.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
         drop(file);
+        failpoint("pack.after_fsync_before_rename");
 
         let id = PackId(*self.hasher.finalize().as_bytes());
         let pack_dir = self.dirs.pack_dir(&id);
@@ -338,6 +341,7 @@ impl PackWriter {
         }
         let final_path = self.dirs.pack_path(&id);
         fs::rename(&self.tmp_path, &final_path)?;
+        failpoint("pack.after_rename_before_dirsync");
         fsync_dir(&pack_dir)?;
 
         Ok(SealedPack {

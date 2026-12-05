@@ -10,6 +10,7 @@ Exact, versioned specifications of everything another program or another Tidepac
 | `pack.md` | Pack header, entries, footer and trailer | [Written](pack.md) |
 | `meta-db.md` | `meta.db` schema and pragmas | [Written](meta-db.md) |
 | `restore.md` | What restore may touch, its order of operations, temp names, diff letters | [Written](restore.md) |
+| `verify.md` | What `verify` checks and reports, rebuilding the index from packs, crash points | [Written](verify.md) |
 | `wire-protocol.md` | Frames and messages of `tidepack serve --stdio`, hidden ref names, sealed ref records | Not written yet |
 | `s3-layout.md` | Bucket layout: packs, `.idx` files, refs, leases | Not written yet |
 | `cli-exit-codes.md` | Exit codes and machine-readable output | [Written](cli-exit-codes.md) |

@@ -23,7 +23,7 @@ A failed check changes nothing. Then the operations run in this order:
 | # | Operation | Order |
 |---|---|---|
 | 0 | Make existing read-only folders writable | — |
-| 1 | Remove paths whose type changes (file, folder, symlink) | deepest first |
+| 1 | Remove temp files a killed restore left behind (below), then paths whose type changes (file, folder, symlink) | deepest first |
 | 2 | Create folders, mode `0o700` | parents first |
 | 3 | Write files, in parallel | by the pack and offset of each file's first chunk |
 | 4 | Create symlinks | — |
@@ -43,6 +43,8 @@ A file whose stat-cache row shows it already holds the target's chunks isn't rew
 6. Rename the temp file over the name, inside the same parent folder.
 
 Symlinks are created under a temp name the same way and renamed into place. Files aren't fsynced unless `--durable` is given: a restore interrupted by a crash can be run again from the store.
+
+A restore killed mid-write can leave temp files behind. The scanner always skips them, so the next restore lists every in-scope name that is exactly `.<1–200 bytes>.tidepack-tmp-<8 lower-case hex>` and isn't a folder, and removes it in operation 1. A name that only looks similar (upper-case hex, another length, no leading dot) is never touched.
 
 Owner, setuid, setgid and sticky bits are never restored. Hard links come back as separate files.
 

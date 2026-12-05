@@ -38,5 +38,8 @@ assert_cmd = { workspace = true }
 insta = { workspace = true }
 tempfile = { workspace = true }
 
+[features]
+failpoints = ["tidepack-store/failpoints", "tidepack-restore/failpoints"]
+
 [lints]
 workspace = true

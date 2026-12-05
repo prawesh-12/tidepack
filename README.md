@@ -19,6 +19,16 @@ Tidepack snapshots a coding agent's whole workspace — files, chosen build fold
 
 **Status: pre-alpha.** The workspace, tests and documentation are being built piece by piece.
 
+## Checking a store
+
+```sh
+tidepack verify                  # quick: index, refs and every tree
+tidepack verify --read-data      # also re-reads and checks every byte
+tidepack verify --rebuild-index  # rebuild meta.db from the packs, then check
+```
+
+`verify` exits 0 when the store is sound and 4 when anything is damaged. Packs left by an interrupted snapshot are listed but harmless. See [checking and repairing a store](docs/guides/check-and-repair.md).
+
 Documentation lives in [`docs/`](docs/README.md): [architecture](docs/architecture.md), [security](docs/security.md), [decisions](docs/adr/README.md), [formats](docs/formats/README.md) and [guides](docs/guides/README.md).
 
 ## Licence

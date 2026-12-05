@@ -36,6 +36,8 @@ age-core = "0.13"
 
 [features]
 testkit = ["tidepack-core/testkit", "tidepack-chunk/testkit"]
+# Crash points for the crash tests. Never enabled in release builds.
+failpoints = []
 
 [lints]
 workspace = true

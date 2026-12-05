@@ -1,0 +1,375 @@
+//! Crash safety: a snapshot, once `snap` has printed its id, survives the
+//! process dying at any point, and the store stays usable.
+//!
+//! Run with `--features failpoints`; the tests build their own `tidepack`
+//! with the crash points armed, into `target/failpoints`.
+#![cfg(feature = "failpoints")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use proptest::strategy::{Strategy, ValueTree};
+use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde_json::Value;
+use tidepack_core::RefName;
+use tidepack_engine::{Checkout, Engine, Machine};
+use tidepack_restore::{RestoreOptions, apply_restore, plan_restore};
+use tidepack_scan::ScanRules;
+use tidepack_store::{FAILPOINTS, RepoId, Store, load_or_create_identity};
+use tidepack_testkit::{
+    TestEnv, TreeGenConfig, TreeModel, arb_tree, materialize, mutate, read_tree,
+};
+
+const SIGABRT: i32 = 6;
+const SIGKILL: i32 = 9;
+const COMMITTED: &str = "commit.after_commit_before_reply";
+const RESTORE_POINT: &str = "restore.after_some_files";
+
+/// `tidepack` built with the `failpoints` feature, once per test process.
+fn binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(|| workspace.join("target"), PathBuf::from)
+            .join("failpoints");
+        let status = Command::new(env!("CARGO"))
+            .current_dir(workspace)
+            .args([
+                "build",
+                "--quiet",
+                "-p",
+                "tidepack-cli",
+                "--features",
+                "failpoints",
+            ])
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "building tidepack with failpoints failed");
+        target.join("debug").join("tidepack")
+    })
+}
+
+/// The snap path's crash points: all but the restore one.
+fn snap_points() -> Vec<&'static str> {
+    FAILPOINTS
+        .iter()
+        .copied()
+        .filter(|name| *name != RESTORE_POINT)
+        .collect()
+}
+
+/// A workspace with a random tree under `src/` and one snapshot.
+struct Fixture {
+    env: TestEnv,
+    ws: PathBuf,
+    repo: RepoId,
+    restores: u32,
+}
+
+impl Fixture {
+    fn new(seed: u64) -> Self {
+        let env = TestEnv::new();
+        let ws = env.workspace("w");
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        let mut runner = TestRunner::new_with_rng(
+            Config::default(),
+            TestRng::from_seed(RngAlgorithm::ChaCha, &bytes),
+        );
+        let tree = arb_tree(TreeGenConfig::default())
+            .new_tree(&mut runner)
+            .unwrap()
+            .current();
+        materialize(&tree, &ws.join("src")).unwrap();
+        let mut fixture = Self {
+            env,
+            ws,
+            repo: RepoId::from_bytes([0; 16]),
+            restores: 0,
+        };
+        let init = fixture.json(&["init"]);
+        fixture.repo = init["repository"].as_str().unwrap().parse().unwrap();
+        fixture.json(&["snap"]);
+        fixture
+    }
+
+    fn command(&self, failpoint: Option<&str>) -> Command {
+        let mut command = self.env.command(binary());
+        command.current_dir(&self.ws);
+        if let Some(name) = failpoint {
+            command.env("TIDEPACK_FAILPOINT", name);
+        }
+        command
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let output = self
+            .command(None)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "tidepack {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn snap_at(&self, failpoint: &str) -> Output {
+        self.command(Some(failpoint))
+            .args(["snap", "--json"])
+            .output()
+            .unwrap()
+    }
+
+    /// Check 1 of the loop: `verify` passes (orphans are informational).
+    fn verify_passes(&self) {
+        let report = self.json(&["verify"]);
+        assert_eq!(report["ok"], true, "{report}");
+    }
+
+    /// Check 2: restore `main`'s head into a fresh folder, through the
+    /// library so no snapshot is taken first; return what came back.
+    fn restore_head(&mut self) -> TreeModel {
+        let paths = self.env.paths();
+        let identity = load_or_create_identity(paths.config_dir()).unwrap();
+        let store = Store::open(&paths, self.repo, &[Box::new(identity)]).unwrap();
+        let main = RefName::parse("main").unwrap();
+        let head = store
+            .db()
+            .read_ref(&main, store.crypto())
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        let root = store.get_snapshot(&head).unwrap().root;
+        let engine = Engine::new(
+            Arc::new(store),
+            Machine {
+                id: "checker".to_owned(),
+                name: "checker".to_owned(),
+            },
+        );
+        self.restores += 1;
+        let target = self.env.workspace(&format!("restored-{}", self.restores));
+        let checkout = Checkout {
+            path: target.clone(),
+            ref_name: main,
+            rules: ScanRules::default(),
+        };
+        let plan = plan_restore(&engine, &checkout, root).unwrap();
+        apply_restore(&engine, &checkout, &plan, &RestoreOptions::default()).unwrap();
+        let tree = read_tree(&target).unwrap();
+        fs::remove_dir_all(&target).unwrap();
+        tree
+    }
+
+    fn manifest(&self) -> TreeModel {
+        read_tree(&self.ws).unwrap()
+    }
+}
+
+fn signal(status: ExitStatus) -> Option<i32> {
+    status.signal()
+}
+
+/// The snapshot id a finished `snap --json` printed.
+fn confirmed(output: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(output).ok()?;
+    value["snapshot"].as_str().map(str::to_owned)
+}
+
+#[test]
+fn crash_at_each_failpoint() {
+    for (seed, name) in snap_points().into_iter().enumerate() {
+        let mut fixture = Fixture::new(seed as u64);
+        let before = fixture.manifest();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed as u64);
+        mutate(&fixture.ws.join("src"), &mut rng, 8).unwrap();
+        fs::write(fixture.ws.join("src/always-new"), name).unwrap();
+        let after = fixture.manifest();
+
+        let output = fixture.snap_at(name);
+        assert_eq!(
+            signal(output.status),
+            Some(SIGABRT),
+            "{name} was not reached"
+        );
+        assert_eq!(confirmed(&output.stdout), None, "{name}");
+        fixture.verify_passes();
+        // Before COMMIT nothing is recorded; after it, everything is.
+        let expected = if name == COMMITTED { &after } else { &before };
+        assert!(
+            fixture.restore_head() == *expected,
+            "{name}: wrong tree restored"
+        );
+
+        // The store keeps working: the next snap records the new state.
+        fixture.json(&["snap"]);
+        assert!(
+            fixture.restore_head() == after,
+            "{name}: snap after the crash"
+        );
+        fixture.verify_passes();
+    }
+
+    // `name:N` aborts on the N-th hit only; a count never reached doesn't.
+    let fixture = Fixture::new(100);
+    fs::write(fixture.ws.join("src/one"), b"1").unwrap();
+    let second = fixture.snap_at("pack.after_append:2");
+    assert_eq!(signal(second.status), Some(SIGABRT));
+    fs::write(fixture.ws.join("src/two"), b"2").unwrap();
+    let never = fixture.snap_at("pack.after_append:1000000");
+    assert!(
+        never.status.success(),
+        "{}",
+        String::from_utf8_lossy(&never.stderr)
+    );
+    assert!(confirmed(&never.stdout).is_some());
+}
+
+/// A restore killed halfway leaves a verifiable store, and running it again
+/// finishes the job, temp files included.
+#[test]
+fn crash_during_restore() {
+    let fixture = Fixture::new(200);
+    for index in 0..6 {
+        fs::write(fixture.ws.join(format!("batch-{index}")), b"old").unwrap();
+    }
+    let first = fixture.json(&["snap"])["snapshot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target = fixture.manifest();
+    for index in 0..6 {
+        fs::write(fixture.ws.join(format!("batch-{index}")), b"new contents").unwrap();
+    }
+    fixture.json(&["snap"]);
+
+    let output = fixture
+        .command(Some(RESTORE_POINT))
+        .args(["restore", &first])
+        .output()
+        .unwrap();
+    assert_eq!(
+        signal(output.status),
+        Some(SIGABRT),
+        "{RESTORE_POINT} was not reached"
+    );
+    fixture.verify_passes();
+    fixture.json(&["restore", &first]);
+    assert!(
+        fixture.manifest() == target,
+        "re-running the restore didn't finish it"
+    );
+}
+
+/// Random crash points while snapshotting, against one store: after each,
+/// `verify` passes and `main` holds the last confirmed tree or the one
+/// being written.
+#[test]
+fn crash_loop_500() {
+    let slow = std::env::var_os("TIDEPACK_SLOW_TESTS").is_some_and(|value| value == "1");
+    let rounds = if slow { 500 } else { 25 };
+    let points = snap_points();
+    let mut fixture = Fixture::new(500);
+    let mut rng = ChaCha8Rng::seed_from_u64(500);
+    let mut histogram: BTreeMap<String, u32> = BTreeMap::new();
+    // How long a snap with a small change takes on this machine.
+    let typical = {
+        fs::write(fixture.ws.join("src/warm-up"), b"x").unwrap();
+        let started = Instant::now();
+        fixture.json(&["snap"]);
+        started.elapsed()
+    };
+    let mut last = fixture.manifest();
+
+    for round in 0..rounds {
+        let count = rng.random_range(1..5);
+        mutate(&fixture.ws.join("src"), &mut rng, count).unwrap();
+        let next = fixture.manifest();
+
+        let (status, stdout, label) = if rng.random_bool(0.5) {
+            let name = points[rng.random_range(0..points.len())];
+            let output = fixture.snap_at(name);
+            (output.status, output.stdout, name.to_owned())
+        } else {
+            // Kill somewhere inside a typical snap (the plan's 0–80 ms is
+            // mostly after a small snap has already finished).
+            let window = typical.as_micros().max(1) as u64;
+            let delay = rng.random_range(0..window);
+            let mut child = fixture
+                .command(None)
+                .args(["snap", "--json"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            thread::sleep(Duration::from_micros(delay));
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            let quarter = delay * 4 / window;
+            (
+                output.status,
+                output.stdout,
+                format!("kill in quarter {} of a snap", quarter + 1),
+            )
+        };
+        let outcome = match signal(status) {
+            None if status.success() && label.starts_with("kill") => {
+                "kill after it finished".to_owned()
+            }
+            Some(SIGABRT | SIGKILL) => label.clone(),
+            None if status.success() => "finished".to_owned(),
+            other => panic!("round {round}: snap failed with {status:?} ({other:?})"),
+        };
+        *histogram.entry(outcome).or_default() += 1;
+        let printed = status.success().then(|| confirmed(&stdout)).flatten();
+
+        fixture.verify_passes();
+        let restored = fixture.restore_head();
+        assert!(
+            restored == last || restored == next,
+            "round {round}: restored neither the last confirmed tree nor the new one"
+        );
+        if printed.is_some() {
+            assert!(
+                restored == next,
+                "round {round}: a confirmed snapshot was lost"
+            );
+        }
+        if matches!(signal(status), Some(SIGABRT)) && !label.starts_with(COMMITTED) && next != last
+        {
+            assert!(
+                restored == last,
+                "round {round}: {label} recorded a snapshot before COMMIT"
+            );
+        }
+        if restored == next {
+            last = next;
+        }
+    }
+
+    eprintln!("crash loop, {rounds} rounds:");
+    for (outcome, count) in &histogram {
+        eprintln!("  {outcome:<40} {count}");
+    }
+    if slow {
+        for name in points {
+            let hits = histogram.get(name).copied().unwrap_or(0);
+            assert!(hits >= 10, "{name} was hit only {hits} times");
+        }
+    }
+}

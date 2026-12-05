@@ -316,6 +316,42 @@ fn restore_keeps_out_of_scope_files() {
     }
 }
 
+/// A restore killed mid-write leaves its temp files; the next restore
+/// removes exactly those and nothing that only looks like them.
+#[test]
+fn restore_removes_stale_temps() {
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("w");
+    write(&ws, "src/a.rs", b"fn a() {}\n");
+    let (target, _) = snap(&engine, &ws);
+
+    let stale = [
+        ".a.rs.tidepack-tmp-0badc0de",
+        "src/.a.rs.tidepack-tmp-12345678",
+    ];
+    let lookalikes = [
+        ".a.rs.tidepack-tmp-0BADC0DE",
+        ".a.rs.tidepack-tmp-123",
+        "a.rs.tidepack-tmp-0badc0de",
+        "..tidepack-tmp-0badc0de",
+    ];
+    for path in stale.iter().chain(&lookalikes) {
+        write(&ws, path, b"half");
+    }
+    fs::create_dir(ws.join(".dir.tidepack-tmp-0badc0de")).unwrap();
+    restore(&engine, &ws, target, RestoreOptions::default()).unwrap();
+
+    for path in stale {
+        assert!(!ws.join(path).exists(), "{path} left behind");
+    }
+    for path in lookalikes {
+        assert_eq!(fs::read(ws.join(path)).unwrap(), b"half", "{path}");
+    }
+    assert!(ws.join(".dir.tidepack-tmp-0badc0de").is_dir());
+    assert_eq!(fs::read(ws.join("src/a.rs")).unwrap(), b"fn a() {}\n");
+}
+
 #[test]
 fn snap_after_restore_reads_nothing() {
     let env = TestEnv::new();

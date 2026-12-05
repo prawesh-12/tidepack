@@ -8,6 +8,7 @@ use tidepack_core::{Entry, ObjectId};
 use tidepack_engine::{Checkout, Engine};
 use tidepack_scan::{EntryKind, ScanEntry, cache_reusable, scan};
 
+use crate::apply::is_temp_name;
 use crate::safe::{check_path, perm_bits};
 use crate::{Result, SafeRoot, depth, join, split_parent};
 
@@ -44,6 +45,8 @@ pub struct RestorePlan {
     pub(crate) losses: Vec<Vec<u8>>,
     pub(crate) case_pairs: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) bytes_to_write: u64,
+    /// Temp files an interrupted restore left behind, removed first.
+    pub(crate) stale_temps: Vec<Vec<u8>>,
 }
 
 impl RestorePlan {
@@ -73,6 +76,7 @@ impl RestorePlan {
     /// Whether applying would change nothing.
     pub fn is_empty(&self) -> bool {
         self.remove.is_empty()
+            && self.stale_temps.is_empty()
             && self.mkdirs.is_empty()
             && self.writes.is_empty()
             && self.fixups.is_empty()
@@ -135,6 +139,19 @@ pub fn plan_restore(
         checkout_key,
         ..RestorePlan::default()
     };
+    // The scan always skips restore's own temp names; any it saw were left
+    // by a restore that was killed mid-write. Never a folder: restore makes
+    // none under a temp name.
+    for excluded in &scanned.excluded {
+        let (_, name) = split_parent(&excluded.path);
+        if is_temp_name(name)
+            && root
+                .lstat(&excluded.path)?
+                .is_some_and(|stat| kind_of_stat(&stat) != Kind::Dir)
+        {
+            plan.stale_temps.push(excluded.path.clone());
+        }
+    }
     let mut target_paths: HashSet<Vec<u8>> = HashSet::new();
     // Folders created or replaced by this restore: nothing is under them yet.
     let mut fresh: HashSet<Vec<u8>> = HashSet::new();
