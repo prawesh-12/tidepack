@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,20 +65,13 @@ impl Engine {
         let crypto = self.store.crypto().clone();
         let mut head = self.store.db().read_ref(&checkout.ref_name, &crypto)?;
 
-        let mut rules = checkout.rules.clone();
-        // Never walk the store itself if it lives inside the workspace.
-        if let Some(home) = self.store.dirs().root().parent()
-            && let Ok(inside) = home.strip_prefix(&checkout.path)
-            && !inside.as_os_str().is_empty()
-        {
-            rules.skip_dirs.push(inside.as_os_str().as_bytes().to_vec());
-        }
+        let rules = self.scan_rules(checkout);
 
         progress.stage(Stage::Scanning);
         let scanned = scan(&checkout.path, &rules)?;
         progress.scanned(scanned.entries.len() as u64);
         let root_perm = fs::metadata(&checkout.path)?.mode() & 0o777;
-        let checkout_key = checkout.path.as_os_str().as_bytes().to_vec();
+        let checkout_key = Self::checkout_key(checkout);
         let cache = self.store.db().stat_cache_for(&checkout_key)?;
 
         // The store lock is taken only now, after the walk.

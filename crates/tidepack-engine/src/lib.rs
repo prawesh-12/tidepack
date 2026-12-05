@@ -7,6 +7,7 @@
 mod snap;
 mod trees;
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -144,5 +145,23 @@ impl Engine {
 
     pub fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    /// The checkout's scan rules, plus the store's own folder when it lives
+    /// inside the workspace: a store must never snapshot or restore itself.
+    pub fn scan_rules(&self, checkout: &Checkout) -> ScanRules {
+        let mut rules = checkout.rules.clone();
+        if let Some(home) = self.store.dirs().root().parent()
+            && let Ok(inside) = home.strip_prefix(&checkout.path)
+            && !inside.as_os_str().is_empty()
+        {
+            rules.skip_dirs.push(inside.as_os_str().as_bytes().to_vec());
+        }
+        rules
+    }
+
+    /// The stat-cache key of a checkout: its path bytes.
+    pub fn checkout_key(checkout: &Checkout) -> Vec<u8> {
+        checkout.path.as_os_str().as_bytes().to_vec()
     }
 }

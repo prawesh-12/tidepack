@@ -17,6 +17,7 @@ tidepack-chunk = { path = "crates/tidepack-chunk" }
 tidepack-testkit = { path = "crates/tidepack-testkit" }
 tidepack-store = { path = "crates/tidepack-store" }
 tidepack-scan = { path = "crates/tidepack-scan" }
+tidepack-engine = { path = "crates/tidepack-engine" }
 blake3 = "1.8"
 aes = "0.9"
 age = "0.13"
@@ -55,3 +56,13 @@ unsafe_code = "forbid"
 unwrap_used = "warn"
 expect_used = "warn"
 dbg_macro = "deny"
+
+# Crypto, compression and SQLite are many times slower unoptimised, which
+# made property tests over real stores take minutes. Our own crates keep
+# debug settings so they stay quick to rebuild and easy to debug.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The keyed chunker runs over every byte a test snapshots.
+[profile.dev.package.tidepack-chunk]
+opt-level = 3

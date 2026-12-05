@@ -1,0 +1,19 @@
+# Clippy reads only the nearest clippy.toml, so the workspace settings are
+# repeated here.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+# Every write in this crate goes through SafeRoot, relative to an open folder
+# handle. Path-based calls would follow a symlink swapped in mid-restore.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "write through SafeRoot" },
+    { path = "std::fs::create_dir", reason = "use SafeRoot::mkdir_all" },
+    { path = "std::fs::create_dir_all", reason = "use SafeRoot::mkdir_all" },
+    { path = "std::fs::remove_file", reason = "use SafeRoot::remove_all" },
+    { path = "std::fs::remove_dir", reason = "use SafeRoot::remove_all" },
+    { path = "std::fs::remove_dir_all", reason = "use SafeRoot::remove_all" },
+    { path = "std::fs::rename", reason = "rename inside an open parent folder" },
+    { path = "std::fs::set_permissions", reason = "fchmod an open handle" },
+    { path = "std::fs::File::create", reason = "openat with O_NOFOLLOW" },
+    { path = "std::os::unix::fs::symlink", reason = "symlinkat inside an open parent folder" },
+]

@@ -2213,6 +2213,24 @@ dependencies = [
 [[package]]
 name = "tidepack-restore"
 version = "0.1.0"
+dependencies = [
+ "age",
+ "getrandom 0.3.4",
+ "hex",
+ "proptest",
+ "rand",
+ "rand_chacha",
+ "rayon",
+ "rustix",
+ "thiserror 2.0.21",
+ "tidepack-chunk",
+ "tidepack-core",
+ "tidepack-engine",
+ "tidepack-scan",
+ "tidepack-store",
+ "tidepack-testkit",
+ "tracing",
+]
 
 [[package]]
 name = "tidepack-scan"
