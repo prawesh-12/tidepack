@@ -15,6 +15,7 @@ repository = "https://github.com/tidepack/tidepack"
 tidepack-core = { path = "crates/tidepack-core" }
 tidepack-chunk = { path = "crates/tidepack-chunk" }
 tidepack-testkit = { path = "crates/tidepack-testkit" }
+tidepack-store = { path = "crates/tidepack-store" }
 blake3 = "1.8"
 aes = "0.9"
 age = "0.13"
@@ -39,6 +40,8 @@ rand = "0.10"
 rand_chacha = "0.10"
 insta = "1.49"
 tracing = "0.1"
+ignore = "0.4"
+globset = "0.4"
 crossbeam-channel = "0.5"
 lru = "0.19"
 rusqlite = { version = "0.43", features = ["bundled"] }

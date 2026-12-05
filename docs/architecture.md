@@ -3,7 +3,7 @@
 This page explains how Tidepack works inside. For *why* each choice was made, follow the ADR links; for exact byte layouts, see [formats](formats/README.md).
 
 ## What Tidepack captures
-A **snapshot** holds everything in the workspace folder that git would track or that is untracked, plus ignored folders the user chooses to bring along (`node_modules`, `target`, `.venv`), plus `.git/` itself, minus secrets that are excluded by default (`.env`, keys). It can also hold the agent's own session files (Claude Code, Codex), so a conversation can continue on another machine. See [ADR 0008](adr/0008-what-a-snapshot-captures.md).
+A **snapshot** holds everything in the workspace folder that git would track or that is untracked, plus ignored folders the user chooses to bring along (`node_modules`, `target`, `.venv`), plus `.git/` itself, minus secrets that are excluded by default (`.env`, keys). Excludes always win, even inside forced includes and `.git/`; `.git/` and forced includes are read without any ignore rules, so they come back exactly. The user's global gitignore is never read, so two machines capture the same files. It can also hold the agent's own session files (Claude Code, Codex), so a conversation can continue on another machine. See [ADR 0008](adr/0008-what-a-snapshot-captures.md).
 
 Tidepack doesn't capture running processes, open ports or databases, and doesn't merge concurrent edits.
 

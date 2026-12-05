@@ -8,6 +8,14 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+tidepack-store = { workspace = true }
+ignore = { workspace = true }
+globset = { workspace = true }
+rustix = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
