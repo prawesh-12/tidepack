@@ -14,7 +14,7 @@ use crate::crypto::RepoCrypto;
 use crate::db::{DbInit, MetaDb};
 use crate::dirs::{StoreDirs, create_private_dir, fsync_dir};
 use crate::error::{Result, StoreError};
-use crate::keys::{MasterKey, RepoId, RepoKeys, unlock, write_key_file};
+use crate::keys::{MasterKey, RepoId, RepoKeys, unlock, unlock_master, write_key_file};
 use crate::lock::{LOCK_TIMEOUT, StoreLock};
 use crate::pack::{PackEntry, PackId, PackReader};
 use crate::writer::{WriteOptions, WriteTxn};
@@ -155,6 +155,22 @@ impl Store {
             readers: Mutex::new(LruCache::new(cache(READER_CACHE))),
             trees: Mutex::new(LruCache::new(cache(TREE_CACHE))),
         }
+    }
+
+    /// Wrap the master key for one more recipient, in a new key file.
+    /// `identities` must open an existing key file. Returns the new file.
+    pub fn add_key(
+        &self,
+        identities: &[Box<dyn age::Identity>],
+        recipient: &dyn age::Recipient,
+    ) -> Result<std::path::PathBuf> {
+        let master = unlock_master(&self.dirs.keys(), self.crypto.repo_id, identities)?;
+        Ok(write_key_file(
+            &self.dirs.keys(),
+            self.crypto.repo_id,
+            &master,
+            &[recipient],
+        )?)
     }
 
     pub fn dirs(&self) -> &StoreDirs {

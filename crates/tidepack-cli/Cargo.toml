@@ -12,6 +12,31 @@ name = "tidepack"
 path = "src/main.rs"
 
 [dependencies]
+tidepack-core = { workspace = true }
+tidepack-chunk = { workspace = true }
+tidepack-store = { workspace = true }
+tidepack-scan = { workspace = true }
+tidepack-engine = { workspace = true }
+tidepack-restore = { workspace = true }
+age = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+data-encoding = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+rustix = { workspace = true, features = ["system"] }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tidepack-testkit = { workspace = true }
+assert_cmd = { workspace = true }
+insta = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

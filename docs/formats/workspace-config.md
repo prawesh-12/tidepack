@@ -1,0 +1,56 @@
+# `.tidepack.toml` and `machine.toml`
+
+## `.tidepack.toml` (version 1)
+
+The folder holding this file is the workspace root; commands run anywhere below it find it by walking up. **Unknown keys are an error**, so a typo never silently does nothing. The file is captured in snapshots like any other.
+
+```toml
+[workspace]
+id = "3f2a…"              # repository id, 32 hex characters, written by `init`; never edit
+name = "shop-api"         # display name; defaults to the folder name
+
+[include]
+ignored = ["node_modules", "target", ".venv"]   # ignored folders to capture anyway
+
+[exclude]
+paths = []                # extra excludes on top of the built-in secret excludes
+
+[agents]
+claude = true
+codex = true
+
+[encryption]
+recipients = []           # keys besides this machine's that may open the store
+
+[compression]
+never = []                # paths never compressed
+
+[remotes.devbox]
+url = "ssh://me@devbox"
+remote_bin = "tidepack"   # optional: tidepack's path on the remote machine (ssh only)
+
+[retention]
+keep_last = 50
+keep_hourly = 48
+keep_daily = 30
+
+[secrets]
+allow = []                # paths allowed through the secret scan
+```
+
+Every section except `[workspace]` may be left out; the values above are the defaults (except the examples in `[include]` and `[remotes]`).
+
+## `machine.toml`
+
+In `$TIDEPACK_CONFIG_DIR` (default `~/.config/tidepack/`), made on first use, mode `0600`:
+
+```toml
+id = "9c1e…"     # 32 hex characters, random; never changes
+name = "laptop"  # defaults to the host name; you may edit it
+```
+
+Snapshots record both. Ownership of a workspace follows `id`; messages show `name`.
+
+## Keys accepted on the command line
+
+`init --recipient` and `key add` take post-quantum age recipients (`age1pq1…`, as `tidepack key show` prints) only. A secret key given as an argument is refused without being echoed; passphrases are read from stdin (`--passphrase-stdin`) or generated.

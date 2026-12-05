@@ -1,0 +1,303 @@
+//! `.tidepack.toml`, workspace discovery and the machine identity.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tidepack_scan::ScanRules;
+use tidepack_store::RepoId;
+
+use crate::exit::Hinted;
+
+pub const CONFIG_FILE: &str = ".tidepack.toml";
+const MACHINE_FILE: &str = "machine.toml";
+
+/// `.tidepack.toml`, version 1. Unknown keys are refused, so a typo never
+/// silently does nothing.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    pub workspace: WorkspaceSection,
+    #[serde(default)]
+    pub include: IncludeSection,
+    #[serde(default)]
+    pub exclude: ExcludeSection,
+    #[serde(default)]
+    pub agents: AgentsSection,
+    #[serde(default)]
+    pub encryption: EncryptionSection,
+    #[serde(default)]
+    pub compression: CompressionSection,
+    #[serde(default)]
+    pub remotes: BTreeMap<String, RemoteSection>,
+    #[serde(default)]
+    pub retention: RetentionSection,
+    #[serde(default)]
+    pub secrets: SecretsSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSection {
+    /// The repository id, 32 hex characters.
+    pub id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct IncludeSection {
+    pub ignored: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExcludeSection {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AgentsSection {
+    pub claude: bool,
+    pub codex: bool,
+}
+
+impl Default for AgentsSection {
+    fn default() -> Self {
+        Self {
+            claude: true,
+            codex: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EncryptionSection {
+    pub recipients: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CompressionSection {
+    pub never: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteSection {
+    pub url: String,
+    pub remote_bin: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RetentionSection {
+    pub keep_last: u32,
+    pub keep_hourly: u32,
+    pub keep_daily: u32,
+}
+
+impl Default for RetentionSection {
+    fn default() -> Self {
+        Self {
+            keep_last: 50,
+            keep_hourly: 48,
+            keep_daily: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SecretsSection {
+    pub allow: Vec<String>,
+}
+
+impl WorkspaceConfig {
+    pub fn repo_id(&self) -> Result<RepoId> {
+        self.workspace.id.parse().map_err(|_| {
+            Hinted::error(
+                format!(
+                    "{CONFIG_FILE} has an invalid workspace id {:?}",
+                    self.workspace.id
+                ),
+                "the id is written by `tidepack init`; restore the original line",
+            )
+        })
+    }
+
+    pub fn scan_rules(&self) -> ScanRules {
+        ScanRules {
+            include_ignored: self.include.ignored.clone(),
+            exclude_paths: self.exclude.paths.clone(),
+            ..ScanRules::default()
+        }
+    }
+}
+
+/// A workspace found on disk.
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    /// The folder holding `.tidepack.toml`, canonical.
+    pub root: PathBuf,
+    pub config: WorkspaceConfig,
+}
+
+impl Workspace {
+    pub fn name(&self) -> String {
+        self.config.workspace.name.clone().unwrap_or_else(|| {
+            self.root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// Walk up from `start` to the first folder holding `.tidepack.toml`.
+pub fn discover(start: &Path) -> Result<Workspace> {
+    let start = start
+        .canonicalize()
+        .with_context(|| format!("cannot open {}", start.display()))?;
+    for folder in start.ancestors() {
+        let file = folder.join(CONFIG_FILE);
+        if file.is_file() {
+            return Ok(Workspace {
+                root: folder.to_path_buf(),
+                config: load(&file)?,
+            });
+        }
+    }
+    Err(Hinted::error(
+        format!("not a Tidepack workspace (no {CONFIG_FILE} here or above)"),
+        "run `tidepack init` in the workspace folder",
+    ))
+}
+
+pub fn load(file: &Path) -> Result<WorkspaceConfig> {
+    let text =
+        fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    toml::from_str(&text).map_err(|error| {
+        Hinted::error(
+            format!("invalid {}: {}", file.display(), error.message()),
+            "fix or remove that line; unknown keys are refused so typos never go unnoticed",
+        )
+    })
+}
+
+/// The text `init` writes.
+pub fn initial_config(id: RepoId, name: &str, recipients: &[String]) -> String {
+    let recipients = recipients
+        .iter()
+        .map(|recipient| toml_string(recipient))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "# Tidepack workspace settings.\n\
+         [workspace]\n\
+         id = \"{id}\"  # the repository id; never edit by hand\n\
+         name = {name}\n\
+         \n\
+         [include]\n\
+         # Git-ignored folders to capture anyway, such as \"node_modules\" or \"target\".\n\
+         ignored = []\n\
+         \n\
+         [exclude]\n\
+         # Paths to leave out, on top of the built-in secret excludes.\n\
+         paths = []\n\
+         \n\
+         [encryption]\n\
+         # Keys besides this machine's that may open the store.\n\
+         recipients = [{recipients}]\n",
+        name = toml_string(name),
+    )
+}
+
+/// A TOML basic string.
+fn toml_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            control if control.is_control() => {
+                out.push_str(&format!("\\u{:04X}", u32::from(control)));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// This machine: a random id that never changes, and a display name.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct MachineFile {
+    pub id: String,
+    pub name: String,
+}
+
+/// Load `machine.toml`, creating it on first use.
+pub fn machine(config_dir: &Path) -> Result<MachineFile> {
+    let path = config_dir.join(MACHINE_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).map_err(|error| {
+            Hinted::error(
+                format!("invalid {}: {}", path.display(), error.message()),
+                "fix the file; `id` must stay as it is",
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut id = [0u8; 16];
+            getrandom::fill(&mut id).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
+            let machine = MachineFile {
+                id: hex::encode(id),
+                name: hostname(),
+            };
+            fs::create_dir_all(config_dir)?;
+            fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
+            let temp = config_dir.join(format!(".{MACHINE_FILE}.{}.tmp", std::process::id()));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(toml::to_string(&machine)?.as_bytes())?;
+            file.sync_all()?;
+            // Two processes racing to create it: the first one wins.
+            match fs::hard_link(&temp, &path) {
+                Ok(()) => {
+                    fs::remove_file(&temp)?;
+                    Ok(machine)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    fs::remove_file(&temp)?;
+                    self::machine(config_dir)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+fn hostname() -> String {
+    let name = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    let short = name.split('.').next().unwrap_or_default();
+    if short.is_empty() {
+        "machine".to_owned()
+    } else {
+        short.to_owned()
+    }
+}

@@ -1,0 +1,35 @@
+# CLI exit codes and JSON output
+
+Scripts and agent hooks depend on these.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success, including "no changes" |
+| 1 | error; stderr says what failed (`error:`) and what to do (`hint:`) |
+| 2 | usage error (unknown command or flag, bad arguments) |
+| 3 | conflict: the ref moved, the machine is fenced off, or isn't the owner |
+| 4 | corruption: bytes in the store failed a check |
+| 5 | blocked by the secret scan |
+| 6 | store busy: another process held the store lock for 30 s |
+
+## JSON
+
+With `--json`, every command prints exactly one JSON object on stdout and nothing else; logs and warnings go to stderr. Field names are snake_case and are only ever added, never renamed or removed.
+
+- Ids are 64 lower-case hex characters.
+- Times are milliseconds since the Unix epoch (`created_at_ms`).
+- A path is an object: `{"path": "src/main.rs", "path_b64": "c3JjL21haW4ucnM="}`. `path` is for reading (control characters and bytes that aren't UTF-8 appear as `\xHH`); `path_b64` is the exact bytes.
+- Capture methods: `hook`, `double_scan`, `fs_snapshot`, `fuzzy`.
+- Changes: `added`, `deleted`, `modified`, `mode_changed`, `type_changed`, `symlink_changed`.
+
+Examples:
+
+```json
+{"snapshot":"3fa9…","created":true,"files":1834,"files_read":12,"bytes_read":48211,"new_bytes_stored":20114,"method":"double_scan","unstable":[],"elapsed_ms":143}
+{"snapshot":"3fa9…","created":false}
+{"snapshots":[{"id":"…","parent":"…","created_at_ms":1764500000000,"machine":"laptop","method":"hook","message":"…"}]}
+{"a":"…","b":null,"changes":[{"path":"src/main.rs","path_b64":"c3JjL21haW4ucnM=","change":"modified"}]}
+{"restored":"…","saved":"…","files_written":3,"bytes_written":5120,"files_fixed":0,"symlinks_written":0,"folders_created":0,"paths_deleted":2}
+```

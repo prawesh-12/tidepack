@@ -25,7 +25,7 @@ pub use dirs::StoreDirs;
 pub use error::{Result, StoreError};
 pub use keys::{
     KeyError, MasterKey, RecoveryKey, RepoId, RepoIdError, RepoKeys, check_user_passphrase,
-    generate_passphrase, load_or_create_identity, unlock, write_key_file,
+    generate_passphrase, load_or_create_identity, unlock, unlock_master, write_key_file,
 };
 pub use lock::StoreLock;
 pub use pack::{

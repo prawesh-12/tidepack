@@ -55,13 +55,9 @@ impl TestEnv {
 
     /// The `tidepack` binary with every Tidepack and agent-home variable
     /// pointed inside this environment.
-    #[expect(
-        clippy::expect_used,
-        reason = "a missing CLI binary is a broken test setup, not a recoverable case"
-    )]
     pub fn cmd(&self) -> Command {
         let paths = self.paths();
-        let mut command = Command::cargo_bin("tidepack").expect("tidepack binary is built");
+        let mut command = Command::new(tidepack_binary());
         command
             .env("HOME", self.root.path())
             .env("TIDEPACK_HOME", paths.home())
@@ -90,4 +86,31 @@ impl TestEnv {
     pub fn root(&self) -> &Path {
         self.root.path()
     }
+}
+
+/// The `tidepack` binary. Cargo tells tests of `tidepack-cli` where it is;
+/// tests in other packages (the end-to-end stories) find it in the
+/// workspace's `target` folder, so the workspace must be built first.
+#[expect(
+    clippy::expect_used,
+    reason = "a missing CLI binary is a broken test setup, not a recoverable case"
+)]
+fn tidepack_binary() -> PathBuf {
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_tidepack") {
+        return PathBuf::from(path);
+    }
+    let profile = std::env::current_exe()
+        .ok()
+        .filter(|exe| exe.components().any(|part| part.as_os_str() == "release"))
+        .map_or("debug", |_| "release");
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .expect("tests run under cargo, which sets CARGO_MANIFEST_DIR");
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    target
+        .into_iter()
+        .chain(manifest.ancestors().map(|folder| folder.join("target")))
+        .map(|target| target.join(profile).join("tidepack"))
+        .find(|binary| binary.is_file())
+        .expect("build the workspace first (cargo build -p tidepack-cli)")
 }

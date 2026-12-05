@@ -1,0 +1,161 @@
+//! The command line: global flags and every subcommand.
+
+use std::path::PathBuf;
+
+use clap::{ArgAction, Args, Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "tidepack",
+    version,
+    about = "Snapshot, restore and hand off a coding agent's whole workspace",
+    long_about = None,
+    after_help = "A <SNAP> is `@` (the newest snapshot), `@-N` (N snapshots before it), \
+                  a ref name such as `main`, or the first 6+ hex digits of a snapshot id."
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct Global {
+    /// Run as if started in DIR
+    #[arg(short = 'C', value_name = "DIR", global = true)]
+    pub dir: Option<PathBuf>,
+    /// Print exactly one JSON object on stdout
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Print only errors
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+    /// More log output on stderr (-vv debug, -vvv trace)
+    #[arg(short, long, global = true, action = ArgAction::Count)]
+    pub verbose: u8,
+    /// Never draw progress on stderr
+    #[arg(long, global = true)]
+    pub no_progress: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Make this folder a Tidepack workspace, with a new encrypted store
+    Init(InitArgs),
+    /// Snapshot the workspace now
+    Snap(SnapArgs),
+    /// List snapshots, newest first
+    Log(LogArgs),
+    /// Show one snapshot's details
+    Show(ShowArgs),
+    /// What changed since the newest snapshot
+    Status,
+    /// What changed between two snapshots, or a snapshot and the folder
+    Diff(DiffArgs),
+    /// Put the folder back as a snapshot recorded it (saving it first)
+    Restore(RestoreArgs),
+    /// Manage who can open this workspace's store
+    #[command(subcommand)]
+    Key(KeyCommand),
+}
+
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Display name (defaults to the folder name)
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Also let this age recipient (age1…) open the store; repeatable
+    #[arg(long, value_name = "RECIPIENT")]
+    pub recipient: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SnapArgs {
+    /// Message to record with the snapshot
+    #[arg(short, long)]
+    pub message: Option<String>,
+    /// Make a snapshot even if nothing changed
+    #[arg(long)]
+    pub allow_empty: bool,
+    /// Also list what was left out, and why
+    #[arg(long)]
+    pub show_excluded: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LogArgs {
+    /// How many snapshots to list
+    #[arg(short = 'n', default_value_t = 20)]
+    pub count: usize,
+    /// Snapshots of every ref, not only this workspace's
+    #[arg(long)]
+    pub all_refs: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ShowArgs {
+    /// The snapshot (default `@`)
+    #[arg(default_value = "@")]
+    pub snap: String,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// The older side
+    pub a: String,
+    /// The newer side (default: the folder now)
+    pub b: Option<String>,
+    /// Only count changes of each kind
+    #[arg(long)]
+    pub stat: bool,
+    /// Also report files whose only change is their mtime
+    #[arg(long)]
+    pub mtime: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RestoreArgs {
+    /// The snapshot to restore
+    pub snap: String,
+    /// Delete files snapshots don't track if the restore must remove them
+    #[arg(long)]
+    pub force: bool,
+    /// fsync every file and folder written
+    #[arg(long)]
+    pub durable: bool,
+    /// Show what would change, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Print this machine's public key (an age recipient)
+    Show,
+    /// Let one more key open the store
+    Add(KeyAddArgs),
+    /// List the key files and their key types
+    List,
+    /// Delete a key file (this does not revoke access already gained)
+    Remove {
+        /// The key id, as `tidepack key list` prints it
+        key_id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("kind").required(true).args(["recipient", "recovery", "passphrase"]))]
+pub struct KeyAddArgs {
+    /// An age recipient (age1…), such as another machine's `tidepack key show`
+    pub recipient: Option<String>,
+    /// Generate a recovery key, shown once
+    #[arg(long)]
+    pub recovery: bool,
+    /// Generate a passphrase, shown once (or read yours with --passphrase-stdin)
+    #[arg(long)]
+    pub passphrase: bool,
+    /// Read the passphrase from stdin instead of generating one
+    #[arg(long, requires = "passphrase")]
+    pub passphrase_stdin: bool,
+}

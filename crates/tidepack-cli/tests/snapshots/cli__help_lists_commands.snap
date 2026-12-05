@@ -1,0 +1,29 @@
+---
+source: crates/tidepack-cli/tests/cli.rs
+expression: help
+---
+Snapshot, restore and hand off a coding agent's whole workspace
+
+Usage: tidepack [OPTIONS] <COMMAND>
+
+Commands:
+  init     Make this folder a Tidepack workspace, with a new encrypted store
+  snap     Snapshot the workspace now
+  log      List snapshots, newest first
+  show     Show one snapshot's details
+  status   What changed since the newest snapshot
+  diff     What changed between two snapshots, or a snapshot and the folder
+  restore  Put the folder back as a snapshot recorded it (saving it first)
+  key      Manage who can open this workspace's store
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -C <DIR>           Run as if started in DIR
+      --json         Print exactly one JSON object on stdout
+  -q, --quiet        Print only errors
+  -v, --verbose...   More log output on stderr (-vv debug, -vvv trace)
+      --no-progress  Never draw progress on stderr
+  -h, --help         Print help
+  -V, --version      Print version
+
+A <SNAP> is `@` (the newest snapshot), `@-N` (N snapshots before it), a ref name such as `main`, or the first 6+ hex digits of a snapshot id.

@@ -1,0 +1,374 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "test fixtures may panic when setup fails"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use serde_json::Value;
+use tidepack_store::{RepoId, Store};
+use tidepack_testkit::{TestEnv, read_tree};
+
+fn run(env: &TestEnv, dir: &Path, args: &[&str]) -> Output {
+    env.cmd().current_dir(dir).args(args).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Run a command that must succeed; returns stdout.
+fn ok(env: &TestEnv, dir: &Path, args: &[&str]) -> String {
+    let output = run(env, dir, args);
+    assert!(
+        output.status.success(),
+        "tidepack {args:?} failed: {}",
+        text(&output.stderr)
+    );
+    text(&output.stdout)
+}
+
+/// Run with `--json`; stdout must be exactly one JSON object.
+fn json(env: &TestEnv, dir: &Path, args: &[&str]) -> Value {
+    let mut all = args.to_vec();
+    all.push("--json");
+    let stdout = ok(env, dir, &all);
+    let values: Vec<Value> = serde_json::Deserializer::from_str(&stdout)
+        .into_iter::<Value>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(values.len(), 1, "{args:?} printed {stdout:?}");
+    assert!(values[0].is_object(), "{args:?} printed {stdout:?}");
+    values.into_iter().next().unwrap()
+}
+
+/// A workspace with one file, initialised.
+fn workspace(env: &TestEnv) -> PathBuf {
+    let ws = env.workspace("shop-api");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    ok(env, &ws, &["init"]);
+    ws
+}
+
+#[test]
+fn help_lists_commands() {
+    let env = TestEnv::new();
+    let help = ok(&env, env.root(), &["--help"]);
+    insta::assert_snapshot!(help);
+}
+
+#[test]
+fn config_rejects_unknown_key() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let config = fs::read_to_string(ws.join(".tidepack.toml")).unwrap();
+    fs::write(
+        ws.join(".tidepack.toml"),
+        config.replace("[include]\n", "[include]\nignord = [\"target\"]\n"),
+    )
+    .unwrap();
+    let output = run(&env, &ws, &["snap"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("ignord"), "{stderr}");
+    assert!(stderr.contains("hint:"), "{stderr}");
+}
+
+#[test]
+fn discovers_from_subfolder() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let deeper = ws.join("src/deeper");
+    fs::create_dir_all(&deeper).unwrap();
+    let snap = json(&env, &deeper, &["snap"]);
+    let show = json(&env, env.root(), &["-C", deeper.to_str().unwrap(), "show"]);
+    assert_eq!(show["id"], snap["snapshot"]);
+    assert_eq!(
+        show["workspace_path"]["path"],
+        ws.canonicalize().unwrap().to_str().unwrap()
+    );
+
+    let outside = run(&env, env.root(), &["snap"]);
+    assert_eq!(outside.status.code(), Some(1));
+    assert!(text(&outside.stderr).contains("not a Tidepack workspace"));
+}
+
+#[test]
+fn machine_id_stable() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    json(&env, &ws, &["snap"]);
+    fs::write(ws.join("src/main.rs"), b"fn main() { 1; }\n").unwrap();
+    json(&env, &ws, &["snap"]);
+    let newer = json(&env, &ws, &["show", "@"]);
+    let older = json(&env, &ws, &["show", "@-1"]);
+    let file = fs::read_to_string(env.paths().config_dir().join("machine.toml")).unwrap();
+    let machine: toml::Table = toml::from_str(&file).unwrap();
+    assert_eq!(machine["id"].as_str().unwrap().len(), 32);
+    assert_eq!(newer["machine_id"], machine["id"].as_str().unwrap());
+    assert_eq!(older["machine_id"], newer["machine_id"]);
+}
+
+#[test]
+fn init_creates_everything() {
+    let env = TestEnv::new();
+    let ws = env.workspace("shop-api");
+    let stdout = ok(&env, &ws, &["init", "--name", "shop \"api\""]);
+    assert!(stdout.contains("next: tidepack snap"), "{stdout}");
+    assert!(stdout.contains("tidepack key add --recovery"), "{stdout}");
+
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(ws.join(".tidepack.toml")).unwrap()).unwrap();
+    let id = config["workspace"]["id"].as_str().unwrap();
+    assert_eq!(config["workspace"]["name"].as_str(), Some("shop \"api\""));
+    assert!(env.paths().home().join(id).join("meta.db").is_file());
+    assert!(env.paths().config_dir().join("identity.txt").is_file());
+    let keys = json(&env, &ws, &["key", "list"]);
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        keys["keys"][0]["types"],
+        serde_json::json!(["post_quantum"])
+    );
+    // The checkout follows `main` from the start.
+    let snap = json(&env, &ws, &["snap"]);
+    let log = json(&env, &ws, &["log"]);
+    assert_eq!(log["snapshots"][0]["id"], snap["snapshot"]);
+}
+
+#[test]
+fn init_twice_refuses() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let before = fs::read(ws.join(".tidepack.toml")).unwrap();
+    let again = run(&env, &ws, &["init"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(text(&again.stderr).contains("already a Tidepack workspace"));
+    assert_eq!(fs::read(ws.join(".tidepack.toml")).unwrap(), before);
+    assert_eq!(fs::read_dir(env.paths().home()).unwrap().count(), 1);
+}
+
+#[test]
+fn init_no_encryption() {
+    let env = TestEnv::new();
+    let ws = env.workspace("w");
+    let output = run(&env, &ws, &["init", "--no-encryption"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!ws.join(".tidepack.toml").exists());
+}
+
+#[test]
+fn snap_then_log_json() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let snap = json(&env, &ws, &["snap", "-m", "first"]);
+    assert_eq!(snap["created"], true);
+    assert_eq!(snap["method"], "double_scan");
+    assert_eq!(snap["files"], 2);
+    assert_eq!(snap["snapshot"].as_str().unwrap().len(), 64);
+    let log = json(&env, &ws, &["log"]);
+    let rows = log["snapshots"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], snap["snapshot"]);
+    assert_eq!(rows[0]["parent"], Value::Null);
+    assert_eq!(rows[0]["message"], "first");
+    for command in [
+        &["status"][..],
+        &["show", "@"],
+        &["diff", "@"],
+        &["key", "show"],
+    ] {
+        json(&env, &ws, command);
+    }
+}
+
+#[test]
+fn no_changes_message() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let first = json(&env, &ws, &["snap"]);
+    let output = run(&env, &ws, &["snap"]);
+    assert_eq!(output.status.code(), Some(0));
+    let short = &first["snapshot"].as_str().unwrap()[..12];
+    assert_eq!(text(&output.stdout), format!("no changes since {short}\n"));
+    let again = json(&env, &ws, &["snap"]);
+    assert_eq!(again["created"], false);
+    assert_eq!(again["snapshot"], first["snapshot"]);
+}
+
+#[test]
+fn log_follows_first_parent() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        fs::write(ws.join("src/main.rs"), format!("// {n}\n")).unwrap();
+        ids.push(json(&env, &ws, &["snap"])["snapshot"].clone());
+    }
+    let log = json(&env, &ws, &["log"]);
+    let rows = log["snapshots"].as_array().unwrap();
+    let listed: Vec<&Value> = rows.iter().map(|row| &row["id"]).collect();
+    assert_eq!(listed, [&ids[2], &ids[1], &ids[0]]);
+    assert_eq!(rows[0]["parent"], ids[1]);
+    assert_eq!(rows[1]["parent"], ids[0]);
+    assert_eq!(
+        json(&env, &ws, &["log", "-n", "2"])["snapshots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(json(&env, &ws, &["show", "@-2"])["id"], ids[0]);
+}
+
+#[test]
+fn restore_is_undoable() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    json(&env, &ws, &["snap"]);
+    fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
+    fs::write(ws.join("src/lib.rs"), b"pub fn v2() {}\n").unwrap();
+    json(&env, &ws, &["snap"]);
+    // Unsaved work on top of the newest snapshot.
+    fs::write(ws.join("src/main.rs"), b"fn main() { v3(); }\n").unwrap();
+    fs::write(ws.join("notes.md"), b"unsaved\n").unwrap();
+    let before = read_tree(&ws).unwrap();
+
+    let restored = json(&env, &ws, &["restore", "@-1"]);
+    assert_eq!(fs::read(ws.join("src/main.rs")).unwrap(), b"fn main() {}\n");
+    assert!(!ws.join("notes.md").exists());
+    let saved = restored["saved"].as_str().unwrap();
+    let auto = json(&env, &ws, &["show", saved]);
+    assert!(
+        auto["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("auto: before restore to ")
+    );
+
+    json(&env, &ws, &["restore", &saved[..12]]);
+    assert_eq!(read_tree(&ws).unwrap(), before);
+}
+
+#[test]
+fn key_add_then_unlock_with_new_identity() {
+    let env = TestEnv::new();
+    let ws = env.workspace("w");
+    let repo = json(&env, &ws, &["init"])["repository"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = env.root().join("other-config");
+    let as_other = |args: &[&str]| {
+        env.cmd()
+            .current_dir(&ws)
+            .env("TIDEPACK_CONFIG_DIR", &other)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let recipient = text(&as_other(&["key", "show"]).stdout).trim().to_owned();
+    assert!(recipient.starts_with("age1pq1"), "{recipient}");
+
+    let locked = as_other(&["log"]);
+    assert_eq!(locked.status.code(), Some(1));
+    assert!(text(&locked.stderr).contains("hint: this machine's key can't open the store"));
+
+    json(&env, &ws, &["key", "add", &recipient]);
+    assert!(as_other(&["log"]).status.success());
+
+    let recovery = json(&env, &ws, &["key", "add", "--recovery"]);
+    let phrase = recovery["recovery_key"].as_str().unwrap().to_owned();
+    let identity: Box<dyn age::Identity> = Box::new(age::scrypt::Identity::new(phrase.into()));
+    let repo_id: RepoId = repo.parse().unwrap();
+    Store::open(&env.paths(), repo_id, &[identity]).unwrap();
+}
+
+#[test]
+fn key_remove_warns_not_revocation() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let added = json(&env, &ws, &["key", "add", "--passphrase"]);
+    let id = added["key_id"].as_str().unwrap();
+    assert_eq!(
+        json(&env, &ws, &["key", "list"])["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let removed = run(&env, &ws, &["key", "remove", id]);
+    assert!(removed.status.success());
+    assert!(text(&removed.stderr).contains("does not revoke access"));
+    let keys = json(&env, &ws, &["key", "list"]);
+    let left = keys["keys"].as_array().unwrap();
+    assert_eq!(left.len(), 1);
+
+    let last = run(
+        &env,
+        &ws,
+        &["key", "remove", left[0]["id"].as_str().unwrap()],
+    );
+    assert_eq!(last.status.code(), Some(1));
+    assert!(text(&last.stderr).contains("only key"));
+    assert!(json(&env, &ws, &["log"])["snapshots"].is_array());
+}
+
+#[test]
+fn no_secret_in_argv() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let secret_key = [
+        "AGE-SECRET-KEY-",
+        "1QYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQSZQGPQYQS",
+    ]
+    .concat();
+    let passphrase = ["correct-horse-", "battery-staple-", "tidepack"].concat();
+    let fresh = env.workspace("fresh");
+    for (dir, args, secret) in [
+        (&ws, vec!["key", "add", secret_key.as_str()], &secret_key),
+        (
+            &fresh,
+            vec!["init", "--recipient", secret_key.as_str()],
+            &secret_key,
+        ),
+        (
+            &ws,
+            vec!["key", "add", "--passphrase", passphrase.as_str()],
+            &passphrase,
+        ),
+    ] {
+        let output = run(&env, dir, &args);
+        assert!(!output.status.success(), "{args:?} accepted a secret");
+        assert!(
+            !text(&output.stdout).contains(secret.as_str()),
+            "{args:?} echoed it"
+        );
+        assert!(
+            !text(&output.stderr).contains(secret.as_str()),
+            "{args:?} echoed it"
+        );
+    }
+    assert!(!fresh.join(".tidepack.toml").exists());
+    assert_eq!(
+        json(&env, &ws, &["key", "list"])["keys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A passphrase is only ever read from stdin.
+    let output = env
+        .cmd()
+        .current_dir(&ws)
+        .args(["key", "add", "--passphrase", "--passphrase-stdin", "--json"])
+        .write_stdin(format!("{passphrase}\n"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(!text(&output.stdout).contains(&passphrase));
+}

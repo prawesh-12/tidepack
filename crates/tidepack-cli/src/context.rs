@@ -1,0 +1,165 @@
+//! What every command needs: where things live, the workspace, its store.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result};
+use tidepack_core::{ObjectId, Paths, RefName, SnapshotSelector};
+use tidepack_engine::{Checkout, Engine, Machine};
+use tidepack_store::{Store, load_or_create_identity};
+
+use crate::cli::Global;
+use crate::config;
+use crate::exit::Hinted;
+use crate::output::Out;
+
+pub struct Context {
+    pub paths: Paths,
+    pub global: Global,
+    pub out: Out,
+}
+
+/// A workspace with its store open.
+pub struct Opened {
+    pub engine: Engine,
+    pub checkout: Checkout,
+}
+
+impl Context {
+    pub fn new(global: Global) -> Self {
+        Self {
+            paths: Paths::from_env(),
+            out: Out::new(&global),
+            global,
+        }
+    }
+
+    /// `-C <dir>`, or the current folder.
+    pub fn start_dir(&self) -> Result<PathBuf> {
+        let current = std::env::current_dir().context("cannot read the current folder")?;
+        Ok(match &self.global.dir {
+            Some(dir) => current.join(dir),
+            None => current,
+        })
+    }
+
+    pub fn identity(&self) -> Result<age::pq::Identity> {
+        load_or_create_identity(self.paths.config_dir())
+            .context("cannot load this machine's identity")
+    }
+
+    pub fn open(&self) -> Result<Opened> {
+        let workspace = config::discover(&self.start_dir()?)?;
+        let repo_id = workspace.config.repo_id()?;
+        let identity: Box<dyn age::Identity> = Box::new(self.identity()?);
+        let store = Store::open(&self.paths, repo_id, &[identity]).with_context(|| {
+            format!("cannot open the store for workspace '{}'", workspace.name())
+        })?;
+        let machine = config::machine(self.paths.config_dir())?;
+        let engine = Engine::new(
+            Arc::new(store),
+            Machine {
+                id: machine.id,
+                name: machine.name,
+            },
+        );
+        let key = workspace.root.as_os_str().as_encoded_bytes();
+        let ref_name = match engine.store().db().checkout(key)? {
+            Some(row) => row.ref_name,
+            None => main_ref()?,
+        };
+        let checkout = Checkout {
+            path: workspace.root.clone(),
+            ref_name,
+            rules: workspace.config.scan_rules(),
+        };
+        Ok(Opened { engine, checkout })
+    }
+}
+
+pub fn main_ref() -> Result<RefName> {
+    Ok(RefName::parse("main")?)
+}
+
+impl Opened {
+    /// The newest snapshot of this checkout's ref, if any.
+    pub fn head(&self) -> Result<Option<ObjectId>> {
+        let store = self.engine.store();
+        Ok(store
+            .db()
+            .read_ref(&self.checkout.ref_name, store.crypto())?
+            .map(|state| state.snapshot))
+    }
+
+    /// Resolve a `<SNAP>` argument to a snapshot id, once.
+    pub fn resolve(&self, text: &str) -> Result<ObjectId> {
+        let store = self.engine.store();
+        let selector = SnapshotSelector::parse(text).map_err(|error| {
+            Hinted::error(
+                format!("'{text}' is not a snapshot: {error}"),
+                "use `@`, `@-N`, a ref name, or 6+ hex digits of an id from `tidepack log`",
+            )
+        })?;
+        let (start, back) = match selector {
+            SnapshotSelector::Current { first_parents } => {
+                (self.ref_head(&self.checkout.ref_name)?, first_parents)
+            }
+            SnapshotSelector::Ref {
+                name,
+                first_parents,
+            } => {
+                let head = store.db().read_ref(&name, store.crypto())?;
+                let head = head.ok_or_else(|| {
+                    Hinted::error(
+                        format!("no ref or snapshot named '{text}'"),
+                        "use `@`, `@-N`, a ref name, or 6+ hex digits of an id from `tidepack log`",
+                    )
+                })?;
+                (head.snapshot, first_parents)
+            }
+            SnapshotSelector::IdPrefix(prefix) => {
+                let found = store.db().resolve_prefix(&prefix)?;
+                match found.as_slice() {
+                    [one] => (*one, 0),
+                    [] => {
+                        return Err(Hinted::error(
+                            format!("no snapshot id starts with {prefix}"),
+                            "list snapshots with `tidepack log`",
+                        ));
+                    }
+                    _ => {
+                        return Err(Hinted::error(
+                            format!("{} snapshots start with {prefix}", found.len()),
+                            "give more hex digits",
+                        ));
+                    }
+                }
+            }
+        };
+        let mut id = start;
+        for walked in 0..back {
+            let row = store.db().snapshot_row(&id)?;
+            id = row.and_then(|row| row.first_parent).ok_or_else(|| {
+                Hinted::error(
+                    format!("'{text}' goes back {back} snapshots, but history ends after {walked}"),
+                    "see how far it goes with `tidepack log`",
+                )
+            })?;
+        }
+        Ok(id)
+    }
+
+    fn ref_head(&self, name: &RefName) -> Result<ObjectId> {
+        let store = self.engine.store();
+        store
+            .db()
+            .read_ref(name, store.crypto())?
+            .map(|state| state.snapshot)
+            .ok_or_else(|| {
+                Hinted::error(
+                    format!("'{}' has no snapshots yet", name.as_str()),
+                    "take one with `tidepack snap`",
+                )
+            })
+    }
+}

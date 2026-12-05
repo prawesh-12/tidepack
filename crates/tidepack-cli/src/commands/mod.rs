@@ -1,0 +1,56 @@
+//! One module per group of commands.
+
+mod changes;
+mod init;
+pub mod key;
+mod snapshots;
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+use tidepack_restore::Change;
+
+use crate::cli::{Cli, Command};
+use crate::context::Context;
+use crate::output::{self, Out};
+
+pub fn run(cli: Cli) -> Result<()> {
+    let context = Context::new(cli.global);
+    match cli.command {
+        Command::Init(args) => init::run(&context, args),
+        Command::Snap(args) => snapshots::snap(&context, args),
+        Command::Log(args) => snapshots::log(&context, args),
+        Command::Show(args) => snapshots::show(&context, args),
+        Command::Status => snapshots::status(&context),
+        Command::Diff(args) => changes::diff(&context, args),
+        Command::Restore(args) => changes::restore(&context, args),
+        Command::Key(command) => key::run(&context, command),
+    }
+}
+
+/// Print one line per change (or counts with `stat`); returns the JSON
+/// list either way.
+pub fn print_changes(out: &Out, changes: &[(Vec<u8>, Change)], stat: bool) -> Vec<Value> {
+    if stat {
+        let mut counts: BTreeMap<char, usize> = BTreeMap::new();
+        for (_, change) in changes {
+            *counts.entry(change.letter()).or_default() += 1;
+        }
+        for (letter, count) in counts {
+            out.line(format!("{letter}  {count}"));
+        }
+    } else {
+        for (path, change) in changes {
+            out.line(format!("{}  {}", change.letter(), output::path(path)));
+        }
+    }
+    changes
+        .iter()
+        .map(|(path, change)| {
+            let mut entry = output::path_json(path);
+            entry["change"] = json!(output::change_name(*change));
+            entry
+        })
+        .collect()
+}

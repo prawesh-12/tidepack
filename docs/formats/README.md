@@ -12,6 +12,7 @@ Exact, versioned specifications of everything another program or another Tidepac
 | `restore.md` | What restore may touch, its order of operations, temp names, diff letters | [Written](restore.md) |
 | `wire-protocol.md` | Frames and messages of `tidepack serve --stdio`, hidden ref names, sealed ref records | Not written yet |
 | `s3-layout.md` | Bucket layout: packs, `.idx` files, refs, leases | Not written yet |
-| `cli-exit-codes.md` | Exit codes and machine-readable output | Not written yet |
+| `cli-exit-codes.md` | Exit codes and machine-readable output | [Written](cli-exit-codes.md) |
+| `workspace-config.md` | `.tidepack.toml`, `machine.toml`, keys accepted as arguments | [Written](workspace-config.md) |
 
 For how these pieces fit together, see [architecture](../architecture.md). For why they're shaped this way, see the [ADRs](../adr/README.md).

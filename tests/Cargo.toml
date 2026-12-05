@@ -10,5 +10,8 @@ publish = false
 
 [dependencies]
 
+[dev-dependencies]
+tidepack-testkit = { workspace = true }
+
 [lints]
 workspace = true

@@ -243,6 +243,16 @@ pub fn unlock(
     repo_id: RepoId,
     identities: &[Box<dyn age::Identity>],
 ) -> Result<RepoKeys, KeyError> {
+    RepoKeys::derive(&unlock_master(keys_dir, repo_id, identities)?)
+}
+
+/// Like [`unlock`], but returns the master key itself, to wrap it for a
+/// new recipient.
+pub fn unlock_master(
+    keys_dir: &Path,
+    repo_id: RepoId,
+    identities: &[Box<dyn age::Identity>],
+) -> Result<MasterKey, KeyError> {
     let entries = match fs::read_dir(keys_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -294,8 +304,7 @@ pub fn unlock(
         let mut master_bytes = Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(file.master_key.as_bytes(), master_bytes.as_mut())
             .map_err(|_| KeyError::Corrupt("key file has an invalid master key"))?;
-        let master = MasterKey::from_bytes(*master_bytes);
-        return RepoKeys::derive(&master);
+        return Ok(MasterKey::from_bytes(*master_bytes));
     }
 
     if !saw_key_file {
