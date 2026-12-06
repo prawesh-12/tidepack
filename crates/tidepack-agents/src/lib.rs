@@ -195,6 +195,28 @@ impl Manifest {
                 manifest.v
             )));
         }
+        // Session ids land in printed resume commands a user may
+        // copy-paste into a shell. Real ids (Claude Code, Codex) are
+        // plain [A-Za-z0-9._-] tokens; reject anything else here so a
+        // crafted manifest cannot smuggle shell syntax into that line.
+        for agent in &manifest.agents {
+            let mut ids: Vec<&str> = agent.sessions.iter().map(|s| s.id.as_str()).collect();
+            if let Some(last) = &agent.last_session_id {
+                ids.push(last);
+            }
+            for id in ids {
+                if id.is_empty()
+                    || id.len() > 128
+                    || !id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                {
+                    return Err(AgentsError::BadManifest(format!(
+                        "session id {id:?} is not a plain session token"
+                    )));
+                }
+            }
+        }
         Ok(manifest)
     }
 
@@ -676,8 +698,11 @@ fn modified_ms(path: &Path) -> Option<u64> {
 /// Session id from a rollout file name (`rollout-<stamp>-<uuid>.jsonl`).
 fn codex_id_from_name(name: &str) -> String {
     let stem = name.strip_suffix(".jsonl").unwrap_or(name);
-    if stem.len() >= 36 {
-        stem[stem.len() - 36..].to_owned()
+    // The 36-byte tail slice must land on a char boundary: a crafted
+    // multi-byte name would otherwise panic mid-hook (the hook must
+    // never fail the agent's turn).
+    if let Some(tail) = stem.len().checked_sub(36).and_then(|at| stem.get(at..)) {
+        tail.to_owned()
     } else {
         stem.rsplit('-').next().unwrap_or(stem).to_owned()
     }
@@ -774,4 +799,25 @@ fn put_tree(store: &Store, txn: &WriteTxn, files: &[CapturedFile]) -> Result<Obj
         Ok(id)
     }
     build(txn, &ready, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codex_id_from_name;
+
+    #[test]
+    fn codex_id_from_name_never_panics_on_multibyte_names() {
+        // Genuine rollout names are ASCII; a crafted multi-byte name
+        // must fall back instead of slicing mid-character (the hook
+        // path must never panic).
+        let crafted = format!("xxéa{}.jsonl", "a".repeat(34));
+        let _ = codex_id_from_name(&crafted);
+        let crafted = format!("{}é{}.jsonl", "x".repeat(2), "a".repeat(35));
+        let _ = codex_id_from_name(&crafted);
+
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        assert_eq!(uuid.len(), 36);
+        let genuine = format!("rollout-2026-01-01T00-00-00-{uuid}.jsonl");
+        assert_eq!(codex_id_from_name(&genuine), uuid);
+    }
 }

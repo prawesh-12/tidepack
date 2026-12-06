@@ -78,6 +78,10 @@ pub enum SnapOutcome {
         /// Set when the ref is owned by another machine (or was handed
         /// off): the snapshot went to this side ref instead.
         side_ref: Option<SideRef>,
+        /// Paths the walk could not capture (unreadable, special
+        /// files, mount points), so callers can tell the user what
+        /// the snapshot left out.
+        warnings: Vec<tidepack_scan::ScanWarning>,
     },
     NoChanges {
         head: ObjectId,

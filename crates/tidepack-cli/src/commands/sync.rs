@@ -194,7 +194,7 @@ pub fn scan_before_push(
     ref_name: &RefName,
     allow_patterns: &[String],
     out: &crate::output::Out,
-) -> Result<tidepack_scan::ScanOutcome> {
+) -> Result<(tidepack_scan::ScanOutcome, Option<ObjectId>)> {
     let allow = AllowList::new(allow_patterns).map_err(|error| {
         Hinted::error(
             error.to_string(),
@@ -206,8 +206,9 @@ pub fn scan_before_push(
     let local = store.db().read_ref(name, store.crypto())?;
     let Some(local) = local else {
         // Nothing to scan; the push reports the missing ref.
-        return Ok(tidepack_scan::ScanOutcome::default());
+        return Ok((tidepack_scan::ScanOutcome::default(), None));
     };
+    let scanned_head = local.snapshot;
     let seen = store.seen_remote_ref(key, name)?;
     let base = seen.map(|seen| seen.snapshot);
     // The snapshots being pushed: this ref's line back to (not including)
@@ -278,7 +279,7 @@ pub fn scan_before_push(
             ),
         ));
     }
-    Ok(outcome)
+    Ok((outcome, Some(scanned_head)))
 }
 
 fn finding_json(finding: &Finding) -> serde_json::Value {
@@ -301,7 +302,7 @@ pub fn push_command(context: &Context, args: PushArgs) -> Result<()> {
     // The secret scan runs before a single pack is sent.
     let mut allow = session.secrets_allow.clone();
     allow.extend(args.allow_secret.iter().cloned());
-    let scan = scan_before_push(
+    let (scan, scanned_head) = scan_before_push(
         session.opened.engine.store(),
         &session.url.to_string(),
         &session.ref_name,
@@ -322,7 +323,10 @@ pub fn push_command(context: &Context, args: PushArgs) -> Result<()> {
             engine.store(),
             session.remote.clone(),
             &target,
-            PushOptions::default(),
+            PushOptions {
+                expected_head: scanned_head,
+                ..PushOptions::default()
+            },
         )
         .await;
         let _ = session.remote.close().await;

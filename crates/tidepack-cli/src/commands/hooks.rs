@@ -555,7 +555,7 @@ fn hook_snap_inner(context: &Context, agent_text: &str) -> Result<()> {
         .as_ref()
         .filter(|id| !id.is_empty())
         .map(|id| (agent.kind(), id.clone()));
-    let sessions = snapshots::sessions_tree(context, &opened, hint)?;
+    let sessions = snapshots::sessions_tree(context, &opened, hint, HOOK_LOCK_WAIT)?;
     let message = match &session_id {
         Some(id) if !id.is_empty() => {
             let short: String = id.chars().take(8).collect();

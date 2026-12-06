@@ -97,6 +97,12 @@ impl Engine {
 
         progress.stage(Stage::Scanning);
         let scanned = scan(&checkout.path, &rules)?;
+        if !scanned.warnings.is_empty() {
+            tracing::warn!(
+                warnings = scanned.warnings.len(),
+                "snapshot scan skipped some paths; see the command output"
+            );
+        }
         progress.scanned(scanned.entries.len() as u64);
         let root_perm = fs::metadata(&checkout.path)?.mode() & 0o777;
         let checkout_key = Self::checkout_key(checkout);
@@ -269,6 +275,7 @@ impl Engine {
                         id,
                         stats,
                         side_ref: dest.side_ref,
+                        warnings: scanned.warnings,
                     });
                 }
                 CommitOutcome::RefConflict { current } => {

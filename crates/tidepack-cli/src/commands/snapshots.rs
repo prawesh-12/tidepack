@@ -1,13 +1,14 @@
 //! `tidepack snap`, `log`, `show` and `status`.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 use tidepack_core::{Entry, ObjectId};
 use tidepack_engine::{SnapMethod, SnapOptions, SnapOutcome};
 use tidepack_restore::{DiffOptions, diff_with_folder};
-use tidepack_scan::{ExcludeReason, scan};
+use tidepack_scan::{ExcludeReason, ScanWarning, scan};
 use tidepack_store::SnapshotRow;
 use tidepack_store::store::now_ms;
 
@@ -28,6 +29,7 @@ pub(crate) fn sessions_tree(
     context: &Context,
     opened: &Opened,
     last_session: Option<(AgentKind, String)>,
+    lock_timeout: Duration,
 ) -> Result<Option<ObjectId>> {
     capture_sessions_tree(
         context,
@@ -35,6 +37,7 @@ pub(crate) fn sessions_tree(
         &opened.checkout.path,
         &opened.config.agents,
         last_session,
+        lock_timeout,
     )
 }
 
@@ -45,6 +48,7 @@ pub(crate) fn capture_sessions_tree(
     workspace: &std::path::Path,
     agents: &crate::config::AgentsSection,
     last_session: Option<(AgentKind, String)>,
+    lock_timeout: Duration,
 ) -> Result<Option<ObjectId>> {
     let owned = adapters(&context.paths);
     let enabled: Vec<&dyn SessionAdapter> = owned
@@ -60,7 +64,10 @@ pub(crate) fn capture_sessions_tree(
     if enabled.is_empty() {
         return Ok(None);
     }
-    let txn = store.begin_write()?;
+    let txn = store.begin_write_with(tidepack_store::WriteOptions {
+        lock_timeout,
+        ..tidepack_store::WriteOptions::default()
+    })?;
     let hints: Vec<(AgentKind, String)> = last_session.into_iter().collect();
     let id = capture_into(store, &txn, &enabled, workspace, &hints)?;
     txn.commit(CommitRequest::default())?;
@@ -90,7 +97,12 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
         }
     }
 
-    let sessions = sessions_tree(context, &opened, None)?;
+    let sessions = sessions_tree(
+        context,
+        &opened,
+        None,
+        tidepack_store::WriteOptions::default().lock_timeout,
+    )?;
     let options = SnapOptions {
         message: args.message.unwrap_or_default(),
         method: SnapMethod::Manual,
@@ -105,7 +117,23 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
             id,
             stats,
             side_ref,
+            warnings,
         } => {
+            for warning in &warnings {
+                out.warn(match warning {
+                    ScanWarning::Unreadable { path, error } => format!(
+                        "could not read {}; left out of this snapshot ({error})",
+                        output::path(path)
+                    ),
+                    ScanWarning::Special { path, kind } => {
+                        format!("skipped {kind} {}; not captured", output::path(path))
+                    }
+                    ScanWarning::MountPoint { path } => format!(
+                        "did not walk into {} (another filesystem); left out of this snapshot",
+                        output::path(path)
+                    ),
+                });
+            }
             if let Some(side) = &side_ref {
                 out.warn(match &side.owner_name {
                     Some(owner) => format!(
@@ -229,9 +257,9 @@ pub fn log(context: &Context, args: LogArgs) -> Result<()> {
             "{}  {:>8}  {}  {}  {}",
             output::short(&row.id),
             output::age(row.created_at_ms, now),
-            row.machine_name,
+            output::one_line(&row.machine_name),
             output::method(row.method),
-            row.message
+            output::one_line(&row.message)
         ));
     }
     out.json(&json!({ "snapshots": rows.iter().map(row_json).collect::<Vec<_>>() }));
@@ -272,11 +300,12 @@ pub fn show(context: &Context, args: ShowArgs) -> Result<()> {
     ));
     out.line(format!(
         "machine   {} ({})",
-        snapshot.machine_name, snapshot.machine_id
+        output::one_line(&snapshot.machine_name),
+        snapshot.machine_id
     ));
     out.line(format!("method    {}", output::method(snapshot.method)));
     if !snapshot.message.is_empty() {
-        out.line(format!("message   {}", snapshot.message));
+        out.line(format!("message   {}", output::one_line(&snapshot.message)));
     }
     out.line(format!(
         "folder    {}",

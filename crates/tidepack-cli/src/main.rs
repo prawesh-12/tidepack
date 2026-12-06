@@ -30,8 +30,11 @@ fn main() -> ExitCode {
         .without_time()
         .init();
     // Before any key is loaded: no core dumps, not ptrace-readable.
+    // Fail closed: running unhardened would risk key material in a
+    // core dump, which the security model forbids outright.
     if let Err(error) = tidepack_store::harden_process() {
-        tracing::warn!("could not disable core dumps: {error}");
+        tracing::error!("could not disable core dumps ({error}); refusing to run");
+        return ExitCode::FAILURE;
     }
 
     match commands::run(cli) {

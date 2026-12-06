@@ -79,6 +79,10 @@ fn parse_duration_ms(text: &str) -> Result<u64> {
 }
 
 fn resolve_grace(args: &GcArgs) -> Result<u64> {
+    // Test seam, debug builds only: the torture tests waive the grace
+    // period entirely. A release binary ignores the variable, so the
+    // 1 h floor below cannot be env-overridden in production.
+    #[cfg(debug_assertions)]
     if let Ok(test_ms) = std::env::var("TIDEPACK_GC_TEST_GRACE_MS")
         && let Ok(ms) = test_ms.trim().parse::<u64>()
     {
@@ -391,6 +395,27 @@ fn delete_repo(
 // ---------------------------------------------------------------------
 // Rekey
 
+/// A recipient for display: whole when short, otherwise head…tail
+/// trimmed on char boundaries (input is config text, never trusted
+/// to slice at a fixed byte offset).
+fn redact_recipient(text: &str) -> String {
+    if text.len() <= 48 {
+        return text.to_owned();
+    }
+    let head_end = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .take_while(|&index| index <= 24)
+        .last()
+        .unwrap_or(0);
+    let tail_start = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .find(|&index| index + 8 >= text.len())
+        .unwrap_or(text.len());
+    format!("{}…{}", &text[..head_end], &text[tail_start..])
+}
+
 pub fn rekey_command(context: &Context, args: RekeyArgs) -> Result<()> {
     let opened = context.open()?;
     let old_store = opened.engine.store().clone();
@@ -418,18 +443,18 @@ pub fn rekey_command(context: &Context, args: RekeyArgs) -> Result<()> {
         push_unique(&machine_recipient, &mut kept);
     }
 
+    // Validate every recipient before printing any of them: config
+    // text is untrusted input, and slicing unvalidated strings for
+    // display could panic mid-character or echo foreign material.
+    let mut recipients: Vec<Box<dyn age::Recipient + Send>> = Vec::new();
+    for text in &kept {
+        recipients.push(parse_recipient(text)?);
+    }
+
     let out = &context.out;
     out.line("rekeying with these recipients kept:");
     for recipient in &kept {
-        if recipient.len() > 48 {
-            out.line(format!(
-                "  {}…{}",
-                &recipient[..24],
-                &recipient[recipient.len() - 8..]
-            ));
-        } else {
-            out.line(format!("  {recipient}"));
-        }
+        out.line(format!("  {}", redact_recipient(recipient)));
     }
     out.line("anyone whose key is not listed loses access to what is written from now on");
     if std::io::stdin().is_terminal() {
@@ -439,11 +464,6 @@ pub fn rekey_command(context: &Context, args: RekeyArgs) -> Result<()> {
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
             return Err(Hinted::error("rekey cancelled", "nothing was changed"));
         }
-    }
-
-    let mut recipients: Vec<Box<dyn age::Recipient + Send>> = Vec::new();
-    for text in &kept {
-        recipients.push(parse_recipient(text)?);
     }
     let new_store = Arc::new(Store::init(
         &context.paths,
@@ -570,7 +590,17 @@ pub fn rekey_command(context: &Context, args: RekeyArgs) -> Result<()> {
                 Some(new_store.crypto().clone()),
                 section.remote_bin.clone(),
             )?;
+            // The secret scan covers the rewritten history too: a
+            // credential that never left this machine must not ride
+            // the rekey push to every remote unscanned.
             for state in &old_refs {
+                let (_scan, scanned_head) = super::sync::scan_before_push(
+                    &new_store,
+                    &url.to_string(),
+                    &state.name,
+                    &opened.config.secrets.allow,
+                    out,
+                )?;
                 let target = SyncTarget {
                     remote_name: &url.to_string(),
                     ref_name: &state.name,
@@ -578,8 +608,16 @@ pub fn rekey_command(context: &Context, args: RekeyArgs) -> Result<()> {
                     machine_name: &machine.name,
                 };
                 runtime.block_on(async {
-                    let pushed =
-                        push(&new_store, remote.clone(), &target, PushOptions::default()).await;
+                    let pushed = push(
+                        &new_store,
+                        remote.clone(),
+                        &target,
+                        PushOptions {
+                            expected_head: scanned_head,
+                            ..PushOptions::default()
+                        },
+                    )
+                    .await;
                     pushed.map(|_| ())
                 })?;
             }

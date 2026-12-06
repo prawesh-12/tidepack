@@ -50,7 +50,12 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
     let opened = &session.opened;
     warn_recent_session_writes(context, opened);
 
-    let sessions = snapshots::sessions_tree(context, opened, None)?;
+    let sessions = snapshots::sessions_tree(
+        context,
+        opened,
+        None,
+        tidepack_store::WriteOptions::default().lock_timeout,
+    )?;
     let outcome = opened.engine.snap(
         &opened.checkout,
         SnapOptions {
@@ -85,7 +90,7 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
     let key = session.url.to_string();
     let mut allow = session.secrets_allow.clone();
     allow.extend(args.allow_secret.iter().cloned());
-    sync::scan_before_push(
+    let (_scan, scanned_head) = sync::scan_before_push(
         opened.engine.store(),
         &key,
         &session.ref_name,
@@ -107,6 +112,7 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
             &target,
             PushOptions {
                 release: true,
+                expected_head: scanned_head,
                 ..PushOptions::default()
             },
         )
@@ -220,7 +226,11 @@ pub fn resume_command(context: &Context, args: ResumeArgs) -> Result<()> {
         out.line(format!(
             "cd {} && {}",
             shell_word(&outcome.folder.to_string_lossy()),
-            command.join(" ")
+            command
+                .iter()
+                .map(|word| shell_word(word))
+                .collect::<Vec<_>>()
+                .join(" ")
         ));
     }
     out.json(&outcome.json);
@@ -532,17 +542,29 @@ fn open_or_create_store(
                 let _ = fs::create_dir_all(dirs.keys());
                 for key_file in key_files {
                     let dest = dirs.keys().join(&key_file.name);
-                    if !dest.exists() {
-                        use std::io::Write;
-                        use std::os::unix::fs::OpenOptionsExt;
-                        if let Ok(mut file) = fs::OpenOptions::new()
+                    if dest.exists() {
+                        continue;
+                    }
+                    // Temp file + rename, like the storage side: a
+                    // failed or partial write must never leave a
+                    // truncated key file at `dest`, which the exists
+                    // check above would then skip forever.
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let temp = dirs.keys().join(format!(".{}.tmp", key_file.name));
+                    let written = (|| -> std::io::Result<()> {
+                        let mut file = fs::OpenOptions::new()
                             .write(true)
                             .create_new(true)
                             .mode(0o600)
-                            .open(&dest)
-                        {
-                            let _ = file.write_all(&key_file.bytes);
-                        }
+                            .open(&temp)?;
+                        file.write_all(&key_file.bytes)?;
+                        file.sync_all()?;
+                        drop(file);
+                        fs::rename(&temp, &dest)
+                    })();
+                    if written.is_err() {
+                        let _ = fs::remove_file(&temp);
                     }
                 }
             }
@@ -856,8 +878,14 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         let agents_section = config::discover(&folder)
             .map(|found| found.config.agents)
             .unwrap_or_default();
-        let sessions =
-            snapshots::capture_sessions_tree(context, &store, &folder, &agents_section, None)?;
+        let sessions = snapshots::capture_sessions_tree(
+            context,
+            &store,
+            &folder,
+            &agents_section,
+            None,
+            tidepack_store::WriteOptions::default().lock_timeout,
+        )?;
         match engine.snap(
             &checkout,
             SnapOptions {
@@ -923,7 +951,15 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         "ref": ref_name.as_str(),
         "snapshot": state.snapshot.to_string(),
         "folder": output::path_json(folder.as_os_str().as_encoded_bytes()),
-        "commands": commands.iter().map(|c| c.join(" ")).collect::<Vec<_>>(),
+        "commands": commands
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|word| shell_word(word))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>(),
         "sessions_written": written_sessions.iter().map(|p| output::path_json(p)).collect::<Vec<_>>(),
         "warnings": warnings,
     });
