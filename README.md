@@ -190,6 +190,18 @@ tidepack verify --read-data          # also re-reads and checks every byte
 tidepack verify --rebuild-index      # rebuild meta.db from the packs, then check
 ```
 
+### Performance, honestly
+
+Measured on the reference laptop (i5-12450H, 15 GiB, NVMe ext4, AC power) with `bench/run.sh`; full tables, competitor runs and raw JSON are in [bench/results](bench/results/2026-12-06-prawesh-asus-vivobook.md):
+
+| Workspace | First snap | Next snap (1 file) | Store / folder | Second push | Restore to empty | Fork (vs `git worktree`) |
+|---|---|---|---|---|---|---|
+| Next.js + `node_modules` | 2.7 s | 235 ms | 0.32× | 0.003% | 1.3 s | 1.2 s (vs 19 ms) |
+| Rust project + `target/` | 1.4 s | 75 ms | 0.29× | 0.010% | 252 ms | 103 ms (vs 19 ms) |
+| Python + `.venv` | 0.9 s | 118 ms | 0.69× | 0.021% | 177 ms | 2.8 s (vs 26 ms) |
+
+Where Tidepack loses, in one breath: chunking big files runs at 77 MB/s per core against FastCDC's ~2,356 MB/s (keyed boundaries are the price; a hook snap after a 100 MB binary rewrite takes 9.5 s), first snaps trail rsync's raw first transfer, and on filesystems without reflinks a fork is a full copy while `git worktree` shares its object store. Where it wins: second pushes send kilobytes where rsync resends tens to hundreds of KiB, keyed ids cost nothing measurable over plain BLAKE3, and sealing plus padding adds 3.3% against a 12% bound. The details — including exactly those losses — are in the [results file](bench/results/2026-12-06-prawesh-asus-vivobook.md).
+
 ### For scripts
 
 Every command takes `--json` and then prints exactly one JSON object on stdout. Logs go to stderr. Exit codes are fixed:

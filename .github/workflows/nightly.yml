@@ -1,0 +1,56 @@
+name: Nightly benchmarks
+
+# Runs the workload table on the rust workload only, commits the results
+# to bench/results/ci/, and warns (never fails) when a number regresses
+# more than 1.5x versus the previous nightly: CI machines are noisy, so
+# humans decide what a warning means. Numbers from CI runners are for
+# trend-watching only; the published tables come from bench/run.sh on a
+# recorded machine.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nightly-benchmarks
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: Workload benchmarks (rust)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        with:
+          tool: hyperfine, restic
+      - name: Fetch the rust workload
+        run: bash bench/fetch.sh --only rust
+      - name: Build tidepack (release)
+        run: cargo build --release -p tidepack-cli
+      - name: Run benchmarks (rust only, no engine modes)
+        run: BENCH_ENGINE=0 bash bench/run.sh --only rust
+      - name: Render results
+        run: python3 bench/report.py
+      - name: Compare with previous nightly (warn only)
+        run: python3 bench/nightly-compare.py
+      - name: Commit results to bench/results/ci
+        run: |
+          mkdir -p bench/results/ci
+          cp bench/results/"$(date +%F)"-*.md bench/results/"$(date +%F)"-*.json bench/results/ci/
+          git config user.name "tidepack nightly benchmarks"
+          git config user.email "nightly@tidepack.invalid"
+          git add bench/results/ci
+          if git diff --cached --quiet; then
+            echo "no new nightly results to commit"
+          else
+            git commit -m "bench: nightly results $(date +%F)"
+            git push
+          fi

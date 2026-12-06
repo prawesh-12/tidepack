@@ -1,0 +1,136 @@
+{
+  "schema_version": 2,
+  "metadata": {
+    "hyperfine_version": "2.0.0",
+    "start_time": "2026-12-06T11:02:42Z",
+    "platform": {
+      "os": "Linux",
+      "architecture": "x86_64"
+    }
+  },
+  "primary_metric": "time_wall_clock",
+  "results": [
+    {
+      "command": "restic backup -q '/home/prawesh/All Projects/tidepack/bench/work/nextjs'",
+      "name": "nextjs restic backup second (1 file changed)",
+      "measurements": [
+        {
+          "time_wall_clock": {
+            "value": 1.0974657956,
+            "unit": "second"
+          },
+          "time_cpu": {
+            "value": 1.11477064,
+            "unit": "second"
+          },
+          "time_user": {
+            "value": 0.9727567799999999,
+            "unit": "second"
+          },
+          "time_system": {
+            "value": 0.14201386,
+            "unit": "second"
+          },
+          "memory_peak_resident": {
+            "value": 62754816.0,
+            "unit": "byte"
+          },
+          "exit_code": 0
+        },
+        {
+          "time_wall_clock": {
+            "value": 1.1175754176,
+            "unit": "second"
+          },
+          "time_cpu": {
+            "value": 1.1329796399999998,
+            "unit": "second"
+          },
+          "time_user": {
+            "value": 0.9934447799999999,
+            "unit": "second"
+          },
+          "time_system": {
+            "value": 0.13953486,
+            "unit": "second"
+          },
+          "memory_peak_resident": {
+            "value": 60153856.0,
+            "unit": "byte"
+          },
+          "exit_code": 0
+        },
+        {
+          "time_wall_clock": {
+            "value": 1.2882154326,
+            "unit": "second"
+          },
+          "time_cpu": {
+            "value": 1.10677464,
+            "unit": "second"
+          },
+          "time_user": {
+            "value": 0.97135078,
+            "unit": "second"
+          },
+          "time_system": {
+            "value": 0.13542386,
+            "unit": "second"
+          },
+          "memory_peak_resident": {
+            "value": 62210048.0,
+            "unit": "byte"
+          },
+          "exit_code": 0
+        }
+      ],
+      "summary": {
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 3,
+          "mean": 61706240.0,
+          "stddev": 1371719.7622138422,
+          "median": 62210048.0,
+          "min": 60153856.0,
+          "max": 62754816.0
+        },
+        "time_cpu": {
+          "unit": "second",
+          "count": 3,
+          "mean": 1.1181749733333335,
+          "stddev": 0.013430101277850845,
+          "median": 1.11477064,
+          "min": 1.10677464,
+          "max": 1.1329796399999998
+        },
+        "time_system": {
+          "unit": "second",
+          "count": 3,
+          "mean": 0.13899086,
+          "stddev": 0.003328509726589357,
+          "median": 0.13953486,
+          "min": 0.13542386,
+          "max": 0.14201386
+        },
+        "time_user": {
+          "unit": "second",
+          "count": 3,
+          "mean": 0.9791841133333333,
+          "stddev": 0.012370091726957128,
+          "median": 0.9727567799999999,
+          "min": 0.97135078,
+          "max": 0.9934447799999999
+        },
+        "time_wall_clock": {
+          "unit": "second",
+          "count": 3,
+          "mean": 1.1677522152666666,
+          "stddev": 0.10480762983661611,
+          "median": 1.1175754176,
+          "min": 1.0974657956,
+          "max": 1.2882154326
+        }
+      }
+    }
+  ]
+}

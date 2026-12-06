@@ -1,0 +1,7 @@
+{
+  "mode": "keyed-id",
+  "size_bytes": 6656,
+  "iters": 1000000,
+  "keyed_ns_per_op": 2479.303415,
+  "plain_ns_per_op": 2482.092198
+}
