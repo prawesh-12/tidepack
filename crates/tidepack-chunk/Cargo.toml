@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "Keyed Chk-PHTE content-defined chunking, hashing and compression for Tidepack"
+readme = "README.md"
 
 [features]
 testkit = ["tidepack-core/testkit"]

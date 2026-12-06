@@ -7,29 +7,30 @@ Snapshot, restore and hand off a coding agent's whole workspace
 Usage: tidepack [OPTIONS] <COMMAND>
 
 Commands:
-  init     Make this folder a Tidepack workspace, with a new encrypted store
-  snap     Snapshot the workspace now
-  log      List snapshots, newest first
-  show     Show one snapshot's details
-  status   What changed since the newest snapshot
-  diff     What changed between two snapshots, or a snapshot and the folder
-  restore  Put the folder back as a snapshot recorded it (saving it first)
-  key      Manage who can open this workspace's store
-  verify   Check the store for damage; exits 4 if anything is wrong
-  fork     Make a second working copy for a parallel agent, on its own ref
-  doctor   Check what this machine supports and how Tidepack is set up
-  remote   Manage the remotes this workspace syncs with
-  push     Send a ref's snapshots to a remote
-  pull     Fetch a ref's snapshots from a remote (the folder is left as it is)
-  serve    Serve this machine's store to one client over stdin and stdout (ssh runs this)
-  take     Make this machine the owner of a ref on a remote
-  refs     List refs with their owners: a remote's, or this store's
-  handoff  Snapshot, push, and give up ownership of the workspace
-  resume   Pull a handed-off workspace, claim it, restore it, and place its agent sessions so the conversation can continue
-  hooks    Install, remove, or inspect the automatic snapshot hooks
-  gc       Delete what nothing needs, locally or on a remote
-  rekey    Rewrite the kept history under a new master key, revoking the old one
-  help     Print this message or the help of the given subcommand(s)
+  init        Make this folder a Tidepack workspace, with a new encrypted store
+  snap        Snapshot the workspace now
+  log         List snapshots, newest first
+  show        Show one snapshot's details
+  status      What changed since the newest snapshot
+  diff        What changed between two snapshots, or a snapshot and the folder
+  restore     Put the folder back as a snapshot recorded it (saving it first)
+  key         Manage who can open this workspace's store
+  verify      Check the store for damage; exits 4 if anything is wrong
+  fork        Make a second working copy for a parallel agent, on its own ref
+  doctor      Check what this machine supports and how Tidepack is set up
+  remote      Manage the remotes this workspace syncs with
+  push        Send a ref's snapshots to a remote
+  pull        Fetch a ref's snapshots from a remote (the folder is left as it is)
+  serve       Serve this machine's store to one client over stdin and stdout (ssh runs this)
+  take        Make this machine the owner of a ref on a remote
+  refs        List refs with their owners: a remote's, or this store's
+  handoff     Snapshot, push, and give up ownership of the workspace
+  resume      Pull a handed-off workspace, claim it, restore it, and place its agent sessions so the conversation can continue
+  hooks       Install, remove, or inspect the automatic snapshot hooks
+  gc          Delete what nothing needs, locally or on a remote
+  rekey       Rewrite the kept history under a new master key, revoking the old one
+  shell-init  Print shell code defining the `tp` alias when `tp` is still free
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -C <DIR>           Run as if started in DIR

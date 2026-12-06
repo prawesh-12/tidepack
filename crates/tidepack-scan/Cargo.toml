@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "Workspace file selection, scanning and the stat cache for Tidepack snapshots"
+readme = "README.md"
 
 [dependencies]
 tidepack-core = { workspace = true }

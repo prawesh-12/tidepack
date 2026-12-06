@@ -89,6 +89,15 @@ pub enum Command {
     Gc(GcArgs),
     /// Rewrite the kept history under a new master key, revoking the old one
     Rekey(RekeyArgs),
+    /// Print shell code defining the `tp` alias when `tp` is still free
+    ShellInit(ShellInitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ShellInitArgs {
+    /// Shell to target (default: detect from $SHELL)
+    #[arg(value_parser = ["bash", "zsh", "fish"])]
+    pub shell: Option<String>,
 }
 
 #[derive(Debug, Args)]

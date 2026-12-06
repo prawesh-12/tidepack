@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "Shared types and the canonical byte encoding for Tidepack stores"
+readme = "README.md"
 
 [features]
 # Fixed test keys. Only dev-dependencies may enable this; CI checks that the

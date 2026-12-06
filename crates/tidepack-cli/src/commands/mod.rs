@@ -8,6 +8,7 @@ mod handoff;
 mod hooks;
 mod init;
 pub mod key;
+mod shell_init;
 mod snapshots;
 mod sync;
 mod verify;
@@ -53,6 +54,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Hooks(command) => hooks::run(&context, command),
         Command::Gc(args) => gc::gc_command(&context, args),
         Command::Rekey(args) => gc::rekey_command(&context, args),
+        Command::ShellInit(args) => shell_init::run(&context, args),
     }
 }
 

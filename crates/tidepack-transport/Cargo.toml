@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "Sync between Tidepack stores over SSH, file and S3 remotes"
+readme = "README.md"
 
 [dependencies]
 tidepack-core = { workspace = true }

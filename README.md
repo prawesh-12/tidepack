@@ -72,6 +72,22 @@ tidepack doctor          # checks this machine: filesystems, clones, permissions
 
 To push over SSH, install `tidepack` on the other machine too. Push starts `tidepack serve --stdio` there, much as git runs `git-receive-pack`.
 
+Release binaries (Linux x86_64/arm64, macOS arm64) ship with the first release tag; verify before you trust them — a downloaded binary is only as trustworthy as its provenance:
+
+```sh
+sha256sum -c tidepack-<target>.tar.xz.sha256
+gh attestation verify tidepack-<target>.tar.xz --repo tidepack/tidepack
+```
+
+Every binary carries a Sigstore-signed GitHub artifact attestation, an embedded dependency list (cargo-auditable) and a CycloneDX SBOM. Or skip downloads entirely:
+
+```sh
+cargo install tidepack-cli --locked   # never without --locked
+brew install tidepack/tap/tidepack    # Homebrew, once the tap exists
+```
+
+There is also a `curl … | sh` shell installer on each release page. Read the script first (it is short, and this is a tool that guards your secrets), then run it.
+
 ## A short tour
 
 ### Snapshot and undo
@@ -250,6 +266,15 @@ flowchart LR
 - Push and pull plan with trees first. They send whole packs when most of a pack is needed and single objects otherwise, and resume from what already landed.
 
 [docs/architecture.md](docs/architecture.md) has the full picture, and [docs/adr/](docs/adr/README.md) records each decision and why it was made.
+
+## Neighbours
+
+Tidepack sits next to tools that solve adjacent problems; pick by the job, not by loyalty:
+
+- **[graft](https://github.com/projekt11th/graft)** — parallel agent workspaces on reflink filesystems. If your disk clones blocks and you mainly want many cheap copies of one tree, graft is purpose-built. Tidepack's forks are the same idea plus encrypted history you can push.
+- **Mutagen** — continuous two-way sync between machines (files only, always-on). Choose it when two live folders must mirror each other constantly; choose Tidepack when you want named, restorable snapshots that travel.
+- **restic / rustic** — mature encrypted backup with deduplication and repositories you can prune, forget and check. Choose them for backing up volumes and servers; Tidepack's niche is agent-workspace undo and handoff, with sessions carried along. (Our benchmarks compare against restic fairly, defaults and all.)
+- **BranchFS / AgentFS** — filesystem-level branching experiments. Interesting if you want divergence enforced by the filesystem itself rather than by a tool above it.
 
 ## Repository layout
 

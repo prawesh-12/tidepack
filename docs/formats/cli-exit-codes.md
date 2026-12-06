@@ -59,6 +59,8 @@ Examples:
 
 `rekey --json` prints `{"old_repository", "new_repository", "snapshots_copied", "recipients_kept", "remotes_pushed", "failures"}`, and exits 1 when some remotes could not be updated (the checkout has still switched to the new repository; the warnings name the remotes to push by hand).
 
+`shell-init --json` prints `{"shell", "script"}`; without `--json` it prints just the script (shell code defining `tp` only when `tp` is still free), meant for `eval "$(tidepack shell-init)"`.
+
 A push that is fenced off (the ref was handed off since this machine last held it) exits 3; its error names the side ref the snapshot was kept under, if one was needed.
 
 `remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.

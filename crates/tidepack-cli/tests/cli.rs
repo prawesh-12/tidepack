@@ -61,6 +61,67 @@ fn help_lists_commands() {
     insta::assert_snapshot!(help);
 }
 
+/// WHEN `tp` already exists as a command, alias or function THE SYSTEM
+/// SHALL NOT define it in `tidepack shell-init` output.
+#[test]
+fn shell_init_defines_tp_only_if_free() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+
+    // Run `script` in a real shell (when one is installed), optionally
+    // after planting the user's own `tp`, and report what `tp` is after.
+    let eval_in = |shell: &str, script: &str, pre: &str| -> Option<String> {
+        let pre = if shell == "fish" {
+            pre.replace("alias tp=mytool", "alias tp mytool")
+        } else {
+            pre.to_owned()
+        };
+        let command = format!("{pre}eval \"$1\"; alias tp");
+        let output = std::process::Command::new(shell)
+            .args(["-f", "-c", &command, "_", script])
+            .output()
+            .ok()?;
+        Some(text(&output.stdout))
+    };
+
+    for shell in ["bash", "zsh", "fish"] {
+        let script = ok(&env, &ws, &["shell-init", shell]);
+        assert!(script.contains("tp"), "{shell}: {script}");
+        if shell == "fish" {
+            // Shape only: the guard must ask whether tp already exists.
+            assert!(script.contains("type -q tp"), "fish: {script}");
+            continue;
+        }
+        let Some(free) = eval_in(shell, &script, "") else {
+            continue; // shell not installed on this machine
+        };
+        assert!(free.contains("tidepack"), "{shell} free: {free}");
+        let taken = eval_in(shell, &script, "alias tp=mytool; ").unwrap();
+        assert!(taken.contains("mytool"), "{shell} taken: {taken}");
+        assert!(!taken.contains("tidepack"), "{shell} taken: {taken}");
+    }
+
+    // A `tp` binary already on PATH also blocks the alias (bash).
+    let script = ok(&env, &ws, &["shell-init", "bash"]);
+    let bin_dir = env.root().join("pathbin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let tp_bin = bin_dir.join("tp");
+    fs::write(&tp_bin, "#!/bin/sh\necho mine\n").unwrap();
+    fs::set_permissions(&tp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = std::process::Command::new("bash")
+        .args(["-f", "-c", "eval \"$1\"; alias tp", "_", &script])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let after = text(&output.stdout);
+    assert!(!after.contains("tidepack"), "PATH tp shadowed: {after}");
+}
+
 #[test]
 fn config_rejects_unknown_key() {
     let env = TestEnv::new();
