@@ -25,7 +25,7 @@ age = "0.13"
 chacha20poly1305 = { version = "0.11", features = ["getrandom"] }
 secrecy = "0.10"
 rustix = { version = "1.1", features = ["process", "fs"] }
-getrandom = "0.3"
+getrandom = "0.4"
 data-encoding = "2.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
