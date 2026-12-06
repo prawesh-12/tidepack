@@ -374,8 +374,10 @@ fn walk_tree_order_is_bytes() {
     let env = TestEnv::new();
     let engine = engine(&env);
     let ws = env.workspace("w");
+    // No B.txt/b.txt pair: case-insensitive filesystems (APFS by
+    // default) would collapse them into one file.
     for path in [
-        "b.txt",
+        "d.txt",
         "B.txt",
         "a/z.txt",
         "a/b/c.txt",
@@ -403,7 +405,7 @@ fn walk_tree_order_is_bytes() {
             "a/b/c.txt",
             "a/z.txt",
             "a-b.txt",
-            "b.txt",
+            "d.txt",
             "\u{e9}.txt"
         ]
     );
