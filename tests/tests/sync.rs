@@ -476,6 +476,258 @@ fn story_handoff_over_fake_ssh() {
     assert_eq!(fs::read(ws.join("a.txt")).unwrap(), b"devbox work\n");
 }
 
+fn set_machine_name(env: &TestEnv, name: &str) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos() as u128;
+    let salt: u64 = name.bytes().map(u64::from).sum();
+    let id = format!("{:032x}", nanos.wrapping_add(u128::from(salt)));
+    let config = env.paths().config_dir().to_path_buf();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("machine.toml"),
+        format!("id = \"{id}\"\nname = \"{name}\"\n"),
+    )
+    .unwrap();
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+}
+
+fn spawn_cli(
+    env: &TestEnv,
+    dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> std::process::Child {
+    let mut command = env.command(&tidepack_binary());
+    command
+        .current_dir(dir)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command.spawn().unwrap()
+}
+
+/// Promise 5 under concurrency: two machines pushing to one remote, a
+/// hook-style snapper, and gc (local and remote, grace waived for the
+/// test) all looping with random sleeps and random kills. Afterwards
+/// verify passes and every snapshot of every ref reads back complete.
+/// Runs with `TIDEPACK_SLOW_TESTS=1`; duration from
+/// `TIDEPACK_GC_TORTURE_SECS` (default 45).
+#[test]
+fn gc_push_snap_torture() {
+    if std::env::var_os("TIDEPACK_SLOW_TESTS").is_none_or(|value| value != "1") {
+        eprintln!("skipped: set TIDEPACK_SLOW_TESTS=1 to run");
+        return;
+    }
+    let secs: u64 = std::env::var("TIDEPACK_GC_TORTURE_SECS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(45);
+    let laptop = TestEnv::new();
+    let desk = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    set_machine_name(&desk, "desk");
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "a.txt", b"seed\n");
+    ok(&laptop, &ws, &["init"], None);
+    let desk_key = ok(&desk, desk.root(), &["key", "show"], None);
+    ok(&laptop, &ws, &["key", "add", desk_key.trim()], None);
+    let url = format!("file://{}", laptop.root().join("remote").display());
+    ok(&laptop, &ws, &["remote", "add", "store", &url], None);
+    ok(&laptop, &ws, &["snap", "-m", "seed"], None);
+    ok(&laptop, &ws, &["push"], None);
+
+    // The desk machine gets the same repository and workspace.
+    let desk_ws = desk.workspace("shop-api");
+    fs::copy(ws.join(".tidepack.toml"), desk_ws.join(".tidepack.toml")).unwrap();
+    empty_store_like(&laptop, &desk);
+    let pulled = json(&desk, &desk_ws, &["pull", "store"], None);
+    assert_eq!(pulled["outcome"], "created");
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    std::thread::scope(|scope| {
+        // Hook-style snapper on the laptop.
+        {
+            let stop = stop.clone();
+            let env = &laptop;
+            let ws = &ws;
+            scope.spawn(move || {
+                let mut rng = Rng(0xA11CE);
+                let mut n = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    n += 1;
+                    fs::write(ws.join("work.txt"), format!("turn {n}\n")).unwrap();
+                    let mut child = env
+                        .command(&tidepack_binary())
+                        .current_dir(ws)
+                        .args(["snap", "--hook", "claude", "--quiet"])
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    {
+                        use std::io::Write;
+                        let payload = format!(
+                            "{{\"cwd\":\"{}\",\"session_id\":\"sid-torture\"}}",
+                            ws.to_string_lossy()
+                        );
+                        let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
+                    }
+                    let _ = child.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(30 + rng.below(120)));
+                }
+            });
+        }
+        // One pusher per machine, with random kills.
+        for (env, folder, seed) in [(&laptop, &ws, 0xB0B1u64), (&desk, &desk_ws, 0xC0FFEE)] {
+            let stop = stop.clone();
+            scope.spawn(move || {
+                let mut rng = Rng(seed);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut child = spawn_cli(env, folder, &["push", "store"], &[]);
+                    if rng.below(4) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(10 + rng.below(60)));
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(20 + rng.below(150)));
+                }
+            });
+        }
+        // Gc, locally and remotely, grace waived for the test.
+        {
+            let stop = stop.clone();
+            let env = &laptop;
+            let ws = &ws;
+            scope.spawn(move || {
+                let mut rng = Rng(0x6C0D);
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut child = spawn_cli(
+                        env,
+                        ws,
+                        &["gc", "--remote", "store"],
+                        &[("TIDEPACK_GC_TEST_GRACE_MS", "0")],
+                    );
+                    if rng.below(5) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(10 + rng.below(50)));
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                    let mut local =
+                        spawn_cli(env, ws, &["gc"], &[("TIDEPACK_GC_TEST_GRACE_MS", "0")]);
+                    if rng.below(4) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(10 + rng.below(50)));
+                        let _ = local.kill();
+                    }
+                    let _ = local.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(50 + rng.below(200)));
+                }
+            });
+        }
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+
+    // Settle: one clean remote gc, then verify and read everything back.
+    let settled = {
+        let mut last = None;
+        for _ in 0..2 {
+            let mut cmd = laptop.cmd();
+            last = Some(
+                cmd.current_dir(&ws)
+                    .args(["gc", "--remote", "store"])
+                    .env("TIDEPACK_GC_TEST_GRACE_MS", "0")
+                    .output()
+                    .unwrap(),
+            );
+        }
+        last.unwrap()
+    };
+    assert!(
+        settled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&settled.stderr)
+    );
+    let verify = run(&laptop, &ws, &["verify", "--read-data"], None);
+    assert!(
+        verify.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // Every snapshot row in the laptop store reads back completely:
+    // snapshot object, both trees, and every chunk they name.
+    let identity = tidepack_store::load_or_create_identity(laptop.paths().config_dir()).unwrap();
+    let repo_id: tidepack_store::RepoId = {
+        let text = fs::read_to_string(ws.join(".tidepack.toml")).unwrap();
+        text.lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("id = ")
+                    .and_then(|rest| rest.split('"').nth(1))
+            })
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let store =
+        tidepack_store::Store::open(&laptop.paths(), repo_id, &[Box::new(identity)]).unwrap();
+    let rows = store.db().snapshot_rows_all().unwrap();
+    assert!(rows.len() > 2, "torture made only {} snapshots", rows.len());
+    for row in &rows {
+        let snapshot = store.get_snapshot(&row.id).unwrap();
+        let mut stack = vec![snapshot.root];
+        stack.extend(snapshot.sessions);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(tree_id) = stack.pop() {
+            if !seen.insert(tree_id) {
+                continue;
+            }
+            let tree = store.get_tree(&tree_id).unwrap();
+            for entry in tree.entries() {
+                match entry {
+                    tidepack_core::Entry::Dir { tree, .. } => stack.push(*tree),
+                    tidepack_core::Entry::File { chunks, .. } => {
+                        for chunk in chunks {
+                            store.get(chunk).unwrap();
+                        }
+                    }
+                    tidepack_core::Entry::Symlink { .. } => {}
+                }
+            }
+        }
+    }
+    // And a fresh pull of main still lands.
+    let pulled = run(&desk, &desk_ws, &["pull", "store"], None);
+    assert!(
+        pulled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pulled.stderr)
+    );
+}
+
 /// The two-machine story through the CLI: the devbox takes the workspace
 /// (its store is the remote the laptop pushes to) and keeps working; a
 /// laptop that never heard pushes, is fenced off with exit code 3, and

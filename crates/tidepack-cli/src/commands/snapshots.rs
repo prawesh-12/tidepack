@@ -176,7 +176,8 @@ fn row_json(row: &SnapshotRow) -> Value {
     })
 }
 
-/// Up to `count` snapshots from `start`, following first parents.
+/// Up to `count` snapshots from `start`, following the log chain
+/// (gc rewires it past forgotten snapshots).
 fn history(opened: &Opened, start: ObjectId, count: usize) -> Result<Vec<SnapshotRow>> {
     let db = opened.engine.store().db();
     let mut rows = Vec::new();
@@ -187,7 +188,7 @@ fn history(opened: &Opened, start: ObjectId, count: usize) -> Result<Vec<Snapsho
         let Some(row) = db.snapshot_row(&id)? else {
             break;
         };
-        next = row.first_parent;
+        next = row.log_parent;
         rows.push(row);
     }
     Ok(rows)

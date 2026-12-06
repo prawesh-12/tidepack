@@ -929,6 +929,161 @@ impl Remote for S3Remote {
         self.delete_object(&lease_key(&self.prefix, &lease.id))
             .await
     }
+
+    async fn gc_marks(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        self.said_hello()?;
+        let mut marks: HashMap<PackId, u64> = HashMap::new();
+        for meta in self.list_prefix("gc/marks/").await? {
+            let Some((bytes, _)) = self.get_object(meta.location.as_ref()).await? else {
+                continue;
+            };
+            if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                let at = last_modified_ms(&meta);
+                for text in list {
+                    if let Ok(pack) = PackId::from_str(&text) {
+                        let entry = marks.entry(pack).or_insert(at);
+                        *entry = (*entry).min(at);
+                    }
+                }
+            }
+        }
+        Ok(pack_ids
+            .iter()
+            .filter_map(|pack| marks.get(pack).map(|at| (*pack, *at)))
+            .collect())
+    }
+
+    async fn gc_mark(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        self.said_hello()?;
+        if pack_ids.len() > MAX_IDS {
+            return Err(remote(ErrorCode::Limit, "too many pack ids in one request"));
+        }
+        // Only packs present (index exists) are marked, in one marks
+        // object whose last-modified time is their mark time.
+        let mut present: Vec<PackId> = Vec::new();
+        for pack in pack_ids {
+            if self
+                .head_object(&idx_key(&self.prefix, pack))
+                .await?
+                .is_some()
+            {
+                present.push(*pack);
+            }
+        }
+        if present.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|error| corrupt(format!("no randomness: {error}")))?;
+        let run_id = hex::encode(random);
+        let body: Vec<String> = present.iter().map(|pack| pack.to_string()).collect();
+        let text = serde_json::to_string(&body).unwrap_or_default();
+        let key = join_key(&self.prefix, &format!("gc/marks/{run_id}.json"));
+        let meta = self.put_overwrite(&key, text.as_bytes()).await?;
+        let marked = last_modified_ms(&meta);
+        Ok(present.into_iter().map(|pack| (pack, marked)).collect())
+    }
+
+    async fn gc_sweep(
+        &self,
+        pack_ids: &[PackId],
+        grace_ms: u64,
+    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
+        self.said_hello()?;
+        if pack_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Earliest mark per pack across every marks object.
+        let mut marks: HashMap<PackId, u64> = HashMap::new();
+        for meta in self.list_prefix("gc/marks/").await? {
+            let Some((bytes, _)) = self.get_object(meta.location.as_ref()).await? else {
+                continue;
+            };
+            if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                let at = last_modified_ms(&meta);
+                for text in list {
+                    if let Ok(pack) = PackId::from_str(&text) {
+                        let entry = marks.entry(pack).or_insert(at);
+                        *entry = (*entry).min(at);
+                    }
+                }
+            }
+        }
+        // Active leases by the server's clock: their objects'
+        // last-modified time is their creation time. A failed probe
+        // falls back to 0, which keeps every lease and every grace
+        // period closed (the safe direction).
+        let probe_now = self.server_now_ms(0).await;
+        let mut lease_starts: Vec<u64> = Vec::new();
+        for meta in self.list_prefix("leases/").await? {
+            let name = meta.location.filename().unwrap_or_default();
+            if !name.ends_with(".json") || name.starts_with(".probe-") {
+                continue;
+            }
+            let created = last_modified_ms(&meta);
+            let ttl_ms = match self.get_object(meta.location.as_ref()).await? {
+                Some((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|value| value.get("ttl_ms").and_then(|v| v.as_u64()))
+                    .unwrap_or(0),
+                None => 0,
+            };
+            if created.saturating_add(ttl_ms) > probe_now {
+                lease_starts.push(created);
+            }
+        }
+        let mut deleted: Vec<PackId> = Vec::new();
+        let mut kept: Vec<(PackId, String)> = Vec::new();
+        for pack in pack_ids {
+            if self
+                .head_object(&idx_key(&self.prefix, pack))
+                .await?
+                .is_none()
+            {
+                kept.push((*pack, "not found".to_owned()));
+                continue;
+            }
+            let Some(marked) = marks.get(pack).copied() else {
+                kept.push((*pack, "not marked".to_owned()));
+                continue;
+            };
+            if probe_now.saturating_sub(marked) < grace_ms {
+                kept.push((*pack, "grace".to_owned()));
+                continue;
+            }
+            if !lease_starts.is_empty() {
+                kept.push((*pack, "lease".to_owned()));
+                continue;
+            }
+            // Index first: a pack without its index already counts as
+            // absent, so a crash here leaves only an orphan to clean.
+            self.delete_object(&idx_key(&self.prefix, pack)).await?;
+            self.delete_object(&pack_key(&self.prefix, pack)).await?;
+            lock(&self.pack_cache).remove(pack);
+            deleted.push(*pack);
+        }
+        Ok((deleted, kept))
+    }
+
+    async fn gc_delete_repo(&self) -> Result<()> {
+        self.said_hello()?;
+        let metas = if self.prefix.is_empty() {
+            let mut stream = self.store.list(None);
+            let mut out = Vec::new();
+            while let Some(item) = stream.next().await {
+                out.push(item.map_err(|error| store_failed(&error))?);
+            }
+            out
+        } else {
+            self.list_prefix("").await?
+        };
+        for meta in metas {
+            self.delete_object(meta.location.as_ref()).await?;
+        }
+        lock(&self.pack_cache).clear();
+        *lock(&self.session) = None;
+        Ok(())
+    }
 }
 
 fn lease_ttl_check(ttl_ms: u64) -> Result<()> {

@@ -69,7 +69,7 @@ pub async fn refresh_index(
 
 /// Every pack on the remote, page by page. Pages must be sorted, after the
 /// last id asked for, and within the page size.
-async fn list_all_packs(remote: &dyn Remote) -> Result<BTreeMap<PackId, PackInfo>> {
+pub(crate) async fn list_all_packs(remote: &dyn Remote) -> Result<BTreeMap<PackId, PackInfo>> {
     let mut listed = BTreeMap::new();
     let mut after: Option<PackId> = None;
     loop {

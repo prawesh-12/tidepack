@@ -348,6 +348,43 @@ async fn bucket_is_unreadable_without_key() {
     }
 }
 
+/// S3 gc respects both the grace period (by the bucket's clock) and
+/// upload leases taken before the marks.
+#[tokio::test]
+async fn s3_gc_respects_leases_and_grace() {
+    let world = world();
+    let (id, bytes) = some_pack(&world);
+    let remote = world.s3();
+    remote.hello(world.repo_id()).await.unwrap();
+    let store = world.a.store();
+    remote
+        .init_repo(
+            world.repo_id(),
+            sealed_config(&world),
+            tidepack_store::KeyFile::read_all(store.dirs()).unwrap(),
+        )
+        .await
+        .unwrap();
+    remote.put_pack(id, bytes).await.unwrap();
+    let lease = remote
+        .acquire_upload_lease(std::time::Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let marks = remote.gc_mark(&[id]).await.unwrap();
+    assert_eq!(marks.len(), 1);
+    let (deleted, kept) = remote.gc_sweep(&[id], 24 * 3600 * 1000).await.unwrap();
+    assert!(deleted.is_empty());
+    assert_eq!(kept, vec![(id, "grace".to_owned())]);
+    let (deleted, kept) = remote.gc_sweep(&[id], 0).await.unwrap();
+    assert!(deleted.is_empty());
+    assert_eq!(kept, vec![(id, "lease".to_owned())]);
+    remote.release_lease(lease).await.unwrap();
+    let (deleted, kept) = remote.gc_sweep(&[id], 0).await.unwrap();
+    assert_eq!(deleted, vec![id]);
+    assert!(kept.is_empty());
+    assert_eq!(remote.has_packs(&[id]).await.unwrap(), vec![false]);
+}
+
 /// The server behind the object store must reject conditional writes
 /// that do not hold; when it does not, the server is unsuitable, not the
 /// code. (Run against the in-memory store here, and against MinIO in the

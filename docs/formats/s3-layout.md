@@ -9,7 +9,7 @@ An `s3://bucket/prefix` remote is a bucket (or a prefix of one) holding Tidepack
 <prefix>/index/<pack-id>.idx                 pack header (8 bytes) || sealed footer (from the pack)   (create-only, written after the pack)
 <prefix>/refs/<hidden ref name>.ref          sealed RefRecord, nothing in plaintext                   (conditional write)
 <prefix>/leases/<lease-id>.json              {"holder":"<random id>","ttl_ms":N}                       (overwrite / delete)
-<prefix>/gc/…                                garbage-collection marks (see gc)
+<prefix>/gc/marks/<run id>.json             garbage-collection marks (see [gc](gc.md))
 ```
 
 A literally empty prefix puts those objects at the bucket root. Ref keys use the hidden name (hex of the keyed hash of the ref name), so the bucket never shows `main`, `fork/try-redis` or a machine name. Pack and index objects are named by the pack id (the BLAKE3 of the pack bytes, as elsewhere).

@@ -21,7 +21,7 @@ tidepack hooks install claude         # or: tidepack hooks install codex
 tidepack restore @-1                  # undo its last turn, shell edits included
 ```
 
-> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, and ownership between machines work and are tested. Garbage collection is still being built (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
+> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, ownership between machines, and garbage collection work and are tested (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
 
 ## What Tidepack promises
 
@@ -56,7 +56,7 @@ What it doesn't do:
 | Agent sessions (Claude Code, Codex) | captured by every `snap` (disable per agent in `[agents]`), imported with working-folder fields rewritten | Works; capture and placement are tested per recorded version |
 | Hand-off and resume on another machine | `handoff`, `resume [--from] [--to] [--launch]` | Works over `ssh://`, `file://` and `s3://`; sessions placed and paths rewritten |
 | Automatic snapshots from agent hooks | `hooks install/uninstall/status`, `snap --hook` | Works for Claude Code and Codex; always exits 0, logs to `hook.log` |
-| Garbage collection | `gc` | Planned |
+| Garbage collection and rekey | `gc`, `gc --remote`, `gc --all-remotes`, `rekey` | Works; retention keeps the newest 50 snapshots, one per hour for 48 hours and one per day for 30 days, packs wait out a 24 h grace period before deletion |
 | Release binaries, signed and reproducible | | Planned |
 
 ## Install
@@ -172,6 +172,16 @@ claude --resume 3b5f…                    # or: tidepack resume shop-api --laun
 
 The handoff snaps (with the agent's session), secret-scans, pushes only what's new, and releases ownership in the same compare-and-swap that moves the ref. Resuming pulls, claims the ref, restores the folder at whatever path this machine uses, and places the session with its recorded paths rewritten — the printed command continues the same conversation. With a bucket instead of a machine, the remote is `s3://bucket/prefix` and the resume line gains `--from s3://bucket/prefix` when the other side has no store yet. Coming back is the same two commands in reverse. See [handoff](docs/guides/handoff.md).
 
+### Cleaning up
+
+```sh
+tidepack gc                  # forget old snapshots, delete what nothing uses
+tidepack gc --dry-run        # show what would happen first
+tidepack gc --remote devbox  # clean a remote from here (the remote never holds a key)
+```
+
+Retention keeps every ref head, the newest 50 snapshots, the newest in each of the last 48 hours and each of the last 30 days (tune under `[retention]` in `.tidepack.toml`). A pack nothing uses is only deleted after a 24 h grace period, a fresh re-check in the same run, and no push still in flight that might reference it — so gc is safe to run while other machines push and hook snapshots land. Run it again after the grace period to actually free the space. A remote is cleaned from any machine holding a key with `tidepack gc --remote <name>` (run it twice, one run to mark and a later one to sweep), or all of them with `--all-remotes`; `tidepack doctor` warns when a remote hasn't been cleaned in 30 days. To truly revoke a key that someone knew, `tidepack rekey` rewrites the kept history under a new master key. See [gc and retention](docs/guides/gc-and-retention.md) and [rekey](docs/guides/rekey.md).
+
 ### Checking a store
 
 ```sh
@@ -272,7 +282,7 @@ After cloning, run `git config core.hooksPath .githooks` once. Some ground rules
 
 - [Architecture](docs/architecture.md), [security](docs/security.md) and [decisions (ADRs)](docs/adr/README.md)
 - [Formats](docs/formats/README.md): object encoding, chunking, encryption, packs, `meta.db`, the wire protocol, restore, verify, workspace config, exit codes
-- Guides: [your first undo](docs/guides/first-undo.md), [parallel agents](docs/guides/parallel-agents.md), [remotes](docs/guides/remotes.md), [two machines, one workspace](docs/guides/two-machines.md), [a locked-down storage box](docs/guides/storage-box.md), [checking and repairing a store](docs/guides/check-and-repair.md)
+- Guides: [your first undo](docs/guides/first-undo.md), [parallel agents](docs/guides/parallel-agents.md), [remotes](docs/guides/remotes.md), [two machines, one workspace](docs/guides/two-machines.md), [a locked-down storage box](docs/guides/storage-box.md), [checking and repairing a store](docs/guides/check-and-repair.md), [gc and retention](docs/guides/gc-and-retention.md), [rekey](docs/guides/rekey.md)
 
 ## Licence
 

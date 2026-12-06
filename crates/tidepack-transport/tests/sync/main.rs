@@ -12,6 +12,7 @@
 //! that talks to a remote runs twice: in process, and over the wire to
 //! `serve`, so the wire path is held to the same contract.
 
+mod gc;
 mod in_process;
 mod messages;
 mod over_s3;

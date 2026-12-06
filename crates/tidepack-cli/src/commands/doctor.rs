@@ -93,7 +93,7 @@ pub fn run(context: &Context, args: DoctorArgs) -> Result<()> {
         key_wrapping(context, workspace.as_ref()),
         core_dumps(),
         remotes_check(workspace.as_ref()),
-        check("remote_gc", Status::Ok, "no remotes to clean up"),
+        remote_gc_check(context, workspace.as_ref()),
         on_path("ssh", "ssh", "needed only for ssh:// remotes"),
         agent(
             "claude_code",
@@ -145,6 +145,80 @@ pub fn run(context: &Context, args: DoctorArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A remote holds no key, so nothing cleans it unless a client runs
+/// gc there. Warn when a remote that holds packs has had no gc recorded
+/// in the last 30 days.
+fn remote_gc_check(context: &Context, workspace: Option<&Workspace>) -> Check {
+    let Some(found) = workspace else {
+        return check("remote_gc", Status::Ok, "not in a workspace");
+    };
+    if found.config.remotes.is_empty() {
+        return check("remote_gc", Status::Ok, "no remotes to clean up");
+    }
+    let dirs = store_dirs(context, Some(found));
+    let now = tidepack_store::store::now_ms();
+    let mut segments: Vec<String> = Vec::new();
+    let mut worst = Status::Ok;
+    for (name, section) in &found.config.remotes {
+        let url_key = RemoteUrl::parse(&section.url)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| section.url.clone());
+        let (packs, last) = match &dirs {
+            Some(dirs) => match tidepack_store::MetaDb::open(&dirs.meta_db()) {
+                Ok(db) => {
+                    // Packs are recorded on the next sync's refresh; a
+                    // seen ref for this remote proves it holds packs too.
+                    let seen = db.seen_remotes().unwrap_or_default().contains(&url_key);
+                    let packs = db.remote_pack_count(&url_key).unwrap_or(0) + usize::from(seen);
+                    let last = db
+                        .meta_get(&format!("remote_gc_ms:{name}"))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            String::from_utf8(bytes).ok()?.trim().parse::<u64>().ok()
+                        });
+                    (packs, last)
+                }
+                Err(_) => (0, None),
+            },
+            None => (0, None),
+        };
+        if packs == 0 {
+            segments.push(format!("{name}: nothing stored"));
+            continue;
+        }
+        match last {
+            None => {
+                worst = Status::Warn;
+                segments.push(format!(
+                    "{name}: never cleaned up (run `tidepack gc --remote {name}`)"
+                ));
+            }
+            Some(at) if now.saturating_sub(at) > 30 * 86_400_000 => {
+                worst = Status::Warn;
+                segments.push(format!(
+                    "{name}: last cleaned {} ago (run `tidepack gc --remote {name}`)",
+                    crate::output::age(at, now)
+                ));
+            }
+            Some(at) => {
+                segments.push(format!(
+                    "{name}: cleaned {} ago",
+                    crate::output::age(at, now)
+                ));
+            }
+        }
+    }
+    let detail = segments.join("; ");
+    if worst == Status::Warn {
+        check("remote_gc", worst, detail).hint(
+            "remotes cannot clean themselves; `tidepack gc --all-remotes` cleans every remote",
+        )
+    } else {
+        check("remote_gc", worst, detail)
+    }
 }
 
 fn remotes_check(workspace: Option<&Workspace>) -> Check {

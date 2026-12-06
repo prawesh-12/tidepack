@@ -51,6 +51,10 @@ Each request and reply is one JSON object with a type field `t`. Unknown fields 
 | `list_refs` | — | — | `ok { refs: [...] }` |
 | `cas_ref` | `hidden`, `expect_version?`, `machine`, `fence`, `expect_new_fence`, `owner_change?`, `force?` | the new sealed record | `cas_ok { version, fence }` / `cas_conflict { current? }` / `cas_fenced { current }` |
 | `lease_acquire` / `lease_renew` / `lease_release` | `ttl_ms` / `lease_id`, `ttl_ms` / `lease_id` | — | `lease { lease_id, expires_ms }` / `lease { … }` / `ok` |
+| `gc_marks` | `pack_ids` | — | `ok { gc_marks: [[pack_id, marked_ms], …] }` (a read; works on `--read-only` remotes) |
+| `gc_mark` | `pack_ids` | — | `ok { gc_marks: [[pack_id, marked_ms], …] }` |
+| `gc_sweep` | `pack_ids`, `grace_ms` | — | `ok { gc_deleted: [pack_id, …], gc_kept: [[pack_id, reason], …] }` |
+| `gc_delete_repo` | — | — | `ok` |
 | `bye` | — | — | (the connection closes) |
 
 A ref in a reply is `{hidden, version, fence, owner, lease_expires_ms, sealed}`, with `sealed` in base64. Integers are little-endian. Every call other than `hello` needs a `hello` first. A remote answers `hello` with `hello_ok` even when the client's protocol differs, so the client can name the remote's version; every later call is then refused with `protocol_mismatch`.
@@ -66,7 +70,7 @@ Any request can get `err { code, message }`:
 | `not_found` | No such pack, lease or repository |
 | `limit` | Over a limit below |
 | `protocol` | A frame or message the remote can't read, a request id that doesn't increase, a call before `hello`, a bad id; the remote closes the connection after this |
-| `read_only` | A write (`init_repo`, `put_key_file`, `put_pack`, `cas_ref`, a lease) to a remote served with `--read-only` |
+| `read_only` | A write (`init_repo`, `put_key_file`, `put_pack`, `cas_ref`, a lease, `gc_mark`, `gc_sweep`, `gc_delete_repo`) to a remote served with `--read-only` |
 | `internal` | Anything else |
 
 ### Limits
@@ -77,6 +81,7 @@ Everything a remote sends back is bounded, so a hostile remote can't make a clie
 |---|---|
 | Packs per `list_packs` page | 10,000 |
 | Ids per `has_packs` or `get_footers` | 10,000 (clients ask for 16 footers at a time) |
+| Pack ids per `gc_marks`, `gc_mark` or `gc_sweep` | 10,000 |
 | Ranges per `get_ranges` | 1,024, at most 64 MiB in all; each reply exactly the length asked |
 | A frame header / body | 1 MiB / 64 MiB |
 | Requests in flight on one connection | 4 |
@@ -240,9 +245,12 @@ The command reports both names and exits 3. Nothing is merged.
 ```text
 hello (the remote must hold this repository); refresh the index; read the remote ref R, with the checks above
 R in the local store and an ancestor of the local head: up to date (the local ref takes R's owner and fence if they differ)
-fetch R's snapshots back to one the local store has (first parents, at most 100,000)
-trees-first walk on the remote's trees: fetch trees the local store lacks, level by level;
-    then the chunks they name that the local store lacks
+fetch R's snapshots back to one the local store has (first parents, at most 100,000);
+    an ancestor the remote no longer holds ends the chain there
+for each fetched snapshot, newest first, its closure: trees the local store lacks, level by level;
+    then the chunks they name that it lacks. A snapshot is kept only when its whole closure
+    verifies: an ancestor whose trees or chunks a remote gc removed truncates the chain there
+    instead of failing the pull (the head itself incomplete is still an error)
 fetching: ranges grouped by pack and sorted by offset, at most 1,024 ranges and 32 MiB per request;
     one range over a pack when at least half of it is needed
 one write transaction: every object (each checked first), the snapshot rows, then the ref:

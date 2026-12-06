@@ -308,6 +308,86 @@ impl Session<'_> {
                 self.leases.retain(|held| *held != lease_id);
                 Ok(ok())
             }
+            Request::GcMarks { pack_ids } => {
+                no_body(&body)?;
+                let ids: Vec<PackId> = pack_ids
+                    .iter()
+                    .map(|id| parse_pack_id(id))
+                    .collect::<Result<_, _>>()?;
+                if ids.len() > tidepack_store::storage::MAX_IDS {
+                    return Err(Refusal::new(ErrorCode::Limit, "too many pack ids"));
+                }
+                let marks = self.side()?.gc_marks(&ids)?;
+                Ok((
+                    Reply::Ok(OkReply {
+                        gc_marks: Some(
+                            marks
+                                .iter()
+                                .map(|(pack, marked)| (pack.to_string(), *marked))
+                                .collect(),
+                        ),
+                        ..OkReply::default()
+                    }),
+                    Vec::new(),
+                ))
+            }
+            Request::GcMark { pack_ids } => {
+                no_body(&body)?;
+                self.writable()?;
+                let ids: Vec<PackId> = pack_ids
+                    .iter()
+                    .map(|id| parse_pack_id(id))
+                    .collect::<Result<_, _>>()?;
+                if ids.len() > tidepack_store::storage::MAX_IDS {
+                    return Err(Refusal::new(ErrorCode::Limit, "too many pack ids"));
+                }
+                let now = tidepack_store::store::now_ms();
+                let marks = self.side()?.gc_mark(&ids, now)?;
+                Ok((
+                    Reply::Ok(OkReply {
+                        gc_marks: Some(
+                            marks
+                                .iter()
+                                .map(|(pack, marked)| (pack.to_string(), *marked))
+                                .collect(),
+                        ),
+                        ..OkReply::default()
+                    }),
+                    Vec::new(),
+                ))
+            }
+            Request::GcSweep { pack_ids, grace_ms } => {
+                no_body(&body)?;
+                self.writable()?;
+                let ids: Vec<PackId> = pack_ids
+                    .iter()
+                    .map(|id| parse_pack_id(id))
+                    .collect::<Result<_, _>>()?;
+                if ids.len() > tidepack_store::storage::MAX_IDS {
+                    return Err(Refusal::new(ErrorCode::Limit, "too many pack ids"));
+                }
+                let now = tidepack_store::store::now_ms();
+                let (deleted, kept) = self.side()?.gc_sweep(&ids, grace_ms, now)?;
+                Ok((
+                    Reply::Ok(OkReply {
+                        gc_deleted: Some(deleted.iter().map(|pack| pack.to_string()).collect()),
+                        gc_kept: Some(
+                            kept.iter()
+                                .map(|(pack, why)| (pack.to_string(), why.clone()))
+                                .collect(),
+                        ),
+                        ..OkReply::default()
+                    }),
+                    Vec::new(),
+                ))
+            }
+            Request::GcDeleteRepo {} => {
+                no_body(&body)?;
+                self.writable()?;
+                self.side()?.drop_repo()?;
+                self.side = None;
+                Ok(ok())
+            }
             Request::Bye {} => Err(Refusal::protocol("bye is handled before this")),
         }
     }

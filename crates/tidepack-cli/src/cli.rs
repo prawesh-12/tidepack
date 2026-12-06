@@ -85,6 +85,40 @@ pub enum Command {
     /// Install, remove, or inspect the automatic snapshot hooks
     #[command(subcommand)]
     Hooks(HooksCommand),
+    /// Delete what nothing needs, locally or on a remote
+    Gc(GcArgs),
+    /// Rewrite the kept history under a new master key, revoking the old one
+    Rekey(RekeyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct GcArgs {
+    /// Clean this remote instead of the local store
+    #[arg(long, value_name = "NAME")]
+    pub remote: Option<String>,
+    /// Clean every remote in the config, one after another
+    #[arg(long = "all-remotes")]
+    pub all_remotes: bool,
+    /// Show what would happen, change nothing
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Grace period before deletion (for example 24h, 7d; minimum 1h)
+    #[arg(long, value_name = "DURATION")]
+    pub grace: Option<String>,
+    /// Do not repack partly-dead packs
+    #[arg(long = "no-repack")]
+    pub no_repack: bool,
+    /// Delete this old repository from the named remote, respecting grace and leases
+    #[arg(long = "delete-repo", value_name = "ID")]
+    pub delete_repo: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RekeyArgs {
+    /// Keep only this recipient (repeatable); default keeps this
+    /// machine's key and the config's [encryption] recipients
+    #[arg(long, value_name = "RECIPIENT")]
+    pub keep: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]

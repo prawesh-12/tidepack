@@ -74,6 +74,22 @@ pub enum Request {
     LeaseRelease {
         lease_id: String,
     },
+    /// Body: none. Fields: pack ids whose existing gc marks to read.
+    GcMarks {
+        pack_ids: Vec<String>,
+    },
+    /// Body: none. Fields: pack ids to mark for gc.
+    GcMark {
+        pack_ids: Vec<String>,
+    },
+    /// Body: none. Fields: pack ids to sweep if their grace has passed.
+    GcSweep {
+        pack_ids: Vec<String>,
+        grace_ms: u64,
+    },
+    /// Delete the whole repository this session hello'd (after a sweep
+    /// emptied it). Refused on a read-only remote.
+    GcDeleteRepo {},
     Bye {},
 }
 
@@ -160,6 +176,15 @@ pub struct OkReply {
     /// `list_refs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs: Option<Vec<RemoteRefJson>>,
+    /// `gc_mark`: `[pack_id_hex, marked_ms]` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_marks: Option<Vec<(String, u64)>>,
+    /// `gc_sweep`: pack ids deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_deleted: Option<Vec<String>>,
+    /// `gc_sweep`: `[pack_id_hex, reason]` rows kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc_kept: Option<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -159,7 +159,9 @@ impl Opened {
         let mut id = start;
         for walked in 0..back {
             let row = store.db().snapshot_row(&id)?;
-            id = row.and_then(|row| row.first_parent).ok_or_else(|| {
+            // The log chain, not the object graph: gc rewires it past
+            // forgotten snapshots, so `@-1` jumps over them.
+            id = row.and_then(|row| row.log_parent).ok_or_else(|| {
                 Hinted::error(
                     format!("'{text}' goes back {back} snapshots, but history ends after {walked}"),
                     "see how far it goes with `tidepack log`",

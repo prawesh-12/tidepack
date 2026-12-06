@@ -63,6 +63,42 @@ pub trait Remote: Send + Sync {
     async fn acquire_upload_lease(&self, ttl: Duration) -> Result<Lease>;
     async fn renew_lease(&self, lease: &Lease, ttl: Duration) -> Result<Lease>;
     async fn release_lease(&self, lease: Lease) -> Result<()>;
+
+    /// Mark packs for garbage collection at the remote's own clock.
+    /// Returns (pack, marked_ms) for the packs recorded.
+    async fn gc_mark(&self, _pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        Err(crate::error::SyncError::corrupt(
+            "this remote does not support garbage collection",
+        ))
+    }
+
+    /// The marks already recorded for these packs (read-only; marks
+    /// nothing).
+    async fn gc_marks(&self, _pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        Err(crate::error::SyncError::corrupt(
+            "this remote does not support garbage collection",
+        ))
+    }
+
+    /// Delete marked packs whose grace has passed and that no older
+    /// upload lease protects. Returns (deleted, kept with reason).
+    async fn gc_sweep(
+        &self,
+        _pack_ids: &[PackId],
+        _grace_ms: u64,
+    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
+        Err(crate::error::SyncError::corrupt(
+            "this remote does not support garbage collection",
+        ))
+    }
+
+    /// Delete the whole repository this session opened (after a sweep
+    /// emptied it).
+    async fn gc_delete_repo(&self) -> Result<()> {
+        Err(crate::error::SyncError::corrupt(
+            "this remote does not support deleting a repository",
+        ))
+    }
     /// End the session cleanly. A remote that is simply dropped ends it too,
     /// less politely.
     async fn close(&self) -> Result<()> {

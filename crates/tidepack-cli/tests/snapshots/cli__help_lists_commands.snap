@@ -27,6 +27,8 @@ Commands:
   handoff  Snapshot, push, and give up ownership of the workspace
   resume   Pull a handed-off workspace, claim it, restore it, and place its agent sessions so the conversation can continue
   hooks    Install, remove, or inspect the automatic snapshot hooks
+  gc       Delete what nothing needs, locally or on a remote
+  rekey    Rewrite the kept history under a new master key, revoking the old one
   help     Print this message or the help of the given subcommand(s)
 
 Options:

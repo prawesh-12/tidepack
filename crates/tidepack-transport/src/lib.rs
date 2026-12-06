@@ -8,6 +8,7 @@
 pub mod client;
 pub mod error;
 pub mod frame;
+pub mod gc;
 pub mod index;
 pub mod local;
 pub mod owner;
@@ -25,6 +26,7 @@ use tidepack_core::RefName;
 
 pub use client::{Peer, StreamRemote};
 pub use error::{Result, SyncError};
+pub use gc::{RemoteGcReport, delete_remote_repo, gc_remote};
 pub use index::{RefreshReport, check_remote_ref, read_remote_ref, refresh_index};
 pub use local::LocalRemote;
 pub use owner::{ListedRef, OwnerReport, change_owner, list_remote_refs};

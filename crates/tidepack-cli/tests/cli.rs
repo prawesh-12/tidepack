@@ -917,3 +917,169 @@ fn hook_skips_when_busy() {
     let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
     assert!(hook_log.contains("writing to this store"), "{hook_log}");
 }
+
+fn repo_id_of(ws: &Path) -> RepoId {
+    fs::read_to_string(ws.join(".tidepack.toml"))
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("id = ")
+                .and_then(|rest| rest.split('"').nth(1))
+        })
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn open_store(env: &TestEnv, ws: &Path) -> tidepack_store::Store {
+    let identity = tidepack_store::load_or_create_identity(env.paths().config_dir()).unwrap();
+    tidepack_store::Store::open(&env.paths(), repo_id_of(ws), &[Box::new(identity)]).unwrap()
+}
+
+fn doctor_remote_gc_line(env: &TestEnv, ws: &Path) -> String {
+    let out = ok(env, ws, &["doctor"]);
+    out.lines()
+        .find(|line| line.contains("remote_gc"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn gc_all_remotes_records_time() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    for (name, url) in [
+        ("f1", format!("file://{}", env.root().join("r1").display())),
+        ("f2", format!("file://{}", env.root().join("r2").display())),
+        ("unreachable", "ssh://127.0.0.1:1".to_owned()),
+    ] {
+        ok(&env, &ws, &["remote", "add", name, url.as_str()]);
+    }
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    ok(&env, &ws, &["push", "f1"]);
+    ok(&env, &ws, &["push", "f2"]);
+    let output = run(&env, &ws, &["gc", "--all-remotes"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("unreachable"), "{stderr}");
+    let store = open_store(&env, &ws);
+    for name in ["f1", "f2"] {
+        let recorded = store
+            .db()
+            .meta_get(&format!("remote_gc_ms:{name}"))
+            .unwrap();
+        assert!(recorded.is_some(), "{name} has no gc time recorded");
+    }
+    assert!(
+        store
+            .db()
+            .meta_get("remote_gc_ms:unreachable")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn doctor_warns_on_stale_remote_gc() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &url]);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    ok(&env, &ws, &["push"]);
+    let line = doctor_remote_gc_line(&env, &ws);
+    assert!(line.contains("warn"), "{line}");
+    assert!(line.contains("never cleaned"), "{line}");
+    assert!(line.contains("gc --remote store"), "{line}");
+
+    ok(&env, &ws, &["gc", "--remote", "store"]);
+    let line = doctor_remote_gc_line(&env, &ws);
+    assert!(!line.contains("warn"), "{line}");
+    assert!(line.contains("cleaned"), "{line}");
+
+    // Thirty-one days later, the warning is back.
+    let store = open_store(&env, &ws);
+    let old = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 31 * 86_400_000;
+    store
+        .set_meta("remote_gc_ms:store", old.to_string().as_bytes())
+        .unwrap();
+    let line = doctor_remote_gc_line(&env, &ws);
+    assert!(line.contains("warn"), "{line}");
+    assert!(line.contains("last cleaned"), "{line}");
+}
+
+#[test]
+fn rekey_keeps_every_kept_snapshot() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    fs::write(ws.join("src/main.rs"), b"fn main() { v1(); }\n").unwrap();
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
+    ok(&env, &ws, &["snap", "-m", "second"]);
+    let url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &url]);
+    ok(&env, &ws, &["push"]);
+    let old_id = repo_id_of(&ws);
+
+    let report = json(&env, &ws, &["rekey"]);
+    assert_eq!(report["snapshots_copied"], 2);
+    assert_eq!(report["old_repository"], old_id.to_string());
+    assert_ne!(report["new_repository"], old_id.to_string());
+    assert_eq!(report["remotes_pushed"], serde_json::json!(["store"]));
+    assert_eq!(repo_id_of(&ws).to_string(), report["new_repository"]);
+
+    let log = json(&env, &ws, &["log", "-n", "2"]);
+    let messages: Vec<&str> = log["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["message"].as_str())
+        .collect();
+    assert_eq!(messages, ["second", "first"]);
+    ok(&env, &ws, &["restore", "@-1"]);
+    assert_eq!(
+        fs::read(ws.join("src/main.rs")).unwrap(),
+        b"fn main() { v1(); }\n"
+    );
+    let verify = run(&env, &ws, &["verify", "--read-data"]);
+    assert!(verify.status.success(), "{}", text(&verify.stderr));
+}
+
+#[test]
+fn rekey_old_key_cannot_open_new() {
+    let env = TestEnv::new();
+    let ws = env.workspace("shop-api");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    // An extra recipient the rekey will not keep.
+    let extra = age::pq::Identity::generate();
+    let extra_public = extra.to_public().to_string();
+    let mut cmd = env.cmd();
+    cmd.current_dir(&ws)
+        .args(["init", "--recipient", &extra_public]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // Sanity: the extra identity opens the original store.
+    let old_id = repo_id_of(&ws);
+    let old_dirs = tidepack_store::StoreDirs::new(&env.paths(), old_id);
+    assert!(tidepack_store::unlock(&old_dirs.keys(), old_id, &[Box::new(extra.clone())]).is_ok());
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    let mine = ok(&env, &ws, &["key", "show"]);
+    let report = json(&env, &ws, &["rekey", "--keep", mine.trim()]);
+    let new_id: RepoId = report["new_repository"].as_str().unwrap().parse().unwrap();
+    let new_dirs = tidepack_store::StoreDirs::new(&env.paths(), new_id);
+    let unlocked = tidepack_store::unlock(
+        &new_dirs.keys(),
+        new_id,
+        &[Box::new(extra) as Box<dyn age::Identity>],
+    );
+    assert!(
+        unlocked.is_err(),
+        "the dropped recipient still opens the new store"
+    );
+}

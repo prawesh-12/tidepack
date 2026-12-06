@@ -406,7 +406,7 @@ fn find_local_store(
     ))
 }
 
-fn connect_remote(
+pub(crate) fn connect_remote(
     url: &RemoteUrl,
     crypto: Option<Arc<RepoCrypto>>,
     remote_bin: Option<String>,

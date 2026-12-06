@@ -542,4 +542,24 @@ impl Remote for Recorder {
         );
         self.inner.release_lease(lease).await
     }
+
+    async fn gc_mark(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        self.inner.gc_mark(pack_ids).await
+    }
+
+    async fn gc_marks(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        self.inner.gc_marks(pack_ids).await
+    }
+
+    async fn gc_sweep(
+        &self,
+        pack_ids: &[PackId],
+        grace_ms: u64,
+    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
+        self.inner.gc_sweep(pack_ids, grace_ms).await
+    }
+
+    async fn gc_delete_repo(&self) -> Result<()> {
+        self.inner.gc_delete_repo().await
+    }
 }

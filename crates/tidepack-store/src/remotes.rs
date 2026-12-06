@@ -207,6 +207,18 @@ impl Store {
         })
     }
 
+    /// Set one `meta` row (for example `remote_gc_ms:<remote>`), under
+    /// the store lock like the other index writes.
+    pub fn set_meta(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.write_db(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The side ref this machine's snapshots of `name` go to while another
     /// machine owns it, if one was started.
     pub fn active_side_ref(&self, name: &RefName) -> Result<Option<RefName>> {
@@ -250,7 +262,10 @@ impl Store {
     /// Run `write` in one immediate transaction on a fresh connection,
     /// under the store lock. Never call it while a [`crate::WriteTxn`] of
     /// this store is open: both take the lock.
-    fn write_db<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(crate) fn write_db<T>(
+        &self,
+        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         self.db().check_writable()?;
         let _lock = StoreLock::acquire(&self.dirs().lock_file(), LOCK_TIMEOUT)?;
         let mut db = MetaDb::open(&self.dirs().meta_db())?;

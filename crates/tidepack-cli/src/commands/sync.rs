@@ -106,7 +106,7 @@ fn no_such_remote(name: &str) -> anyhow::Error {
 }
 
 /// The remote a command names, or the only one there is.
-fn pick_remote(
+pub(crate) fn pick_remote(
     remotes: &std::collections::BTreeMap<String, RemoteSection>,
     name: Option<&str>,
 ) -> Result<(String, RemoteSection)> {

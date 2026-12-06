@@ -9,6 +9,7 @@ pub mod db;
 pub mod dirs;
 pub mod error;
 pub mod failpoint;
+pub mod gc;
 pub mod keys;
 pub mod lock;
 pub mod pack;
@@ -25,10 +26,14 @@ pub use crypto::{
     CryptoError, OpenedObject, RepoCrypto, harden_process, open_footer, open_object, open_record,
     padme, seal_footer, seal_object, seal_record,
 };
-pub use db::{CheckoutRow, MetaDb, ObjectLocation, RepoMeta, SnapshotRow, StatRow};
+pub use db::{CheckoutRow, LeaseRow, MetaDb, ObjectLocation, RepoMeta, SnapshotRow, StatRow};
 pub use dirs::StoreDirs;
 pub use error::{Result, StoreError};
 pub use failpoint::{FAILPOINTS, failpoint};
+pub use gc::{
+    GcOptions, GcReport, PackGcStat, RetentionPolicy, mark_live, pack_stats, prune_retention,
+    retention_keep, run_gc,
+};
 pub use keys::{
     KeyError, MasterKey, RecoveryKey, RepoId, RepoIdError, RepoKeys, check_user_passphrase,
     generate_passphrase, load_or_create_identity, unlock, unlock_master, write_key_file,

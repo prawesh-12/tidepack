@@ -3,6 +3,7 @@
 mod changes;
 mod doctor;
 mod fork;
+mod gc;
 mod handoff;
 mod hooks;
 mod init;
@@ -50,6 +51,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Handoff(args) => handoff::handoff_command(&context, args),
         Command::Resume(args) => handoff::resume_command(&context, args),
         Command::Hooks(command) => hooks::run(&context, command),
+        Command::Gc(args) => gc::gc_command(&context, args),
+        Command::Rekey(args) => gc::rekey_command(&context, args),
     }
 }
 

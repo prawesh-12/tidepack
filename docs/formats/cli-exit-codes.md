@@ -55,6 +55,10 @@ Examples:
 
 `hooks install --json` prints `{"agent", "file", "scope", "installed": true, "changed"}`; `hooks uninstall --json` the same with `"installed": false`; `hooks status --json` prints `{"targets": [{"agent", "scope", "file", "state"}]}` with `state` one of `installed`, `not installed`, `file unreadable`. `snap --hook` never prints JSON and never prints on stdout at all: it writes one line to `$TIDEPACK_STATE_DIR/hook.log` and always exits 0 (see [automatic snapshots](../guides/agent-hooks.md)).
 
+`gc --json` prints `{"forgotten", "packs_deleted", "packs_repacked", "bytes_freed", "waiting": [{"pack", "marked_ms"}], "dry_run", "meta_db_before", "meta_db_after"}`. `gc --remote <name> --json` prints `{"remote", "candidates", "marked", "deleted", "kept": [{"pack", "reason"}], "bytes_freed", "repo_deleted"}` with counts; `gc --all-remotes --json` prints `{"remotes": […those objects…], "failures"}` and exits 1 when any remote could not be cleaned. `gc --remote <name> --delete-repo <id> --json` prints the same remote object plus `url` and `repository`. See [gc and retention](gc.md).
+
+`rekey --json` prints `{"old_repository", "new_repository", "snapshots_copied", "recipients_kept", "remotes_pushed", "failures"}`, and exits 1 when some remotes could not be updated (the checkout has still switched to the new repository; the warnings name the remotes to push by hand).
+
 A push that is fenced off (the ref was handed off since this machine last held it) exits 3; its error names the side ref the snapshot was kept under, if one was needed.
 
 `remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.
