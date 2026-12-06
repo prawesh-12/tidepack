@@ -45,26 +45,32 @@ pub fn arb_tree(cfg: TreeGenConfig) -> impl Strategy<Value = TreeModel> {
 }
 
 /// Drop sibling entries whose names collide under case folding or
-/// Unicode normalization (recursively). Random name pools can
-/// otherwise pair e.g. a `readme` directory with a `Readme` file,
-/// or an `é` directory (decomposed) with an `é` file (composed),
-/// which cannot both exist on a case-insensitive,
-/// normalization-insensitive filesystem (APFS default).
+/// Unicode normalization (recursively), and spell the survivors'
+/// names in the decomposed (NFD) form such filesystems store and
+/// return. Random name pools can otherwise pair e.g. a `readme`
+/// directory with a `Readme` file, or an `é` directory (decomposed)
+/// with an `é` file (composed), which cannot both exist on a
+/// case-insensitive, normalization-insensitive filesystem (APFS
+/// default) — and a composed name written there reads back
+/// decomposed, so the model would not round-trip.
 fn dedupe_case_insensitive(tree: &mut TreeModel) {
     let mut seen = std::collections::HashSet::new();
-    tree.entries.retain(|name, _| {
-        let folded: String = String::from_utf8_lossy(name)
+    let old_entries = std::mem::take(&mut tree.entries);
+    for (name, mut node) in old_entries {
+        let stored: String = String::from_utf8_lossy(&name).nfd().collect();
+        let folded: String = stored
             .chars()
             .flat_map(|c| c.to_lowercase())
             .collect::<String>()
             .nfc()
             .collect();
-        seen.insert(folded.into_bytes())
-    });
-    for node in tree.entries.values_mut() {
-        if let NodeModel::Dir { children, .. } = node {
+        if !seen.insert(folded.into_bytes()) {
+            continue;
+        }
+        if let NodeModel::Dir { children, .. } = &mut node {
             dedupe_case_insensitive(children);
         }
+        tree.entries.insert(stored.into_bytes(), node);
     }
 }
 

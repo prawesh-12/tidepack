@@ -141,6 +141,21 @@ proptest! {
         let read = read_tree(root.path()).unwrap();
         prop_assert_eq!(read, model);
     }
+
+    /// The insensitive spelling rules (case folding, NFC/NFD) must
+    /// hold on any host: force them and round-trip anyway, as macOS
+    /// CI does for real.
+    #[test]
+    fn arb_tree_insensitive_roundtrips(
+        model in arb_tree(TreeGenConfig { case_sensitive: false, ..TreeGenConfig::default() })
+    ) {
+        let root = tempdir().unwrap();
+        if let Err(error) = materialize(&model, root.path()) {
+            panic!("materialize failed: {error}\nmodel: {model:#?}");
+        }
+        let read = read_tree(root.path()).unwrap();
+        prop_assert_eq!(read, model);
+    }
 }
 
 fn mutation_fixture() -> TreeModel {
