@@ -34,10 +34,27 @@ pub fn arb_tree(cfg: TreeGenConfig) -> impl Strategy<Value = TreeModel> {
         .prop_map(move |mut tree| {
             if sensitive {
                 add_edge_case_names(&mut tree);
+            } else {
+                dedupe_case_insensitive(&mut tree);
             }
             tree
         })
         .boxed()
+}
+
+/// Drop sibling entries whose names collide under ASCII case
+/// folding (recursively). Random name pools can otherwise pair
+/// e.g. a `readme` directory with a `Readme` file, which cannot
+/// both exist on a case-insensitive filesystem (APFS default).
+fn dedupe_case_insensitive(tree: &mut TreeModel) {
+    let mut seen = std::collections::HashSet::new();
+    tree.entries
+        .retain(|name, _| seen.insert(name.iter().map(|b| b.to_ascii_lowercase()).collect::<Vec<u8>>()));
+    for node in tree.entries.values_mut() {
+        if let NodeModel::Dir { children, .. } = node {
+            dedupe_case_insensitive(children);
+        }
+    }
 }
 
 fn add_edge_case_names(tree: &mut TreeModel) {
