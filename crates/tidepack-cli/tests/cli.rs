@@ -606,7 +606,13 @@ fn snap_in_fork_uses_fork_ref() {
     assert_eq!(forked["ref"], "fork/try");
     let start = forked["snapshot"].clone();
     let path = PathBuf::from(forked["path"]["path"].as_str().unwrap());
-    assert_eq!(path, ws.parent().unwrap().join("shop-api-try"));
+    // Fork reports the canonical path; on macOS the workspace sits
+    // under a symlinked TMPDIR (/var vs /private/var), so compare
+    // canonical forms.
+    assert_eq!(
+        fs::canonicalize(&path).unwrap(),
+        fs::canonicalize(ws.parent().unwrap().join("shop-api-try")).unwrap()
+    );
     assert_eq!(read_tree(&path).unwrap(), read_tree(&ws).unwrap());
 
     fs::write(path.join("src/main.rs"), b"fn main() { redis(); }\n").unwrap();
