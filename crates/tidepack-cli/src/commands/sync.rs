@@ -494,9 +494,49 @@ pub fn take_command(context: &Context, args: TakeArgs) -> Result<()> {
     Ok(())
 }
 
-/// `tidepack refs`: every ref with its owner, on a remote or here.
+/// `tidepack refs`: every ref with its owner, on a remote or here;
+/// `tidepack refs delete <name>`: remove one local ref.
 pub fn refs_command(context: &Context, args: RefsArgs) -> Result<()> {
     let out = &context.out;
+    if args.remote.as_deref() == Some("delete") {
+        let Some(name_text) = args.name else {
+            return Err(Hinted::error(
+                "`refs delete` needs the ref's name".to_owned(),
+                "usage: tidepack refs delete <name> (list them with tidepack refs)",
+            ));
+        };
+        let name = RefName::parse(&name_text).map_err(|error| {
+            Hinted::error(
+                format!("'{name_text}' is not a ref name: {error}"),
+                "list refs with tidepack refs",
+            )
+        })?;
+        let opened = context.open()?;
+        if opened.checkout.ref_name == name {
+            return Err(Hinted::error(
+                format!("cannot delete {name}: this workspace is on it"),
+                "run refs delete from a workspace on another ref; its snapshots stay until gc",
+            ));
+        }
+        let store = opened.engine.store();
+        if !store.delete_ref(&name)? {
+            return Err(Hinted::error(
+                format!("no ref named {name} in this store"),
+                "list refs with tidepack refs",
+            ));
+        }
+        out.line(format!(
+            "deleted ref {name}; snapshots it pointed at stay until gc forgets them"
+        ));
+        out.json(&json!({ "deleted": name.as_str() }));
+        return Ok(());
+    }
+    if args.name.is_some() {
+        return Err(Hinted::error(
+            "refs takes a remote name, or `delete <name>`".to_owned(),
+            "usage: tidepack refs [remote], or tidepack refs delete <name>",
+        ));
+    }
     let Some(remote_name) = args.remote else {
         let opened = context.open()?;
         let store = opened.engine.store();

@@ -47,7 +47,7 @@ Examples:
 
 `take --json` prints `{"remote", "url", "ref", "snapshot", "version", "fence", "owner_name", "previous_owner_name"}`. Against an owner whose lease is live, without `--force`, it exits 3 and names the owner and when the lease runs out.
 
-`refs --json` prints `{"remote", "refs": [{"name", "snapshot", "version", "fence", "owner", "owner_name", "lease_expires_ms"}]}`, sorted by name. Without a remote it lists this store's own refs, `remote` is `null` and so is every `lease_expires_ms`. `owner` is a machine's random id; `lease_expires_ms` is by the remote's clock.
+`refs --json` prints `{"remote", "refs": [{"name", "snapshot", "version", "fence", "owner", "owner_name", "lease_expires_ms"}]}`, sorted by name. Without a remote it lists this store's own refs, `remote` is `null` and so is every `lease_expires_ms`. `owner` is a machine's random id; `lease_expires_ms` is by the remote's clock. `refs delete <name> --json` prints `{"deleted": "<name>"}` after removing one local ref (refused for the ref this workspace is on, and for names that do not exist); snapshots it pointed at stay until gc.
 
 `handoff --json` prints `{"remote", "url", "ref", "snapshot", "bytes_sent", "released", "fence", "side_ref", "resume_command"}`. The release rides on the push's own compare-and-swap, so a successful handoff has `released: true` and the fence raised by exactly one.
 

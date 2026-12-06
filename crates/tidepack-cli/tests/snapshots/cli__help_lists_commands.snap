@@ -23,7 +23,7 @@ Commands:
   pull        Fetch a ref's snapshots from a remote (the folder is left as it is)
   serve       Serve this machine's store to one client over stdin and stdout (ssh runs this)
   take        Make this machine the owner of a ref on a remote
-  refs        List refs with their owners: a remote's, or this store's
+  refs        List refs with their owners, or delete one with `refs delete <name>`
   handoff     Snapshot, push, and give up ownership of the workspace
   resume      Pull a handed-off workspace, claim it, restore it, and place its agent sessions so the conversation can continue
   hooks       Install, remove, or inspect the automatic snapshot hooks

@@ -75,7 +75,7 @@ pub enum Command {
     Serve(ServeArgs),
     /// Make this machine the owner of a ref on a remote
     Take(TakeArgs),
-    /// List refs with their owners: a remote's, or this store's
+    /// List refs with their owners, or delete one with `refs delete <name>`
     Refs(RefsArgs),
     /// Snapshot, push, and give up ownership of the workspace
     Handoff(HandoffArgs),
@@ -213,8 +213,10 @@ pub struct TakeArgs {
 
 #[derive(Debug, Args)]
 pub struct RefsArgs {
-    /// The remote to list (default: this store's own refs)
+    /// The remote to list (default: this store's own refs), or `delete`
     pub remote: Option<String>,
+    /// With `delete`: the ref to remove from this store
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

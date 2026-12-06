@@ -122,6 +122,52 @@ fn shell_init_defines_tp_only_if_free() {
     assert!(!after.contains("tidepack"), "PATH tp shadowed: {after}");
 }
 
+/// WHEN a side ref is deleted THE SYSTEM SHALL remove it locally and
+/// its unique snapshots shall become gc-forgettable; the ref this
+/// workspace is on cannot be deleted.
+#[test]
+fn refs_delete_removes_side_ref() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "one"]);
+    let fork_dir = env.root().join("shop-api-exp");
+    let fork_to = fork_dir.to_str().unwrap();
+    ok(&env, &ws, &["fork", "exp", "--to", fork_to]);
+    fs::write(fork_dir.join("src/main.rs"), b"fork change\n").unwrap();
+    ok(&env, &fork_dir, &["snap", "-m", "fork only"]);
+
+    let names = |env: &TestEnv, ws: &Path| -> Vec<String> {
+        json(env, ws, &["refs"])["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let before = names(&env, &ws);
+    assert!(
+        before.iter().any(|n| n == "fork/exp") && before.iter().any(|n| n == "main"),
+        "{before:?}"
+    );
+
+    // The checkout's own ref refuses, as does a ref that does not exist.
+    let denied = run(&env, &ws, &["refs", "delete", "main"]);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(text(&denied.stderr).contains("cannot delete main"));
+    let missing = run(&env, &ws, &["refs", "delete", "nope"]);
+    assert_eq!(missing.status.code(), Some(1));
+
+    let deleted = json(&env, &ws, &["refs", "delete", "fork/exp"]);
+    assert_eq!(deleted["deleted"], "fork/exp");
+    let after = names(&env, &ws);
+    assert!(!after.iter().any(|n| n == "fork/exp"), "{after:?}");
+    assert!(after.iter().any(|n| n == "main"), "{after:?}");
+
+    // The fork-only snapshot is now forgettable by retention.
+    let gc = json(&env, &ws, &["gc", "--dry-run"]);
+    assert!(gc["forgotten"].as_u64().unwrap() >= 1, "{gc}");
+}
+
 #[test]
 fn config_rejects_unknown_key() {
     let env = TestEnv::new();

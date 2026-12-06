@@ -13,6 +13,7 @@ use crate::db::{MetaDb, ObjectLocation, blob_id};
 use crate::error::{Result, StoreError};
 use crate::lock::{LOCK_TIMEOUT, StoreLock};
 use crate::pack::{PackEntry, PackId, PackReader};
+use crate::refs::hidden_ref_name;
 use crate::storage::PackInfo;
 use crate::store::Store;
 use crate::writer::MetaChange;
@@ -239,6 +240,33 @@ impl Store {
                     })
             })
             .transpose()
+    }
+
+    /// Delete one local ref. Returns whether it existed. Any
+    /// `active_side_ref` bookkeeping naming it (or naming a side ref
+    /// for it) goes with it. Snapshot rows the ref headed stay until
+    /// retention forgets them; nothing here deletes objects.
+    pub fn delete_ref(&self, name: &RefName) -> Result<bool> {
+        let hidden = hidden_ref_name(&self.crypto().keys, name);
+        self.write_db(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM refs WHERE hidden = ?1",
+                params![hidden.as_slice()],
+            )? > 0;
+            if deleted {
+                // Bookkeeping that pointed at the deleted ref: another
+                // ref's active side ref, and the deleted ref's own.
+                tx.execute(
+                    "DELETE FROM meta WHERE key LIKE 'active_side_ref:%' AND value = ?1",
+                    params![name.as_str().as_bytes()],
+                )?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![MetaChange::key(name)],
+                )?;
+            }
+            Ok(deleted)
+        })
     }
 
     /// `<ref>@<machine>-<n>` with the smallest `n` not taken here and
