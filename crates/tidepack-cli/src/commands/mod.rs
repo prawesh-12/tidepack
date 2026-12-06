@@ -3,6 +3,7 @@
 mod changes;
 mod doctor;
 mod fork;
+mod handoff;
 mod init;
 pub mod key;
 mod snapshots;
@@ -39,6 +40,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Serve(args) => sync::serve_command(&context, args),
         Command::Take(args) => sync::take_command(&context, args),
         Command::Refs(args) => sync::refs_command(&context, args),
+        Command::Handoff(args) => handoff::handoff_command(&context, args),
+        Command::Resume(args) => handoff::resume_command(&context, args),
     }
 }
 

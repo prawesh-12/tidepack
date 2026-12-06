@@ -29,13 +29,30 @@ pub(crate) fn sessions_tree(
     opened: &Opened,
     last_session: Option<(AgentKind, String)>,
 ) -> Result<Option<ObjectId>> {
+    capture_sessions_tree(
+        context,
+        opened.engine.store(),
+        &opened.checkout.path,
+        &opened.config.agents,
+        last_session,
+    )
+}
+
+/// Capture the enabled agents' sessions for `workspace` in `store`.
+pub(crate) fn capture_sessions_tree(
+    context: &Context,
+    store: &tidepack_store::Store,
+    workspace: &std::path::Path,
+    agents: &crate::config::AgentsSection,
+    last_session: Option<(AgentKind, String)>,
+) -> Result<Option<ObjectId>> {
     let owned = adapters(&context.paths);
     let enabled: Vec<&dyn SessionAdapter> = owned
         .iter()
         .filter_map(|adapter| {
             let on = match adapter.agent() {
-                AgentKind::Claude => opened.config.agents.claude,
-                AgentKind::Codex => opened.config.agents.codex,
+                AgentKind::Claude => agents.claude,
+                AgentKind::Codex => agents.codex,
             };
             on.then(|| adapter.as_ref())
         })
@@ -43,10 +60,9 @@ pub(crate) fn sessions_tree(
     if enabled.is_empty() {
         return Ok(None);
     }
-    let store = opened.engine.store();
     let txn = store.begin_write()?;
     let hints: Vec<(AgentKind, String)> = last_session.into_iter().collect();
-    let id = capture_into(store, &txn, &enabled, &opened.checkout.path, &hints)?;
+    let id = capture_into(store, &txn, &enabled, workspace, &hints)?;
     txn.commit(CommitRequest::default())?;
     Ok(id)
 }

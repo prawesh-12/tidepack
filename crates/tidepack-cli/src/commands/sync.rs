@@ -131,23 +131,23 @@ fn pick_remote(
 }
 
 /// Everything push and pull need: the open workspace, the remote, the ref.
-struct Session {
-    opened: crate::context::Opened,
-    url: RemoteUrl,
-    remote: Arc<dyn Remote>,
-    remote_name: String,
-    ref_name: RefName,
-    secrets_allow: Vec<String>,
+pub(crate) struct Session {
+    pub(crate) opened: crate::context::Opened,
+    pub(crate) url: RemoteUrl,
+    pub(crate) remote: Arc<dyn Remote>,
+    pub(crate) remote_name: String,
+    pub(crate) ref_name: RefName,
+    pub(crate) secrets_allow: Vec<String>,
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("cannot start the async runtime")
 }
 
-fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
+pub(crate) fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
     let workspace = config::discover(&context.start_dir()?)?;
     let (remote_name, section) = pick_remote(&workspace.config.remotes, args.remote.as_deref())?;
     let url = RemoteUrl::parse(&section.url).map_err(|error| {

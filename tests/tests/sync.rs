@@ -387,6 +387,95 @@ fn push_allowed_proceeds() {
     assert!(!pack_files(&remote_root).is_empty());
 }
 
+fn encode_for_test(path: &Path) -> String {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                *b as char
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// The handoff story over fake ssh: the laptop hands off to the devbox
+/// (whose own store is the ssh remote), the devbox resumes there with
+/// its session placed under the new path, works, hands back, and the
+/// laptop resumes with the change.
+#[test]
+fn story_handoff_over_fake_ssh() {
+    let laptop = TestEnv::new();
+    let devbox = TestEnv::new();
+    let ssh = fake_ssh(&devbox, "ssh", None);
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "a.txt", b"one\n");
+    write(
+        &laptop
+            .paths()
+            .claude_config_dir()
+            .join("projects")
+            .join(encode_for_test(&ws)),
+        "sid-1.jsonl",
+        format!(
+            "{{\"sessionId\":\"sid-1\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"lorem\"}}}}\n",
+            ws.to_string_lossy()
+        )
+        .as_bytes(),
+    );
+    ok(&laptop, &ws, &["init"], None);
+    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None);
+    ok(&laptop, &ws, &["key", "add", devbox_key.trim()], None);
+    ok(
+        &laptop,
+        &ws,
+        &["remote", "add", "devbox", "ssh://devbox"],
+        None,
+    );
+    let handed = json(&laptop, &ws, &["handoff"], Some(&ssh));
+    assert_eq!(handed["released"], true);
+
+    // On the devbox, its own store (the remote) is found by name.
+    let devbox_ws = devbox.workspace("shop-api");
+    let output = run(
+        &devbox,
+        devbox.root(),
+        &["resume", "shop-api", "--to", &devbox_ws.to_string_lossy()],
+        Some(&ssh),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(devbox_ws.join("a.txt")).unwrap(), b"one\n");
+    let devbox_session = devbox
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encode_for_test(&devbox_ws))
+        .join("sid-1.jsonl");
+    let text = fs::read_to_string(&devbox_session).unwrap();
+    assert!(
+        text.contains(&format!("\"cwd\":\"{}\"", devbox_ws.to_string_lossy())),
+        "{text}"
+    );
+
+    write(&devbox_ws, "a.txt", b"devbox work\n");
+    let back = json(&devbox, &devbox_ws, &["handoff"], Some(&ssh));
+    assert_eq!(back["released"], true);
+
+    let output = run(&laptop, &ws, &["resume", "shop-api"], Some(&ssh));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(ws.join("a.txt")).unwrap(), b"devbox work\n");
+}
+
 /// The two-machine story through the CLI: the devbox takes the workspace
 /// (its store is the remote the laptop pushes to) and keeps working; a
 /// laptop that never heard pushes, is fenced off with exit code 3, and

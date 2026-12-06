@@ -32,6 +32,10 @@ pub struct PushOptions {
     pub pack_target: u64,
     /// At most this many data packs are uploading at once.
     pub in_flight: usize,
+    /// Give up ownership in the same compare-and-swap that moves the
+    /// ref (a handoff): the ref ends released, fence raised by one, and
+    /// this machine's local copy mirrors that.
+    pub release: bool,
 }
 
 impl Default for PushOptions {
@@ -39,6 +43,7 @@ impl Default for PushOptions {
         Self {
             pack_target: PACK_TARGET,
             in_flight: 4,
+            release: false,
         }
     }
 }
@@ -62,6 +67,10 @@ pub struct PushReport {
     pub whole_packs: usize,
     pub objects_sent: usize,
     pub bytes_sent: u64,
+    /// The push released ownership in its compare-and-swap.
+    pub released: bool,
+    /// The ref's fence after the push.
+    pub fence: u64,
 }
 
 /// Start a session; with `create`, make the repository on an empty remote.
@@ -75,6 +84,21 @@ pub(crate) async fn connect(store: &Store, remote: &dyn Remote, create: bool) ->
         });
     }
     if info.exists {
+        if create {
+            // A key added since the repository was created reaches the
+            // remote on the next push, not only at creation.
+            let known: std::collections::HashSet<String> = remote
+                .key_files()
+                .await?
+                .into_iter()
+                .map(|key| key.name)
+                .collect();
+            for key_file in KeyFile::read_all(store.dirs())? {
+                if !known.contains(&key_file.name) {
+                    remote.put_key_file(key_file).await?;
+                }
+            }
+        }
         return Ok(());
     }
     if !create {
@@ -148,8 +172,18 @@ async fn push_or_side(
         ..*target
     };
     if !holds_head
-        && let Pushed::Fenced(_) =
-            push_leased(store, remote, &side_target, options, local.snapshot, lease).await?
+        && let Pushed::Fenced(_) = push_leased(
+            store,
+            remote,
+            &side_target,
+            PushOptions {
+                release: false,
+                ..options
+            },
+            local.snapshot,
+            lease,
+        )
+        .await?
     {
         return Err(SyncError::corrupt("a side ref carries a fence"));
     }
@@ -159,6 +193,89 @@ async fn push_or_side(
         owner_name,
         side_ref: Some(side.to_string()),
     })
+}
+
+/// The remote already has the head, but a releasing push still owes the
+/// release: move the ref with owner change `Release` and nothing else.
+async fn release_only(
+    store: &Store,
+    remote: &Arc<dyn Remote>,
+    target: &SyncTarget<'_>,
+    state: &RefState,
+    held: u64,
+    mut report: PushReport,
+) -> Result<Pushed> {
+    let name = target.ref_name;
+    let mut new_state = state.clone();
+    new_state.version += 1;
+    new_state.fence += 1;
+    new_state.owner = None;
+    new_state.owner_name = None;
+    new_state.lease_ms = DEFAULT_LEASE_MS;
+    let outcome = remote
+        .cas_ref(CasRequest {
+            hidden: hidden(store, name),
+            expect_version: Some(state.version),
+            machine: target.machine_id.to_owned(),
+            fence: held,
+            new_sealed: seal_ref_record(store.crypto(), &new_state)?,
+            expect_new_fence: new_state.fence,
+            owner_change: Some(OwnerChange::Release),
+            force: false,
+        })
+        .await?;
+    match outcome {
+        CasOutcome::Ok { version, fence }
+            if version == new_state.version && fence == new_state.fence =>
+        {
+            mirror_released(store, name, &new_state)?;
+            record_seen(store, target.remote_name, name, &new_state)?;
+            report.up_to_date = true;
+            report.version = version;
+            report.fence = fence;
+            report.released = true;
+            Ok(Pushed::Done(report))
+        }
+        CasOutcome::Ok { .. } => Err(SyncError::corrupt(
+            "the remote stored other numbers than the sealed record holds",
+        )),
+        CasOutcome::Conflict { .. } => Err(SyncError::Conflict {
+            name: name.to_string(),
+        }),
+        CasOutcome::Fenced { current } => {
+            let opened = check_remote_ref(store, target.remote_name, name, Some(&current))?
+                .ok_or_else(|| SyncError::corrupt("fenced reply without a ref"))?;
+            if opened.fence <= held {
+                return Err(SyncError::corrupt("fenced reply with a lower fence"));
+            }
+            Ok(Pushed::Fenced(opened))
+        }
+    }
+}
+
+/// After a releasing push: the local ref takes the released ownership
+/// (owner none, raised fence), so later snapshots here go to a side ref.
+fn mirror_released(store: &Store, name: &RefName, released: &RefState) -> Result<()> {
+    let txn = store.begin_write()?;
+    let local = store.db().read_ref(name, store.crypto())?;
+    let mirror = local
+        .filter(|local| local.ownership() != released.ownership())
+        .map(|local| RefUpdate {
+            name: name.clone(),
+            expect_version: Some(local.version),
+            new_snapshot: local.snapshot,
+            ownership: Some(released.ownership()),
+        });
+    let outcome = txn.commit(CommitRequest {
+        ref_update: mirror,
+        ..CommitRequest::default()
+    })?;
+    match outcome {
+        CommitOutcome::Committed { .. } => Ok(()),
+        CommitOutcome::RefConflict { .. } => Err(SyncError::Conflict {
+            name: name.to_string(),
+        }),
+    }
 }
 
 /// What [`push_leased`] did.
@@ -281,6 +398,19 @@ async fn push_leased(
         .seen_remote_ref(target.remote_name, name)?
         .map_or(0, |seen| seen.fence);
     let remote_state = read_remote_ref(store, remote.as_ref(), target.remote_name, name).await?;
+    // When this store itself is the remote (a claim made locally, as
+    // `resume` does there), the local ref's own ownership is the proof
+    // of the held fence: no remote_refs row was ever written for it.
+    let held = match (&remote_state, store.db().read_ref(name, store.crypto())?) {
+        (Some(remote), Some(local))
+            if local.owner.as_deref() == Some(target.machine_id)
+                && local.fence == remote.fence
+                && local.snapshot == remote.snapshot =>
+        {
+            held.max(local.fence)
+        }
+        _ => held,
+    };
     let mut report = PushReport {
         snapshot: Some(head),
         ..PushReport::default()
@@ -288,9 +418,25 @@ async fn push_leased(
 
     if let Some(state) = &remote_state {
         if state.snapshot == head {
+            if options.release {
+                // Nothing to send, but the handoff still owes the
+                // release: fence checks first, then the same release a
+                // sending push would ride on.
+                if state.fence < held {
+                    return Err(SyncError::RemoteTampered {
+                        name: name.to_string(),
+                        reason: format!("its fence went back from {held} to {}", state.fence),
+                    });
+                }
+                if state.fence > held {
+                    return Ok(Pushed::Fenced(state.clone()));
+                }
+                return release_only(store, remote, target, state, held, report).await;
+            }
             record_seen(store, target.remote_name, name, state)?;
             report.up_to_date = true;
             report.version = state.version;
+            report.fence = state.fence;
             return Ok(Pushed::Done(report));
         }
         if state.fence < held {
@@ -382,7 +528,7 @@ async fn push_leased(
     send(remote, &mut next_tree, 1, lease, &mut report).await?;
 
     // Finally the ref.
-    let new_state = RefState {
+    let mut new_state = RefState {
         name: name.clone(),
         snapshot: head,
         version: remote_state.as_ref().map_or(1, |state| state.version + 1),
@@ -395,13 +541,24 @@ async fn push_leased(
             .as_ref()
             .map_or(DEFAULT_LEASE_MS, |state| state.lease_ms),
     };
-    // This machine owns the ref: the push renews its lease.
-    let owner_change = remote_state
-        .as_ref()
-        .filter(|state| state.owner.as_deref() == Some(target.machine_id))
-        .map(|state| OwnerChange::Renew {
-            lease_ms: state.lease_ms,
-        });
+    // A releasing push gives ownership up in this same compare-and-swap:
+    // "data arrived" and "released" land together, with no moment where
+    // the remote has the head but this machine still owns the ref.
+    let owner_change = if options.release {
+        new_state.fence += 1;
+        new_state.owner = None;
+        new_state.owner_name = None;
+        new_state.lease_ms = DEFAULT_LEASE_MS;
+        Some(OwnerChange::Release)
+    } else {
+        // This machine owns the ref: the push renews its lease.
+        remote_state
+            .as_ref()
+            .filter(|state| state.owner.as_deref() == Some(target.machine_id))
+            .map(|state| OwnerChange::Renew {
+                lease_ms: state.lease_ms,
+            })
+    };
     let outcome = remote
         .cas_ref(CasRequest {
             hidden: hidden(store, name),
@@ -420,6 +577,11 @@ async fn push_leased(
         {
             record_seen(store, target.remote_name, name, &new_state)?;
             report.version = version;
+            report.fence = fence;
+            if options.release {
+                mirror_released(store, name, &new_state)?;
+                report.released = true;
+            }
             Ok(Pushed::Done(report))
         }
         CasOutcome::Ok { .. } => Err(SyncError::corrupt(

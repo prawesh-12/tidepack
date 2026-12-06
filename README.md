@@ -13,7 +13,7 @@ tidepack restore @                    # put everything back (the current state i
 tidepack push devbox                  # send the snapshots to another machine
 ```
 
-> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, and ownership between machines work and are tested. Agent session capture, hand-off, hooks and garbage collection are still being built (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
+> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, and ownership between machines work and are tested. Hooks and garbage collection are still being built (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
 
 ## What Tidepack promises
 
@@ -46,7 +46,7 @@ What it doesn't do:
 | Secret scan before a push | `push --allow-secret <glob>`, `[secrets] allow` in `.tidepack.toml` | Works; blocks the push (exit 5), sends nothing, never prints the secret |
 | `s3://` remotes | `remote add`, `push`, `pull`, `doctor --remote` over AWS S3, R2 or MinIO | Works; conditional writes, HTTPS only, no server to run |
 | Agent sessions (Claude Code, Codex) | captured by every `snap` (disable per agent in `[agents]`), imported with working-folder fields rewritten | Works; capture and placement are tested per recorded version |
-| Hand-off and resume on another machine | | Planned |
+| Hand-off and resume on another machine | `handoff`, `resume [--from] [--to] [--launch]` | Works over `ssh://`, `file://` and `s3://`; sessions placed and paths rewritten |
 | Automatic snapshots from agent hooks | | Planned |
 | Garbage collection | `gc` | Planned |
 | Release binaries, signed and reproducible | | Planned |
@@ -138,6 +138,31 @@ tidepack refs devbox                 # who owns what, with every record checked
 Every change of owner raises a number on the ref, its **fence**. A machine that was in charge before (say, an agent still running on the laptop you left) still carries the old fence, so its push is refused by that number, not by anyone's clock. Its snapshot isn't thrown away: it's kept under a side ref such as `main@laptop-1`, the command exits with code 3, and from then on that machine's snapshots go to the side ref too, with a warning. The owner's `main` never moves underneath it.
 
 Nothing is merged. `tidepack diff main@laptop-1 main` shows the two lines, and you choose which to keep. `take` refuses to take a ref from a machine whose lease (7 days, renewed by its pushes) is still live unless you add `--force`, and it names that machine. See [two machines, one workspace](docs/guides/two-machines.md).
+
+### First handoff in 5 minutes
+
+```sh
+# on the devbox, once:
+tidepack key show                        # note the age1pq1… recipient it prints
+
+# on the laptop, in the workspace:
+tidepack key add age1pq1…                # let the devbox open this store
+tidepack remote add devbox ssh://devbox
+tidepack handoff devbox
+# handed off 'shop-api' to devbox (snapshot 3fa9e1c0b2d4, 2.1 MB sent)
+# on devbox run:
+#     tidepack resume shop-api
+```
+
+```sh
+# on the devbox:
+tidepack resume shop-api
+# resumed 'shop-api' at /home/me/code/shop-api (snapshot 3fa9e1c0b2d4)
+# cd /home/me/code/shop-api && claude --resume 3b5f…
+claude --resume 3b5f…                    # or: tidepack resume shop-api --launch
+```
+
+The handoff snaps (with the agent's session), secret-scans, pushes only what's new, and releases ownership in the same compare-and-swap that moves the ref. Resuming pulls, claims the ref, restores the folder at whatever path this machine uses, and places the session with its recorded paths rewritten — the printed command continues the same conversation. With a bucket instead of a machine, the remote is `s3://bucket/prefix` and the resume line gains `--from s3://bucket/prefix` when the other side has no store yet. Coming back is the same two commands in reverse. See [handoff](docs/guides/handoff.md).
 
 ### Checking a store
 

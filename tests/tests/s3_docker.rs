@@ -378,4 +378,22 @@ fn s3_push_pull_through_minio() {
     assert_eq!(pulled["snapshot"], second_push["snapshot"]);
     ok(&desk, &desk_ws, &["restore", "main"]);
     assert_eq!(read_tree(&desk_ws).unwrap(), read_tree(&ws).unwrap());
+
+    // And back again over S3: the desk hands off (its restored config
+    // already names the bucket remote), the laptop resumes from the
+    // bucket URL into its existing checkout.
+    write(&desk_ws, "src/main.rs", b"fn main() { desk(); }\n");
+    let back: Value = serde_json::from_str(&ok(&desk, &desk_ws, &["handoff", "--json"])).unwrap();
+    assert_eq!(back["released"], true);
+    let output = run(&laptop, &ws, &["resume", "shop-api", "--from", &url]);
+    assert!(
+        output.status.success(),
+        "laptop resume over s3: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(ws.join("src/main.rs")).unwrap(),
+        b"fn main() { desk(); }\n"
+    );
+    assert_eq!(read_tree(&ws).unwrap(), read_tree(&desk_ws).unwrap());
 }

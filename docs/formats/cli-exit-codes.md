@@ -49,6 +49,10 @@ Examples:
 
 `refs --json` prints `{"remote", "refs": [{"name", "snapshot", "version", "fence", "owner", "owner_name", "lease_expires_ms"}]}`, sorted by name. Without a remote it lists this store's own refs, `remote` is `null` and so is every `lease_expires_ms`. `owner` is a machine's random id; `lease_expires_ms` is by the remote's clock.
 
+`handoff --json` prints `{"remote", "url", "ref", "snapshot", "bytes_sent", "released", "fence", "side_ref", "resume_command"}`. The release rides on the push's own compare-and-swap, so a successful handoff has `released: true` and the fence raised by exactly one.
+
+`resume --json` prints `{"workspace", "repository", "ref", "snapshot", "folder", "commands", "sessions_written", "warnings"}`, where `folder` is a path object, `commands` holds one shell line per agent with a known-format session (for example `claude --resume <id>`), and `sessions_written` lists the session-tree paths placed. With `--launch`, the process is replaced by the first command after printing, so no JSON follows it.
+
 A push that is fenced off (the ref was handed off since this machine last held it) exits 3; its error names the side ref the snapshot was kept under, if one was needed.
 
 `remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.

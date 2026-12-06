@@ -226,6 +226,17 @@ impl S3Remote {
         &self.prefix
     }
 
+    /// The repository id recorded in this prefix's config object, when
+    /// one is there. This is how a client that knows only the bucket URL
+    /// (a `resume --from s3://…` on a fresh machine) learns which
+    /// repository the bucket holds, before any hello.
+    pub async fn repo_id_at_prefix(&self) -> Result<Option<RepoId>> {
+        match self.get_object(&config_key(&self.prefix)).await? {
+            Some((bytes, _)) => Ok(Some(parse_config(&bytes)?.0)),
+            None => Ok(None),
+        }
+    }
+
     fn said_hello(&self) -> Result<RepoId> {
         lock(&self.session).ok_or_else(|| SyncError::corrupt("say hello to the bucket first"))
     }

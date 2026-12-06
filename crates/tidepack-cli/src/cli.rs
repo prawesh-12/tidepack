@@ -77,6 +77,50 @@ pub enum Command {
     Take(TakeArgs),
     /// List refs with their owners: a remote's, or this store's
     Refs(RefsArgs),
+    /// Snapshot, push, and give up ownership of the workspace
+    Handoff(HandoffArgs),
+    /// Pull a handed-off workspace, claim it, restore it, and place its
+    /// agent sessions so the conversation can continue
+    Resume(ResumeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffArgs {
+    /// The remote (may be left out if there is only one)
+    pub remote: Option<String>,
+    /// The ref to hand off (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// Message to record with the snapshot
+    #[arg(short, long)]
+    pub message: Option<String>,
+    /// Let a possible secret at this glob through the push (still reported)
+    #[arg(long = "allow-secret", value_name = "GLOB")]
+    pub allow_secret: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ResumeArgs {
+    /// The workspace to resume, by name or repository id prefix
+    pub workspace: Option<String>,
+    /// Resume from this remote URL (ssh://…, file://…, s3://…)
+    #[arg(long, value_name = "URL")]
+    pub from: Option<String>,
+    /// The folder to restore into
+    #[arg(long, value_name = "DIR")]
+    pub to: Option<PathBuf>,
+    /// The ref to resume (default: main)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// After resuming, replace this process with the agent's resume command
+    #[arg(long)]
+    pub launch: bool,
+    /// Restore the files but do not place agent session files
+    #[arg(long)]
+    pub no_sessions: bool,
+    /// Claim the ref even from a live owner, and back up conflicting session files
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]

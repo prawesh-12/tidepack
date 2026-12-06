@@ -293,6 +293,7 @@ async fn interrupted_push_keeps_closure() {
     let options = PushOptions {
         pack_target: 600,
         in_flight: 4,
+        release: false,
     };
 
     let full = Recorder::new(world.remote());

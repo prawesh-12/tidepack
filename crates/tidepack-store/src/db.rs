@@ -441,6 +441,60 @@ impl MetaDb {
         rows.map(|row| blob_id(&row?)).collect()
     }
 
+    /// Every checkout row, sorted by path.
+    pub fn list_checkouts(&self) -> Result<Vec<CheckoutRow>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT path, ref_name, created_at FROM checkouts ORDER BY path")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (path, ref_name, created_at) = row?;
+            out.push(CheckoutRow {
+                path,
+                ref_name: RefName::parse(&ref_name)
+                    .map_err(|_| StoreError::corrupt(None, None, "checkout has a bad ref name"))?,
+                created_at: created_at as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The remote keys (`remote_refs.remote`) this machine has synced
+    /// with, sorted. These are URLs in normal form.
+    pub fn seen_remotes(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT remote FROM remote_refs ORDER BY remote")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The plaintext lease expiry of a ref on this (local) store: the
+    /// outer `None` when the ref does not exist, the inner `None` when it
+    /// has no owner lease.
+    pub fn ref_lease_expires_ms(
+        &self,
+        name: &RefName,
+        crypto: &RepoCrypto,
+    ) -> Result<Option<Option<u64>>> {
+        let hidden = hidden_ref_name(&crypto.keys, name);
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT lease_expires_ms FROM refs WHERE hidden = ?1")?;
+        let row = stmt
+            .query_row([hidden.as_slice()], |row| row.get::<_, Option<i64>>(0))
+            .optional()?;
+        Ok(row.map(|expiry| expiry.map(|ms| ms as u64)))
+    }
+
     pub fn checkout(&self, path: &[u8]) -> Result<Option<CheckoutRow>> {
         let mut stmt = self
             .conn
