@@ -2450,12 +2450,18 @@ dependencies = [
 name = "tidepack-scan"
 version = "0.1.0"
 dependencies = [
+ "age",
  "globset",
  "ignore",
+ "proptest",
+ "regex",
  "rustix",
  "tempfile",
  "thiserror 2.0.21",
+ "tidepack-chunk",
+ "tidepack-core",
  "tidepack-store",
+ "tidepack-testkit",
 ]
 
 [[package]]

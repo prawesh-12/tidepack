@@ -68,7 +68,7 @@ pub enum Command {
     #[command(subcommand)]
     Remote(RemoteCommand),
     /// Send a ref's snapshots to a remote
-    Push(SyncArgs),
+    Push(PushArgs),
     /// Fetch a ref's snapshots from a remote (the folder is left as it is)
     Pull(SyncArgs),
     /// Serve this machine's store to one client over stdin and stdout (ssh runs this)
@@ -111,6 +111,18 @@ pub enum RemoteCommand {
     List,
     /// Remove a remote (nothing on it is deleted)
     Remove { name: String },
+}
+
+#[derive(Debug, Args)]
+pub struct PushArgs {
+    /// The remote (may be left out if there is only one)
+    pub remote: Option<String>,
+    /// The ref to sync (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// Let a possible secret at this glob through this push (still reported)
+    #[arg(long = "allow-secret", value_name = "GLOB")]
+    pub allow_secret: Vec<String>,
 }
 
 #[derive(Debug, Args)]

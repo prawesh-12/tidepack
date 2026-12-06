@@ -11,6 +11,7 @@ use tidepack_transport::proto::ErrorCode;
 pub const ERROR: u8 = 1;
 pub const CONFLICT: u8 = 3;
 pub const CORRUPT: u8 = 4;
+pub const SECRET_BLOCKED: u8 = 5;
 pub const BUSY: u8 = 6;
 
 /// An error the CLI raises itself, with what to do next.
@@ -32,6 +33,10 @@ impl Hinted {
 
     pub fn corrupt(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
         Self::with_code(CORRUPT, message, hint)
+    }
+
+    pub fn blocked(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+        Self::with_code(SECRET_BLOCKED, message, hint)
     }
 
     fn with_code(code: u8, message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {

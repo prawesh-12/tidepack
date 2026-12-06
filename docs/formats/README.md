@@ -15,5 +15,6 @@ Exact, versioned specifications of everything another program or another Tidepac
 | `s3-layout.md` | Bucket layout: packs, `.idx` files, refs, leases | Not written yet |
 | `cli-exit-codes.md` | Exit codes and machine-readable output | [Written](cli-exit-codes.md) |
 | `workspace-config.md` | `.tidepack.toml`, `machine.toml`, keys accepted as arguments | [Written](workspace-config.md) |
+| `secret-scan.md` | Rules, what gets scanned, the allow list, redacted output | [Written](secret-scan.md) |
 
 For how these pieces fit together, see [architecture](../architecture.md). For why they're shaped this way, see the [ADRs](../adr/README.md).

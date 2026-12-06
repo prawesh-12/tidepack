@@ -278,6 +278,115 @@ fn story_second_push_small() {
     );
 }
 
+/// A workspace whose one file holds a fake credential (built at runtime
+/// from pieces, never a literal), snapped, with a `file://` remote.
+fn secret_workspace(env: &TestEnv) -> (PathBuf, PathBuf, String) {
+    let ws = env.workspace("shop-api");
+    let secret = format!("{}-{}", "sk", "a".repeat(40));
+    write(
+        &ws,
+        "src/config.ts",
+        format!("export const key = \"{secret}\";\n").as_bytes(),
+    );
+    ok(env, &ws, &["init"], None);
+    let remote_root = env.root().join("nas");
+    let url = format!("file://{}", remote_root.display());
+    ok(env, &ws, &["remote", "add", "nas", &url], None);
+    ok(env, &ws, &["snap"], None);
+    (ws, remote_root, secret)
+}
+
+/// A secret about to leave blocks the push with exit 5, sends nothing,
+/// and never prints the secret; `--allow-secret` then lets it through.
+#[test]
+fn push_blocked_sends_nothing() {
+    let env = TestEnv::new();
+    let (ws, remote_root, secret) = secret_workspace(&env);
+
+    let output = run(&env, &ws, &["push"], None);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(stderr.contains("push blocked"), "{stderr}");
+    assert!(stderr.contains("src/config.ts"), "{stderr}");
+    assert!(stderr.contains("openai-key"), "{stderr}");
+    assert!(!stderr.contains(&secret), "{stderr}");
+    assert!(!stderr.contains(&secret[4..]), "{stderr}");
+    assert!(!stdout.contains(&secret[4..]), "{stdout}");
+    assert!(
+        pack_files(&remote_root).is_empty(),
+        "a pack reached the remote"
+    );
+
+    // With --json the findings ride along, redacted the same way.
+    let output = run(&env, &ws, &["push", "--json"], None);
+    assert_eq!(output.status.code(), Some(5));
+    let shown: Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(shown["blocked"], true);
+    assert_eq!(shown["findings"][0]["rule"], "openai-key");
+    assert_eq!(shown["findings"][0]["preview"], "sk-a… (43 chars)");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(&secret[4..]));
+    assert!(pack_files(&remote_root).is_empty());
+
+    // Allowing the path lets the same push proceed, and says so.
+    let output = run(
+        &env,
+        &ws,
+        &["push", "--allow-secret", "src/config.ts"],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("allowed by the secret allow list"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(&secret[4..]), "{stderr}");
+    assert!(!pack_files(&remote_root).is_empty());
+}
+
+/// The `[secrets] allow` list in `.tidepack.toml` lets a finding through
+/// for every push, not just one.
+#[test]
+fn push_allowed_proceeds() {
+    let env = TestEnv::new();
+    let ws = env.workspace("shop-api");
+    let secret = format!("{}-{}", "sk", "b".repeat(40));
+    write(
+        &ws,
+        "src/config.ts",
+        format!("export const key = \"{secret}\";\n").as_bytes(),
+    );
+    ok(&env, &ws, &["init"], None);
+    let config = ws.join(".tidepack.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{text}\n[secrets]\nallow = [\"src/config.ts\"]\n"),
+    )
+    .unwrap();
+    let remote_root = env.root().join("nas");
+    let url = format!("file://{}", remote_root.display());
+    ok(&env, &ws, &["remote", "add", "nas", &url], None);
+    ok(&env, &ws, &["snap"], None);
+    let output = run(&env, &ws, &["push"], None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!pack_files(&remote_root).is_empty());
+}
+
 /// The two-machine story through the CLI: the devbox takes the workspace
 /// (its store is the remote the laptop pushes to) and keeps working; a
 /// laptop that never heard pushes, is fenced off with exit code 3, and

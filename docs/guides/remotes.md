@@ -29,7 +29,7 @@ scp-style `devbox:/srv/x` isn't accepted; write `ssh://devbox/srv/x`.
 
 ## Push and pull
 
-- `tidepack push [<remote>] [--ref R]` sends the ref's new snapshots (the workspace's own ref by default). The remote name may be left out when there's only one. A second push sends only what changed.
+- `tidepack push [<remote>] [--ref R]` sends the ref's new snapshots (the workspace's own ref by default). The remote name may be left out when there's only one. A second push sends only what changed. Before anything is sent, the push scans what's new for credential shapes (API keys, private keys, passwords in URLs) and refuses with exit code 5 if it finds one that's not allowed; see [secret scan](../formats/secret-scan.md). Allow a path for one push with `--allow-secret <glob>`, or for good under `[secrets] allow` in `.tidepack.toml`.
 - `tidepack pull [<remote>] [--ref R]` fetches the remote's snapshots and moves the local ref. It never changes the folder: run `tidepack restore main` to put the files there.
 - If both machines took snapshots since they last synced, `pull` keeps this machine's line under a side ref such as `main@laptop-1` and moves `main` to the remote's. Nothing is lost; `tidepack log --all-refs` shows both. `push` refuses with "pull first" (exit code 3) when the remote is ahead.
 - When another machine has taken the workspace (`tidepack take`), this machine's pushes are fenced off and kept under a side ref; see [two machines, one workspace](two-machines.md).

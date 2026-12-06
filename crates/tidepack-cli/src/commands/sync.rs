@@ -15,7 +15,10 @@ use tidepack_transport::{
     SyncTarget, change_owner, connect, list_remote_refs, pull, push, serve,
 };
 
-use crate::cli::{RefsArgs, RemoteCommand, ServeArgs, SyncArgs, TakeArgs};
+use tidepack_core::ObjectId;
+use tidepack_scan::{AllowList, Finding, scan_snapshots};
+
+use crate::cli::{PushArgs, RefsArgs, RemoteCommand, ServeArgs, SyncArgs, TakeArgs};
 use crate::config::{self, CONFIG_FILE, RemoteSection};
 use crate::context::Context;
 use crate::exit::Hinted;
@@ -134,6 +137,7 @@ struct Session {
     remote: Arc<dyn Remote>,
     remote_name: String,
     ref_name: RefName,
+    secrets_allow: Vec<String>,
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -176,13 +180,133 @@ fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
         remote,
         remote_name,
         ref_name,
+        secrets_allow: workspace.config.secrets.allow.clone(),
     })
 }
 
-pub fn push_command(context: &Context, args: SyncArgs) -> Result<()> {
+/// Scan what this push would send, against what the remote last had.
+/// Allowed findings are noted; blocked ones stop the push (exit 5) with
+/// redacted output only. Returns the outcome for the success report.
+pub fn scan_before_push(
+    store: &tidepack_store::Store,
+    remote_key: &str,
+    ref_name: &RefName,
+    allow_patterns: &[String],
+    out: &crate::output::Out,
+) -> Result<tidepack_scan::ScanOutcome> {
+    let allow = AllowList::new(allow_patterns).map_err(|error| {
+        Hinted::error(
+            error.to_string(),
+            "fix the glob in --allow-secret or [secrets] allow",
+        )
+    })?;
+    let key = remote_key;
+    let name = ref_name;
+    let local = store.db().read_ref(name, store.crypto())?;
+    let Some(local) = local else {
+        // Nothing to scan; the push reports the missing ref.
+        return Ok(tidepack_scan::ScanOutcome::default());
+    };
+    let seen = store.seen_remote_ref(key, name)?;
+    let base = seen.map(|seen| seen.snapshot);
+    // The snapshots being pushed: this ref's line back to (not including)
+    // the one the remote had, or to the beginning.
+    let mut chain: Vec<ObjectId> = Vec::new();
+    let mut current = Some(local.snapshot);
+    while let Some(id) = current {
+        if Some(id) == base || chain.len() >= 100_000 {
+            break;
+        }
+        chain.push(id);
+        current = store
+            .db()
+            .snapshot_row(&id)?
+            .and_then(|row| row.first_parent);
+    }
+    chain.reverse();
+    let base = base.filter(|id| {
+        store
+            .db()
+            .snapshot_row(id)
+            .map(|row| row.is_some())
+            .unwrap_or(false)
+    });
+    let outcome = scan_snapshots(store, base, &chain, &allow)?;
+    for finding in &outcome.allowed {
+        out.warn(format!(
+            "{} allowed by the secret allow list",
+            finding.line_text()
+        ));
+    }
+    if outcome.is_blocked() {
+        if out.json {
+            out.json(&json!({
+                "blocked": true,
+                "findings": outcome.blocked.iter().map(finding_json).collect::<Vec<_>>(),
+                "allowed_secrets": outcome.allowed.iter().map(finding_json).collect::<Vec<_>>(),
+            }));
+        }
+        let mut message = format!(
+            "push blocked: {} possible secret{} in files about to leave this machine",
+            outcome.blocked.len(),
+            plural(outcome.blocked.len())
+        );
+        for finding in &outcome.blocked {
+            message.push_str(&format!("\n  {}", finding.line_text()));
+        }
+        let mut paths: Vec<&[u8]> = Vec::new();
+        for finding in &outcome.blocked {
+            if !paths.contains(&finding.path.as_slice()) {
+                paths.push(&finding.path);
+            }
+        }
+        let allows: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "--allow-secret '{}'",
+                    output::path(path).replace('\'', "'\\''")
+                )
+            })
+            .collect();
+        return Err(Hinted::blocked(
+            message,
+            format!(
+                "remove them and snap again, or allow with {}",
+                allows.join(" ")
+            ),
+        ));
+    }
+    Ok(outcome)
+}
+
+fn finding_json(finding: &Finding) -> serde_json::Value {
+    let mut entry = output::path_json(&finding.path);
+    entry["line"] = json!(finding.line);
+    entry["rule"] = json!(finding.rule);
+    entry["preview"] = json!(finding.preview);
+    entry["length"] = json!(finding.len);
+    entry
+}
+
+pub fn push_command(context: &Context, args: PushArgs) -> Result<()> {
     let runtime = runtime()?;
     let _entered = runtime.enter();
-    let session = start(context, &args)?;
+    let sync_args = SyncArgs {
+        remote: args.remote,
+        ref_name: args.ref_name,
+    };
+    let session = start(context, &sync_args)?;
+    // The secret scan runs before a single pack is sent.
+    let mut allow = session.secrets_allow.clone();
+    allow.extend(args.allow_secret.iter().cloned());
+    let scan = scan_before_push(
+        session.opened.engine.store(),
+        &session.url.to_string(),
+        &session.ref_name,
+        &allow,
+        &context.out,
+    )?;
     let engine = &session.opened.engine;
     // Keyed by the URL, so a renamed remote keeps what was seen of it.
     let key = session.url.to_string();
@@ -233,6 +357,7 @@ pub fn push_command(context: &Context, args: SyncArgs) -> Result<()> {
         "objects_sent": report.objects_sent,
         "bytes_sent": report.bytes_sent,
         "trees_visited": report.trees_visited,
+        "allowed_secrets": scan.allowed.iter().map(finding_json).collect::<Vec<_>>(),
     }));
     Ok(())
 }

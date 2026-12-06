@@ -43,7 +43,7 @@ What it doesn't do:
 | Parallel agents | `fork`, `doctor` | Works; uses copy-on-write clones where the filesystem has them |
 | Remotes | `remote add/list/remove`, `push`, `pull`, `serve --stdio` over `ssh://` and `file://` | Works; interrupted pushes resume |
 | Ownership between machines | `take`, `refs`; fencing, leases and side refs | Works; a stale machine can't overwrite the owner's work |
-| Secret scan before a push | | Planned |
+| Secret scan before a push | `push --allow-secret <glob>`, `[secrets] allow` in `.tidepack.toml` | Works; blocks the push (exit 5), sends nothing, never prints the secret |
 | `s3://` remotes | | Planned |
 | Agent sessions (Claude Code, Codex) | | Planned |
 | Hand-off and resume on another machine | | Planned |
@@ -110,6 +110,15 @@ tidepack push                        # only what's new is sent; an interrupted p
 tidepack pull
 tidepack restore main
 ```
+
+Before anything leaves, a push scans what's new for credential shapes — API keys, private keys, passwords embedded in URLs, including inside captured agent transcripts — and blocks with exit code 5 if it finds one, sending nothing and never printing the secret (only its first four characters and length). Built-in excludes keep files such as `.env` out of snapshots entirely; the scan catches the token pasted into a normal file. A false positive can be let through for one push with `tidepack push --allow-secret 'path/glob'`, or for good in `.tidepack.toml`:
+
+```toml
+[secrets]
+allow = ["test/fixtures/**"]
+```
+
+An allowed finding is still reported, so nothing passes silently. Anything allowed through is still stored encrypted; the scan stops secrets travelling to every machine holding a key for the workspace. See [secret scan](docs/formats/secret-scan.md).
 
 Remote URLs look like `ssh://[user@]host[:port][/path]` (`/~/path` is under your home there) or `file:///abs/path` for a mounted disk. Tidepack runs your own `ssh` with `BatchMode=yes`, so `~/.ssh/config` applies and host-key checking is never turned off. Set `TIDEPACK_SSH_COMMAND` to use a different command, as you would `GIT_SSH_COMMAND`.
 

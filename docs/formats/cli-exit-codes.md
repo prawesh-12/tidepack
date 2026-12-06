@@ -41,7 +41,7 @@ Examples:
 
 `fork --json` prints `{"fork", "ref", "path", "snapshot", "reflinked", "copied", "from_store", "symlinks", "folders"}`.
 
-`push --json` prints `{"remote", "url", "ref", "snapshot", "up_to_date", "version", "snapshots", "packs_sent", "whole_packs", "objects_sent", "bytes_sent", "trees_visited"}`.
+`push --json` prints `{"remote", "url", "ref", "snapshot", "up_to_date", "version", "snapshots", "packs_sent", "whole_packs", "objects_sent", "bytes_sent", "trees_visited", "allowed_secrets"}`. A push blocked by the secret scan (exit 5) prints `{"blocked": true, "findings": [...], "allowed_secrets": [...]}` instead, each finding `{"path", "path_b64", "line", "rule", "preview", "length"}` with the secret redacted to its first four characters and its length; see [secret scan](secret-scan.md).
 
 `pull --json` prints `{"remote", "url", "ref", "snapshot", "outcome", "side_ref", "snapshots", "objects_fetched", "bytes_fetched"}`, where `outcome` is `up_to_date`, `created`, `fast_forward` or `diverged`, and `side_ref` names the ref this machine's own head was kept under when it diverged (else `null`).
 
