@@ -445,9 +445,7 @@ fn capture_sessions(env: &TestEnv, engine: &Engine, ws: &Path) -> Option<ObjectI
     let refs: Vec<&dyn tidepack_agents::SessionAdapter> =
         owned.iter().map(|a| a.as_ref()).collect();
     let store = engine.store().clone();
-    let Some(files) = tidepack_agents::capture_files(&refs, ws, &[]).unwrap() else {
-        return None;
-    };
+    let files = tidepack_agents::capture_files(&refs, ws, &[]).unwrap()?;
     let txn = store.begin_write().unwrap();
     let id = tidepack_agents::put_captured(&store, &txn, &files).unwrap();
     txn.commit(tidepack_store::CommitRequest::default())
