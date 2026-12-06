@@ -38,7 +38,7 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
             let parsed = RemoteUrl::parse(&url).map_err(|error| {
                 Hinted::error(
                     error.to_string(),
-                    "write ssh://[user@]host[:port][/path] or file:///abs/path",
+                    "write ssh://[user@]host[:port][/path], file:///abs/path or s3://bucket/prefix",
                 )
             })?;
             if let Some(remote_bin) = &remote_bin {
@@ -172,6 +172,7 @@ fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
             .filter(|value| !value.trim().is_empty()),
         remote_bin: section.remote_bin.clone(),
         local_bin: Some(std::env::current_exe().context("cannot find this tidepack binary")?),
+        crypto: Some(opened.engine.store().crypto().clone()),
     };
     let remote = connect(&url, &options)?;
     Ok(Session {

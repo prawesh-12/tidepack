@@ -32,7 +32,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Key(command) => key::run(&context, command),
         Command::Verify(args) => verify::run(&context, args),
         Command::Fork(args) => fork::run(&context, args),
-        Command::Doctor => doctor::run(&context),
+        Command::Doctor(args) => doctor::run(&context, args),
         Command::Remote(command) => sync::remote(&context, command),
         Command::Push(args) => sync::push_command(&context, args),
         Command::Pull(args) => sync::pull_command(&context, args),

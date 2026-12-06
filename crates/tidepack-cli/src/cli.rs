@@ -63,7 +63,7 @@ pub enum Command {
     /// Make a second working copy for a parallel agent, on its own ref
     Fork(ForkArgs),
     /// Check what this machine supports and how Tidepack is set up
-    Doctor,
+    Doctor(DoctorArgs),
     /// Manage the remotes this workspace syncs with
     #[command(subcommand)]
     Remote(RemoteCommand),
@@ -77,6 +77,14 @@ pub enum Command {
     Take(TakeArgs),
     /// List refs with their owners: a remote's, or this store's
     Refs(RefsArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Also check how this workspace's named s3:// remote's bucket should
+    /// be hardened (versioning and Object Lock)
+    #[arg(long, value_name = "NAME")]
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -99,7 +107,7 @@ pub struct RefsArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommand {
-    /// Add a remote: ssh://[user@]host[:port][/path] or file:///abs/path
+    /// Add a remote: ssh://[user@]host[:port][/path], file:///abs/path or s3://bucket/prefix
     Add {
         name: String,
         url: String,

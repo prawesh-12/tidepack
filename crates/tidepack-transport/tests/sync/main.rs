@@ -14,7 +14,9 @@
 
 mod in_process;
 mod messages;
+mod over_s3;
 mod over_wire;
 mod planning;
+mod s3;
 mod support;
 mod wire;

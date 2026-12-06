@@ -51,13 +51,22 @@ fn claim() -> OwnerChange {
     }
 }
 
-/// `main` as the remote stores it.
-fn remote_main(world: &World) -> RemoteRef {
+/// `main` as the remote stores it, read through the remote itself (a
+/// bucket remote has no folder side to peek into).
+async fn remote_main(world: &World) -> RemoteRef {
     let hidden = HiddenRef(tidepack_store::hidden_ref_name(
         &world.a.store().crypto().keys,
         &main_ref(),
     ));
-    world.remote_side().read_ref(&hidden).unwrap().unwrap()
+    let remote = world.remote();
+    remote.hello(world.repo_id()).await.unwrap();
+    remote
+        .list_refs()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.hidden == hidden)
+        .unwrap()
 }
 
 /// The snapshot each ref on the remote points at, by name.
@@ -118,7 +127,7 @@ async fn owner_push_renews_lease() {
     .await
     .unwrap();
     assert_eq!(claimed.state.fence, 1);
-    let before = remote_main(&world);
+    let before = remote_main(&world).await;
     assert_eq!(before.owner.as_deref(), Some(world.a.machine().id.as_str()));
 
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -126,7 +135,7 @@ async fn owner_push_renews_lease() {
     let second = snap(&world.a, &world.ws);
     let report = push_ref(&world, &world.a, &main_ref()).await.unwrap();
     assert_eq!(report.snapshot, Some(second));
-    let after = remote_main(&world);
+    let after = remote_main(&world).await;
     assert_eq!((&after.owner, after.fence), (&before.owner, 1));
     assert!(
         after.lease_expires_ms > before.lease_expires_ms,
@@ -248,7 +257,7 @@ async fn local_snap_rules() {
     assert_eq!(head(&world.a, &main), Some(first));
     assert_eq!(first_parent(&world.a, kept), Some(first));
     // The snapshot stayed off main, so main has nothing to push.
-    let remote_before = remote_main(&world);
+    let remote_before = remote_main(&world).await;
     assert!(matches!(
         push_ref(&world, &world.a, &main).await,
         Ok(PushReport {
@@ -256,7 +265,7 @@ async fn local_snap_rules() {
             ..
         })
     ));
-    assert_eq!(remote_main(&world), remote_before);
+    assert_eq!(remote_main(&world).await, remote_before);
 
     // local_snap_as_owner_moves_ref: after taking it back, snapshots
     // move main again, and the side ref is no longer active.
@@ -317,7 +326,7 @@ async fn take_table() {
                 (name.as_str(), owner_name.as_deref()),
                 ("main", Some("laptop"))
             );
-            assert_eq!(until_ms, remote_main(&world).lease_expires_ms);
+            assert_eq!(until_ms, remote_main(&world).await.lease_expires_ms);
         }
         other => panic!("expected owned elsewhere, got {other:?}"),
     }
@@ -332,7 +341,7 @@ async fn take_table() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let expired = owner(&world, &world.a, claim(), false).await.unwrap();
     assert_eq!(expired.previous_owner_name.as_deref(), Some("desk"));
-    assert_eq!(remote_main(&world).fence, 4);
+    assert_eq!(remote_main(&world).await.fence, 4);
 }
 
 /// One thing that happened to the remote's `main`, at the version the

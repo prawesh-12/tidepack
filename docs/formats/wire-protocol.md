@@ -115,7 +115,7 @@ frame := header_len u32 LE | header (UTF-8 JSON object) | body_len u64 LE | body
 | `file:///abs/path` | A store root on this machine. `serve` runs as a child process of this tidepack. |
 | `ssh://[user@]host[:port]` | The remote machine's default store root, so a push lands in that machine's own store. |
 | `ssh://[user@]host[:port]/abs/path`, `…/~/path` | A store root on the remote; `/~/` is the remote user's home. |
-| `s3://bucket/prefix` | Object storage (not in this build yet). |
+| `s3://bucket/prefix` | An S3-compatible bucket and prefix; no server runs anywhere — see [S3 bucket layout](s3-layout.md). |
 
 scp syntax (`host:path`) is refused as ambiguous; the error shows the `ssh://` spelling. A user name and host may only use `a-z A-Z 0-9 . _ -` (an IPv6 address goes in brackets), and neither may start with `-`, so nothing in a URL can reach `ssh` as an option. A URL is stored, and its refs remembered, in its normal form (default port 22 dropped, no trailing `/`).
 

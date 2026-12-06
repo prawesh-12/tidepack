@@ -43,6 +43,10 @@ pub enum Transport {
     /// `serve` on a thread, spoken to through a pipe pair by
     /// `StreamRemote`: every frame crosses a real byte stream.
     Wire,
+    /// `S3Remote` over an in-memory object store, with conditional
+    /// writes. No server process: the client-side remote runs in this
+    /// process with the repository keys, as it does for a real bucket.
+    S3,
 }
 
 /// A repository on machine A, a remote folder, and room for more machines.
@@ -52,6 +56,8 @@ pub struct World {
     pub a: Engine,
     pub ws: PathBuf,
     pub transport: Transport,
+    /// The one in-memory bucket every S3 session in this world shares.
+    s3_store: Arc<object_store::DynObjectStore>,
 }
 
 impl World {
@@ -85,7 +91,17 @@ impl World {
             a,
             ws,
             transport,
+            s3_store: Arc::new(object_store::memory::InMemory::new()),
         }
+    }
+
+    /// A fresh S3 session over this world's bucket (S3 transport only).
+    pub fn s3(&self) -> Arc<tidepack_transport::S3Remote> {
+        Arc::new(tidepack_transport::S3Remote::from_store(
+            self.s3_store.clone(),
+            "",
+            Some(self.a.store().crypto().clone()),
+        ))
     }
 
     pub fn identities(&self) -> Vec<Box<dyn age::Identity>> {
@@ -116,6 +132,7 @@ impl World {
                 read_only: false,
                 machine_id: Some("remote-machine".to_owned()),
             })),
+            Transport::S3 => self.s3(),
         }
     }
 

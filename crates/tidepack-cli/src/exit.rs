@@ -151,7 +151,8 @@ fn sync_hint(error: &SyncError) -> Option<String> {
         }
         SyncError::NoLocalRef { .. } => "take a snapshot first with `tidepack snap`".to_owned(),
         SyncError::BadUrl(_) => {
-            "write ssh://[user@]host[:port][/path] or file:///abs/path".to_owned()
+            "write ssh://[user@]host[:port][/path], file:///abs/path or s3://bucket/prefix"
+                .to_owned()
         }
         SyncError::Remote { code, .. } => match code {
             ErrorCode::RepoMismatch => {

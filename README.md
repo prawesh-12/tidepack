@@ -13,7 +13,7 @@ tidepack restore @                    # put everything back (the current state i
 tidepack push devbox                  # send the snapshots to another machine
 ```
 
-> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://` and `file://`, and ownership between machines work and are tested. S3, agent session capture, hand-off, hooks and garbage collection are still being built (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
+> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, and ownership between machines work and are tested. Agent session capture, hand-off, hooks and garbage collection are still being built (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
 
 ## What Tidepack promises
 
@@ -44,7 +44,7 @@ What it doesn't do:
 | Remotes | `remote add/list/remove`, `push`, `pull`, `serve --stdio` over `ssh://` and `file://` | Works; interrupted pushes resume |
 | Ownership between machines | `take`, `refs`; fencing, leases and side refs | Works; a stale machine can't overwrite the owner's work |
 | Secret scan before a push | `push --allow-secret <glob>`, `[secrets] allow` in `.tidepack.toml` | Works; blocks the push (exit 5), sends nothing, never prints the secret |
-| `s3://` remotes | | Planned |
+| `s3://` remotes | `remote add`, `push`, `pull`, `doctor --remote` over AWS S3, R2 or MinIO | Works; conditional writes, HTTPS only, no server to run |
 | Agent sessions (Claude Code, Codex) | | Planned |
 | Hand-off and resume on another machine | | Planned |
 | Automatic snapshots from agent hooks | | Planned |
@@ -120,7 +120,7 @@ allow = ["test/fixtures/**"]
 
 An allowed finding is still reported, so nothing passes silently. Anything allowed through is still stored encrypted; the scan stops secrets travelling to every machine holding a key for the workspace. See [secret scan](docs/formats/secret-scan.md).
 
-Remote URLs look like `ssh://[user@]host[:port][/path]` (`/~/path` is under your home there) or `file:///abs/path` for a mounted disk. Tidepack runs your own `ssh` with `BatchMode=yes`, so `~/.ssh/config` applies and host-key checking is never turned off. Set `TIDEPACK_SSH_COMMAND` to use a different command, as you would `GIT_SSH_COMMAND`.
+Remote URLs look like `ssh://[user@]host[:port][/path]` (`/~/path` is under your home there), `file:///abs/path` for a mounted disk, or `s3://bucket/prefix` for a bucket (AWS S3, Cloudflare R2, MinIO). A bucket remote runs no Tidepack server anywhere: ref updates are conditional writes, so two machines pushing at once can't overwrite each other. Credentials come from the usual `AWS_*` environment, never from `.tidepack.toml`; plain-HTTP endpoints are refused except loopback test servers with `TIDEPACK_ALLOW_HTTP=1`. Harden the bucket with versioning and Object Lock — `tidepack doctor --remote <name>` prints the checks — and see [bucket layout](docs/formats/s3-layout.md) and [remotes](docs/guides/remotes.md). Tidepack runs your own `ssh` with `BatchMode=yes`, so `~/.ssh/config` applies and host-key checking is never turned off. Set `TIDEPACK_SSH_COMMAND` to use a different command, as you would `GIT_SSH_COMMAND`.
 
 If both machines made snapshots since they last synced, `pull` keeps this machine's line on a side ref such as `main@laptop-1` and moves `main` to the remote's. Nothing is lost.
 

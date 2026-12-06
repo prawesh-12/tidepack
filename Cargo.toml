@@ -58,6 +58,8 @@ toml = "1.2"
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
 regex = "1"
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+futures = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

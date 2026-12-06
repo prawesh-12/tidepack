@@ -39,7 +39,9 @@ pub use pack::{
     UploadPack, check_pack_structure, open_remote_footer, open_verified, verify_pack_file,
 };
 pub use rebuild::{RebuildReport, RefsSource, rebuild_index};
-pub use refs::{Ownership, RefState, hidden_ref_name, open_ref_record, seal_ref_record};
+pub use refs::{
+    Ownership, RefState, hidden_ref_name, open_ref_record, open_ref_record_body, seal_ref_record,
+};
 pub use remotes::{IndexedPack, SeenRef};
 pub use storage::{
     CasOutcome, CasRequest, HiddenRef, KeyFile, Lease, OwnerChange, PackInfo, RemoteRef,

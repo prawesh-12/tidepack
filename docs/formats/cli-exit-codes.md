@@ -53,4 +53,4 @@ A push that is fenced off (the ref was handed off since this machine last held i
 
 `remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.
 
-`doctor --json` prints `{"checks": [{"name", "status", "detail", "hint"}]}`, where `status` is `ok`, `warn` or `fail`, `hint` may be `null`, and the names, in order, are: `version`, `store_space`, `filesystems`, `reflink`, `case_sensitivity`, `identity_file`, `store_permissions`, `key_wrapping`, `core_dumps`, `remotes`, `remote_gc`, `ssh`, `claude_code`, `codex`, `hooks`, `inotify`. `doctor` exits 1 when any check fails.
+`doctor --json` prints `{"checks": [{"name", "status", "detail", "hint"}]}`, where `status` is `ok`, `warn` or `fail`, `hint` may be `null`, and the names, in order, are: `version`, `store_space`, `filesystems`, `reflink`, `case_sensitivity`, `identity_file`, `store_permissions`, `key_wrapping`, `core_dumps`, `remotes`, `remote_gc`, (with `doctor --remote <name>` on an `s3://` remote: `bucket_hardening` with the two `aws s3api` commands to check versioning and Object Lock), `ssh`, `claude_code`, `codex`, `hooks`, `inotify`. `doctor` exits 1 when any check fails.

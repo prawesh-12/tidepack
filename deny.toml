@@ -2,7 +2,16 @@
 # age 0.13 pulls i18n-embed, which uses basic-toml to parse its Fluent
 # configuration at build time. basic-toml is unmaintained (RUSTSEC-2026-0374)
 # and has no safe upgrade; it never parses repository data or network input.
-ignore = ["RUSTSEC-2026-0374"]
+#
+# object_store timestamps its object metadata with chrono (and humantime
+# wraps chrono upstream). Both are unmaintained with no safe upgrade
+# (RUSTSEC-2026-0543, RUSTSEC-2026-0542); the timestamps are only read
+# back and compared, never used to parse untrusted text.
+ignore = [
+    "RUSTSEC-2026-0374",
+    "RUSTSEC-2026-0542",
+    "RUSTSEC-2026-0543",
+]
 
 [graph]
 targets = []
@@ -19,6 +28,9 @@ allow = [
     "Zlib",
     "CC0-1.0",
     "MPL-2.0",
+    # Mozilla's root certificate list (webpki-root-certs, via reqwest's
+    # TLS roots): a permissive data licence, not copyleft.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
 unused-allowed-license = "allow"

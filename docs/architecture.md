@@ -183,7 +183,7 @@ sequenceDiagram
 - Pull fetches only what the local store lacks and verifies everything downloaded before it's stored, all in one write transaction. If the local ref has snapshots the remote doesn't, its head is kept under a side ref (`main@laptop-1`) before the ref moves; nothing local is discarded.
 - A machine's own store can serve as a remote. Packs it receives are indexed the next time it opens the store with its key.
 - Every ref read from a remote is checked against its sealed record and against the newest version this machine has seen, so a rolled-back or edited ref is refused ([ADR 0011](adr/0011-refs-cas-ownership-fencing.md)).
-- Over SSH, `tidepack serve --stdio` runs on the other machine, the way git does, and never loads a key; S3 uses HTTPS and conditional writes for refs ([ADR 0012](adr/0012-transports-ssh-stdio-and-s3.md)). What storage can and can't see is listed in [security](security.md).
+- Over SSH, `tidepack serve --stdio` runs on the other machine, the way git does, and never loads a key; S3 uses HTTPS and conditional writes for refs ([ADR 0012](adr/0012-transports-ssh-stdio-and-s3.md)). On S3 there is no server to enforce the ref rules, so the client-side remote runs them in the Tidepack process (which already holds the keys) and the conditional write makes that check atomic ([ADR 0019](adr/0019-s3-ref-rules-run-in-the-client.md)); a pack counts as present only once its `.idx` index object exists ([S3 layout](formats/s3-layout.md)). What storage can and can't see is listed in [security](security.md).
 
 ## Two machines, one workspace
 

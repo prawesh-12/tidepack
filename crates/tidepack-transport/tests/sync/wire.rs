@@ -453,6 +453,7 @@ fn ssh_command_table() {
             ssh_command: ssh_command.map(str::to_owned),
             remote_bin: remote_bin.map(str::to_owned),
             local_bin: None,
+            crypto: None,
         };
         let argv: Vec<String> = ssh_argv(&parsed, &options)
             .unwrap()

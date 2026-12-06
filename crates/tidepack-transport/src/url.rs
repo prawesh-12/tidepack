@@ -224,6 +224,10 @@ pub struct ConnectOptions {
     pub remote_bin: Option<String>,
     /// This tidepack binary, for `file://` (its `serve` runs as a child).
     pub local_bin: Option<PathBuf>,
+    /// The repository keys, for `s3://`: with no server process to enforce
+    /// the ref rules, the client-side remote opens sealed ref records with
+    /// them. The bucket never sees them.
+    pub crypto: Option<std::sync::Arc<tidepack_store::RepoCrypto>>,
 }
 
 /// The program and arguments that start `serve` for an `ssh://` URL.
@@ -324,8 +328,9 @@ pub fn connect(url: &RemoteUrl, options: &ConnectOptions) -> Result<Arc<dyn Remo
                 Peer::Ssh,
             )?))
         }
-        RemoteUrl::S3 { .. } => Err(SyncError::BadUrl(
-            "s3:// remotes are not supported by this build yet".to_owned(),
-        )),
+        RemoteUrl::S3 { .. } => Ok(Arc::new(crate::s3::S3Remote::from_url(
+            url,
+            options.crypto.clone(),
+        )?)),
     }
 }

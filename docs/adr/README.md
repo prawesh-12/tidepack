@@ -31,3 +31,4 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0016](0016-remotes-are-untrusted-storage.md) | Every remote is untrusted storage | Accepted |
 | [0017](0017-release-supply-chain.md) | Release supply-chain security | Accepted |
 | [0018](0018-crash-testing-failpoints-and-lazyfs.md) | Crash testing: crash points, a kill loop and LazyFS | Accepted |
+| [0019](0019-s3-ref-rules-run-in-the-client.md) | On S3, the ref rules run in the client process | Accepted |

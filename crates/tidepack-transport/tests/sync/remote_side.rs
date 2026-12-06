@@ -10,7 +10,7 @@ use tidepack_store::{
 use tidepack_transport::proto::ErrorCode;
 use tidepack_transport::{Remote, SyncError, push};
 
-use crate::support::{Recorder, World, main_ref, snap, target, write};
+use crate::support::{Recorder, Transport, World, main_ref, snap, target, write};
 
 /// A real pack from a store, to upload as is or damaged.
 fn some_pack(world: &World) -> Vec<u8> {
@@ -107,13 +107,15 @@ async fn put_pack_checks() {
             vec![false],
             "{name}"
         );
-        let tmp = fs::read_dir(world.remote_dirs().tmp()).unwrap().count();
-        assert_eq!(tmp, 0, "{name}: upload left in tmp/");
+        if world.transport != Transport::S3 {
+            let tmp = fs::read_dir(world.remote_dirs().tmp()).unwrap().count();
+            assert_eq!(tmp, 0, "{name}: upload left in tmp/");
+        }
     }
     assert_eq!(remote.list_packs(None).await.unwrap().packs.len(), 1);
 }
 
-fn sealed(world: &World, version: u64, fence: u64) -> Vec<u8> {
+fn sealed(world: &World, version: u64, fence: u64, owner: Option<&str>, lease_ms: u64) -> Vec<u8> {
     seal_ref_record(
         world.a.store().crypto(),
         &RefState {
@@ -121,9 +123,9 @@ fn sealed(world: &World, version: u64, fence: u64) -> Vec<u8> {
             snapshot: tidepack_core::ObjectId::from_bytes([version as u8; 32]),
             version,
             fence,
-            owner: None,
+            owner: owner.map(str::to_owned),
             owner_name: None,
-            lease_ms: DEFAULT_LEASE_MS,
+            lease_ms,
         },
     )
     .unwrap()
@@ -188,6 +190,8 @@ async fn cas_table() {
         ("lease of 0",               B, Some(8),  5, 5, renew(0),                   false, Expect::Limit),
         ("lease over 90 days",       B, Some(8),  5, 5, renew(91 * 24 * 60 * MINUTE), false, Expect::Limit),
     ];
+    let mut current_owner: Option<String> = None;
+    let mut current_lease = DEFAULT_LEASE_MS;
     for (name, machine, expect_version, fence, sealed_fence, owner_change, force, expected) in rows
     {
         if name == "3 claim after expiry" {
@@ -199,12 +203,31 @@ async fn cas_table() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
+        // Seal the state a real client would: the owner this request
+        // leaves in place (a bucket remote reads the owner back out of
+        // the sealed record, where a folder remote keeps it in a row).
+        let sealed_owner: Option<&str> = match owner_change {
+            Some(OwnerChange::Claim { .. } | OwnerChange::Renew { .. }) => Some(machine),
+            Some(OwnerChange::Release) => None,
+            None => current_owner.as_deref(),
+        };
+        let sealed_lease = match owner_change {
+            Some(OwnerChange::Claim { lease_ms } | OwnerChange::Renew { lease_ms }) => lease_ms,
+            Some(OwnerChange::Release) => DEFAULT_LEASE_MS,
+            None => current_lease,
+        };
         let request = CasRequest {
             hidden,
             expect_version,
             machine: machine.to_owned(),
             fence,
-            new_sealed: sealed(&world, expect_version.map_or(1, |v| v + 1), sealed_fence),
+            new_sealed: sealed(
+                &world,
+                expect_version.map_or(1, |v| v + 1),
+                sealed_fence,
+                sealed_owner,
+                sealed_lease,
+            ),
             expect_new_fence: sealed_fence,
             owner_change,
             force,
@@ -219,6 +242,8 @@ async fn cas_table() {
                     fence: f,
                 }),
             ) => {
+                current_owner = owner.map(str::to_owned);
+                current_lease = sealed_lease;
                 assert_eq!((v, f), (version, fence), "{name}");
                 let row = after.unwrap();
                 assert_eq!((row.version, row.fence), (version, fence), "{name}");
@@ -230,11 +255,25 @@ async fn cas_table() {
                         assert!(expires >= started + lease_ms, "{name}: {expires}");
                     }
                     Some(OwnerChange::Release) => assert_eq!(row.lease_expires_ms, None, "{name}"),
-                    None => assert_eq!(
-                        row.lease_expires_ms,
-                        before.and_then(|before| before.lease_expires_ms),
-                        "{name}"
-                    ),
+                    None => {
+                        if world.transport == Transport::S3 {
+                            // The expiry is recomputed from the new
+                            // object's last-modified time; it can only move
+                            // forward, and the lease inside the record is
+                            // the one the request carried over.
+                            assert!(
+                                row.lease_expires_ms
+                                    >= before.and_then(|before| before.lease_expires_ms),
+                                "{name}"
+                            );
+                        } else {
+                            assert_eq!(
+                                row.lease_expires_ms,
+                                before.and_then(|before| before.lease_expires_ms),
+                                "{name}"
+                            );
+                        }
+                    }
                 }
             }
             (Expect::Conflict, Ok(CasOutcome::Conflict { current })) => {
@@ -281,7 +320,7 @@ async fn cas_ref_conflict() {
         &world.a.store().crypto().keys,
         &main,
     ));
-    let other = sealed(&world, 2, 0);
+    let other = sealed(&world, 2, 0, None, DEFAULT_LEASE_MS);
     recorder.race_next_cas(CasRequest {
         hidden,
         expect_version: Some(1),
@@ -301,6 +340,8 @@ async fn cas_ref_conflict() {
     .await
     .unwrap_err();
     assert!(matches!(error, SyncError::Conflict { .. }), "{error:?}");
-    let remote_ref = world.remote_side().read_ref(&hidden).unwrap().unwrap();
+    let fresh = world.remote();
+    fresh.hello(world.repo_id()).await.unwrap();
+    let remote_ref = fresh.read_ref(&hidden).await.unwrap().unwrap();
     assert_eq!((remote_ref.version, remote_ref.sealed), (2, other));
 }

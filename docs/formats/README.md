@@ -12,7 +12,7 @@ Exact, versioned specifications of everything another program or another Tidepac
 | `restore.md` | What restore may touch, its order of operations, temp names, diff letters | [Written](restore.md) |
 | `verify.md` | What `verify` checks and reports, rebuilding the index from packs, crash points | [Written](verify.md) |
 | `wire-protocol.md` | What a remote stores, sync messages, frames and limits, `serve`, remote URLs and the SSH command, remote-side rules, client checks, push, pull, side ref names | [Written](wire-protocol.md) |
-| `s3-layout.md` | Bucket layout: packs, `.idx` files, refs, leases | Not written yet |
+| `s3-layout.md` | Bucket layout: packs, `.idx` files, refs, leases, range reads, endpoint rules | [Written](s3-layout.md) |
 | `cli-exit-codes.md` | Exit codes and machine-readable output | [Written](cli-exit-codes.md) |
 | `workspace-config.md` | `.tidepack.toml`, `machine.toml`, keys accepted as arguments | [Written](workspace-config.md) |
 | `secret-scan.md` | Rules, what gets scanned, the allow list, redacted output | [Written](secret-scan.md) |
