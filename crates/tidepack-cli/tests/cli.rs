@@ -122,6 +122,41 @@ fn shell_init_defines_tp_only_if_free() {
     assert!(!after.contains("tidepack"), "PATH tp shadowed: {after}");
 }
 
+/// WHEN retention has forgotten snapshots THE SYSTEM SHALL resolve
+/// `@-1` to the nearest kept ancestor, skipping the forgotten ones.
+#[test]
+fn selector_after_forget() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let config_path = ws.join(".tidepack.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    if !config.contains("[retention]") {
+        fs::write(
+            &config_path,
+            format!("{config}\n[retention]\nkeep_last = 2\nkeep_hourly = 0\nkeep_daily = 0\n"),
+        )
+        .unwrap();
+    }
+    let mut ids = Vec::new();
+    for version in 1..=4 {
+        fs::write(
+            ws.join("src/main.rs"),
+            format!("fn main() {{ {version} }}\n"),
+        )
+        .unwrap();
+        let snap = json(&env, &ws, &["snap", "-m", &format!("v{version}")]);
+        ids.push(snap["snapshot"].as_str().unwrap().to_owned());
+    }
+    ok(&env, &ws, &["gc"]);
+    let back_one = json(&env, &ws, &["show", "@-1"]);
+    assert_eq!(
+        back_one["id"], ids[2],
+        "@-1 must land on the newest kept ancestor"
+    );
+    let beyond = run(&env, &ws, &["show", "@-2"]);
+    assert_eq!(beyond.status.code(), Some(1), "{}", text(&beyond.stderr));
+}
+
 /// WHEN a side ref is deleted THE SYSTEM SHALL remove it locally and
 /// its unique snapshots shall become gc-forgettable; the ref this
 /// workspace is on cannot be deleted.
@@ -202,6 +237,34 @@ fn discovers_from_subfolder() {
     let outside = run(&env, env.root(), &["snap"]);
     assert_eq!(outside.status.code(), Some(1));
     assert!(text(&outside.stderr).contains("not a Tidepack workspace"));
+}
+
+/// WHEN the scan cannot capture a path (special file, unreadable
+/// folder) THE SYSTEM SHALL say so instead of silently omitting it.
+#[test]
+fn snap_warns_about_uncaptured_paths() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let status = std::process::Command::new("mkfifo")
+        .arg(ws.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let locked = ws.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("secret.txt"), b"x\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = run(&env, &ws, &["snap", "-m", "with holes"]);
+    // Restore access whatever the snap did, so cleanup cannot fail.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("pipe"), "fifo not reported: {stderr}");
+    assert!(
+        stderr.contains("locked"),
+        "unreadable dir not reported: {stderr}"
+    );
+    assert!(stderr.contains("warning:"), "{stderr}");
 }
 
 #[test]

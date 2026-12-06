@@ -92,7 +92,9 @@ fn schema_v1_pinned() {
 
 #[test]
 fn store_modes_are_private() {
-    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0));
+    // umask is process-global: save and restore it so sibling tests
+    // under plain `cargo test` (shared process) are not poisoned.
+    let previous_umask = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0));
     let env = TestEnv::new();
     let (store, _) = new_store(&env);
     let root = store.dirs().root().to_path_buf();
@@ -149,6 +151,7 @@ fn store_modes_are_private() {
         matches!(&result, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
         "{result:?}"
     );
+    rustix::process::umask(previous_umask);
 }
 
 #[test]

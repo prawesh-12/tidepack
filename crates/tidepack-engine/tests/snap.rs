@@ -18,6 +18,15 @@ use tidepack_scan::ScanRules;
 use tidepack_store::{InitParams, Store};
 use tidepack_testkit::TestEnv;
 
+/// The entry at `path` under `root`, via the public tree walk.
+fn entry_at(engine: &Engine, root: ObjectId, path: &[u8]) -> Option<Entry> {
+    engine.walk_tree(root).find_map(|item| {
+        item.ok()
+            .filter(|(found, _)| found == path)
+            .map(|(_, entry)| entry)
+    })
+}
+
 fn engine(env: &TestEnv) -> Engine {
     let identity = age::pq::Identity::generate();
     let store = Store::init(
@@ -185,7 +194,7 @@ fn empty_folders_kept() {
             .unwrap(),
     );
     let root = engine.store().get_snapshot(&id).unwrap().root;
-    let Some(Entry::Dir { tree, .. }) = engine.tree_at(root, b"logs/archive").unwrap() else {
+    let Some(Entry::Dir { tree, .. }) = entry_at(&engine, root, b"logs/archive") else {
         panic!("empty folder missing");
     };
     assert!(engine.store().get_tree(&tree).unwrap().is_empty());
@@ -401,7 +410,7 @@ fn walk_tree_order_is_bytes() {
 }
 
 #[test]
-fn tree_at_finds_nested() {
+fn walk_tree_lookup_by_path() {
     let env = TestEnv::new();
     let engine = engine(&env);
     let ws = env.workspace("w");
@@ -414,22 +423,19 @@ fn tree_at_finds_nested() {
     );
     let root = engine.store().get_snapshot(&id).unwrap().root;
     assert!(matches!(
-        engine.tree_at(root, b"a/b/c.txt").unwrap(),
+        entry_at(&engine, root, b"a/b/c.txt"),
         Some(Entry::File { size: 4, .. })
     ));
     assert!(matches!(
-        engine.tree_at(root, b"a/b/link").unwrap(),
+        entry_at(&engine, root, b"a/b/link"),
         Some(Entry::Symlink { target, .. }) if target == b"c.txt"
     ));
     assert!(matches!(
-        engine.tree_at(root, b"a/b").unwrap(),
+        entry_at(&engine, root, b"a/b"),
         Some(Entry::Dir { .. })
     ));
-    assert_eq!(engine.tree_at(root, b"a/missing").unwrap(), None);
-    assert_eq!(
-        engine.tree_at(root, b"a/b/c.txt/under-a-file").unwrap(),
-        None
-    );
+    assert_eq!(entry_at(&engine, root, b"a/missing"), None);
+    assert_eq!(entry_at(&engine, root, b"a/b/c.txt/under-a-file"), None);
 }
 
 /// Capture the test environment's Claude sessions into the store and
@@ -485,10 +491,7 @@ fn snap_captures_sessions() {
         paths.contains(&"claude/sid-1.jsonl".to_owned()),
         "{paths:?}"
     );
-    let manifest_entry = engine
-        .tree_at(sessions, b"manifest.json")
-        .unwrap()
-        .expect("manifest in tree");
+    let manifest_entry = entry_at(&engine, sessions, b"manifest.json").expect("manifest in tree");
     let Entry::File { chunks, .. } = manifest_entry else {
         panic!("manifest is a file");
     };

@@ -419,8 +419,14 @@ impl Remote for Recorder {
             Vec::new(),
         );
         let page = self.inner.list_packs(after).await?;
-        // The reply rows must survive the wire shape.
-        let _ = page.packs.iter().map(pack_row).count();
+        // The reply rows must survive the wire shape: each row the
+        // client would decode must say the same pack, size and kind.
+        for info in &page.packs {
+            let (id, size, is_tree) = pack_row(info);
+            assert_eq!(id, info.id.to_string());
+            assert_eq!(size, info.size);
+            assert_eq!(is_tree, info.is_tree);
+        }
         Ok(page)
     }
 

@@ -178,27 +178,4 @@ impl Engine {
             },
         }
     }
-
-    /// The entry at `path` (`/`-separated) under `root`, if any.
-    pub fn tree_at(&self, root: ObjectId, path: &[u8]) -> Result<Option<Entry>> {
-        let mut tree = self.store.get_tree(&root)?;
-        let mut parts = path.split(|byte| *byte == b'/').peekable();
-        while let Some(name) = parts.next() {
-            let Ok(index) = tree
-                .entries()
-                .binary_search_by(|entry| entry.name().cmp(name))
-            else {
-                return Ok(None);
-            };
-            let entry = tree.entries()[index].clone();
-            if parts.peek().is_none() {
-                return Ok(Some(entry));
-            }
-            match entry {
-                Entry::Dir { tree: child, .. } => tree = self.store.get_tree(&child)?,
-                _ => return Ok(None),
-            }
-        }
-        Ok(None)
-    }
 }

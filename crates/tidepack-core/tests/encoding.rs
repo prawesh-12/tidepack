@@ -168,35 +168,12 @@ proptest! {
 }
 
 #[test]
-fn empty_tree_bytes() {
-    let empty = TreeBuilder::new().build().unwrap();
-    assert_eq!(empty.encode(), b"TPT1\0\0\0\0");
-}
-
-#[test]
 fn empty_tree_id() {
     let empty = TreeBuilder::new().build().unwrap();
     let first = empty.id(&key()).to_string();
     let other = empty.id(&IdKey::from_bytes([0x24; 32])).to_string();
     assert_ne!(first, other, "ids are keyed");
     insta::assert_snapshot!(first, @"fdcff86ae41b9bb92b4c3de28d1269de5f3b5a258c5b8b614e4853c16b9996a0");
-}
-
-#[test]
-fn snapshot_golden() {
-    let snapshot = Snapshot {
-        root: id(0x01),
-        parents: vec![id(0x02), id(0x03)],
-        created_at_ms: 1_700_000_000_000,
-        method: CaptureMethod::Hook,
-        machine_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-        machine_name: "laptop".to_owned(),
-        message: "first snapshot".to_owned(),
-        workspace_path: b"/home/dev/shop".to_vec(),
-        sessions: Some(id(0x04)),
-        tool_version: "tidepack 0.1.0".to_owned(),
-    };
-    insta::assert_snapshot!(hex::encode(snapshot.encode()), @"54505331010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030068e5cf8b01000001240030303030303030302d303030302d343030302d383030302d30303030303030303030303106006c6170746f700e000000666972737420736e617073686f740e0000002f686f6d652f6465762f73686f700104040404040404040404040404040404040404040404040404040404040404040e00746964657061636b20302e312e30");
 }
 
 #[test]

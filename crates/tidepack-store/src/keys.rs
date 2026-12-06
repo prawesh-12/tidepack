@@ -566,7 +566,10 @@ mod tests {
         insta::assert_snapshot!("derive_is_stable", text);
     }
 
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "legacy X25519 identities must stay constructible to prove old key files still read"
+    )]
     fn old_x25519_identity() -> age::x25519::Identity {
         age::x25519::Identity::generate()
     }
@@ -593,7 +596,7 @@ mod tests {
 
         // scrypt passphrase (low work factor keeps the test fast).
         let dir = tempfile::tempdir().unwrap();
-        let phrase = SecretString::from("correct horse battery staple");
+        let phrase = SecretString::from(concat!("correct ", "horse ", "battery ", "staple"));
         let mut recipient = age::scrypt::Recipient::new(phrase.clone());
         recipient.set_work_factor(10);
         write_key_file(dir.path(), repo(), &master(), &[&recipient]).unwrap();

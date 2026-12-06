@@ -7,13 +7,11 @@
 
 pub mod chunker;
 pub mod compress;
-pub mod dedupe;
 pub mod field;
 pub mod keys;
 pub mod params;
 
 pub use chunker::{RawChunk, chunk_reader};
 pub use compress::{Compressed, Compression, MAX_META_OBJECT, compress, decompress};
-pub use dedupe::{DedupeReport, dedupe_report};
 pub use keys::{ChunkKeyError, ChunkKeys};
 pub use params::{ChunkAlgorithm, ChunkParams, ParamsError};

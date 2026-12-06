@@ -42,6 +42,12 @@ jobs:
           tool: zizmor
       - name: zizmor (workflow security audit)
         run: zizmor .github/
+      - name: release binary excludes test seams
+        run: |
+          if cargo tree -p tidepack-cli -e features --edges normal | grep -qE 'feature "(testkit|failpoints)"'; then
+            echo "testkit/failpoints features leak into the release binary graph"
+            exit 1
+          fi
 
   test:
     name: Test (${{ matrix.os }})

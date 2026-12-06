@@ -196,7 +196,15 @@ fn short_read_never_renamed() {
     let (target, _) = snap(&engine, &ws);
     write(&ws, "a.txt", b"a local edit");
 
-    let Some(Entry::File { chunks, .. }) = engine.tree_at(target, b"a.txt").unwrap() else {
+    let a_txt = engine
+        .walk_tree(target)
+        .find_map(|item| {
+            item.ok()
+                .filter(|(path, _)| path == b"a.txt")
+                .map(|(_, entry)| entry)
+        })
+        .expect("a.txt in tree");
+    let Some(Entry::File { chunks, .. }) = Some(a_txt) else {
         panic!("a.txt missing from the snapshot");
     };
     let location = engine.store().db().lookup(&chunks[0]).unwrap().unwrap();
