@@ -53,6 +53,8 @@ Examples:
 
 `resume --json` prints `{"workspace", "repository", "ref", "snapshot", "folder", "commands", "sessions_written", "warnings"}`, where `folder` is a path object, `commands` holds one shell line per agent with a known-format session (for example `claude --resume <id>`), and `sessions_written` lists the session-tree paths placed. With `--launch`, the process is replaced by the first command after printing, so no JSON follows it.
 
+`hooks install --json` prints `{"agent", "file", "scope", "installed": true, "changed"}`; `hooks uninstall --json` the same with `"installed": false`; `hooks status --json` prints `{"targets": [{"agent", "scope", "file", "state"}]}` with `state` one of `installed`, `not installed`, `file unreadable`. `snap --hook` never prints JSON and never prints on stdout at all: it writes one line to `$TIDEPACK_STATE_DIR/hook.log` and always exits 0 (see [automatic snapshots](../guides/agent-hooks.md)).
+
 A push that is fenced off (the ref was handed off since this machine last held it) exits 3; its error names the side ref the snapshot was kept under, if one was needed.
 
 `remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.

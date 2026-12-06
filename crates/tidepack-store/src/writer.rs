@@ -34,12 +34,15 @@ const LOOKUP_EVERY: usize = 256;
 pub struct WriteOptions {
     /// Seal a pack when the next entry would take it past this many bytes.
     pub pack_target: u64,
+    /// How long to wait for the store lock before giving up.
+    pub lock_timeout: std::time::Duration,
 }
 
 impl Default for WriteOptions {
     fn default() -> Self {
         Self {
             pack_target: PACK_TARGET,
+            lock_timeout: crate::lock::LOCK_TIMEOUT,
         }
     }
 }

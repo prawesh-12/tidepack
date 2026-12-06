@@ -27,7 +27,7 @@ rustix = { version = "1.1", features = ["process", "fs"] }
 getrandom = "0.3"
 data-encoding = "2.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 zstd = "0.14"
 hex = "0.4"
 thiserror = "2.0"

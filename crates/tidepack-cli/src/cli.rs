@@ -82,6 +82,31 @@ pub enum Command {
     /// Pull a handed-off workspace, claim it, restore it, and place its
     /// agent sessions so the conversation can continue
     Resume(ResumeArgs),
+    /// Install, remove, or inspect the automatic snapshot hooks
+    #[command(subcommand)]
+    Hooks(HooksCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksCommand {
+    /// Snapshot at the end of every agent turn, via the agent's hooks
+    Install(HookAgentArgs),
+    /// Remove Tidepack's hook handlers, leaving everything else as it was
+    Uninstall(HookAgentArgs),
+    /// Show, per agent and settings file, whether the hook is installed
+    Status,
+}
+
+#[derive(Debug, Args)]
+pub struct HookAgentArgs {
+    /// The agent: claude or codex
+    pub agent: String,
+    /// Claude: use the shared project settings file instead of the local one
+    #[arg(long)]
+    pub shared: bool,
+    /// Use the agent's user settings file instead of the workspace one
+    #[arg(long)]
+    pub user: bool,
 }
 
 #[derive(Debug, Args)]
@@ -232,6 +257,10 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct SnapArgs {
+    /// Agent hook mode: read the hook's JSON on stdin and snapshot
+    /// silently, always exiting 0 (the agent named, claude or codex)
+    #[arg(long, value_name = "AGENT")]
+    pub hook: Option<String>,
     /// Message to record with the snapshot
     #[arg(short, long)]
     pub message: Option<String>,

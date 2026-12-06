@@ -1,0 +1,40 @@
+---
+source: crates/tidepack-cli/tests/cli.rs
+expression: shown
+---
+{
+  "model": "opus",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo keep-me",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "'tidepack' snap --hook claude --quiet",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo also-keep"
+          }
+        ]
+      }
+    ]
+  }
+}

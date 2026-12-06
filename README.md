@@ -13,7 +13,15 @@ tidepack restore @                    # put everything back (the current state i
 tidepack push devbox                  # send the snapshots to another machine
 ```
 
-> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, and ownership between machines work and are tested. Hooks and garbage collection are still being built (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
+For agents that stay running, install the per-turn hook instead of snapshotting by hand:
+
+```sh
+tidepack hooks install claude         # or: tidepack hooks install codex
+# … the agent works …
+tidepack restore @-1                  # undo its last turn, shell edits included
+```
+
+> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, and ownership between machines work and are tested. Garbage collection is still being built (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
 
 ## What Tidepack promises
 
@@ -47,7 +55,7 @@ What it doesn't do:
 | `s3://` remotes | `remote add`, `push`, `pull`, `doctor --remote` over AWS S3, R2 or MinIO | Works; conditional writes, HTTPS only, no server to run |
 | Agent sessions (Claude Code, Codex) | captured by every `snap` (disable per agent in `[agents]`), imported with working-folder fields rewritten | Works; capture and placement are tested per recorded version |
 | Hand-off and resume on another machine | `handoff`, `resume [--from] [--to] [--launch]` | Works over `ssh://`, `file://` and `s3://`; sessions placed and paths rewritten |
-| Automatic snapshots from agent hooks | | Planned |
+| Automatic snapshots from agent hooks | `hooks install/uninstall/status`, `snap --hook` | Works for Claude Code and Codex; always exits 0, logs to `hook.log` |
 | Garbage collection | `gc` | Planned |
 | Release binaries, signed and reproducible | | Planned |
 

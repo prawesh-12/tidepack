@@ -4,6 +4,7 @@ mod changes;
 mod doctor;
 mod fork;
 mod handoff;
+mod hooks;
 mod init;
 pub mod key;
 mod snapshots;
@@ -24,7 +25,13 @@ pub fn run(cli: Cli) -> Result<()> {
     let context = Context::new(cli.global);
     match cli.command {
         Command::Init(args) => init::run(&context, args),
-        Command::Snap(args) => snapshots::snap(&context, args),
+        Command::Snap(args) => {
+            if args.hook.is_some() {
+                hooks::hook_snap(&context, &args)
+            } else {
+                snapshots::snap(&context, args)
+            }
+        }
         Command::Log(args) => snapshots::log(&context, args),
         Command::Show(args) => snapshots::show(&context, args),
         Command::Status => snapshots::status(&context),
@@ -42,6 +49,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Refs(args) => sync::refs_command(&context, args),
         Command::Handoff(args) => handoff::handoff_command(&context, args),
         Command::Resume(args) => handoff::resume_command(&context, args),
+        Command::Hooks(command) => hooks::run(&context, command),
     }
 }
 

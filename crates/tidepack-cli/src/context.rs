@@ -59,7 +59,13 @@ impl Context {
     }
 
     pub fn open(&self) -> Result<Opened> {
-        let workspace = config::discover(&self.start_dir()?)?;
+        self.open_at(&self.start_dir()?)
+    }
+
+    /// Open the workspace found walking up from `dir` (agent hooks name
+    /// their working folder on stdin, which may differ from ours).
+    pub fn open_at(&self, dir: &std::path::Path) -> Result<Opened> {
+        let workspace = config::discover(dir)?;
         let repo_id = workspace.config.repo_id()?;
         let identity: Box<dyn age::Identity> = Box::new(self.identity()?);
         let store = Store::open(&self.paths, repo_id, &[identity]).with_context(|| {

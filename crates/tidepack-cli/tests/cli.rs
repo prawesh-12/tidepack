@@ -601,3 +601,319 @@ fn remote_add_list_remove() {
     let after = fs::read_to_string(&config).unwrap();
     assert!(after.starts_with(&before), "{after}");
 }
+
+// ---------------------------------------------------------------------
+// Hooks: install/uninstall merging and the silent hook snapshot.
+
+fn run_stdin(env: &TestEnv, dir: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    env.cmd()
+        .current_dir(dir)
+        .args(args)
+        .write_stdin(stdin.to_vec())
+        .output()
+        .unwrap()
+}
+
+fn hook_json(cwd: &Path, session_id: &str) -> Vec<u8> {
+    format!(
+        "{{\"cwd\":\"{}\",\"session_id\":\"{session_id}\",\"transcript_path\":\"/x\",\"hook_event_name\":\"Stop\"}}",
+        cwd.to_string_lossy()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn install_into_empty() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let out = ok(&env, &ws, &["hooks", "install", "claude"]);
+    assert!(
+        out.contains("installed the Tidepack hook for claude"),
+        "{out}"
+    );
+    let file = ws.join(".claude/settings.local.json");
+    let value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let handler = &value["hooks"]["Stop"][0]["hooks"][0];
+    assert!(
+        handler["command"]
+            .as_str()
+            .unwrap()
+            .contains("snap --hook claude"),
+        "{handler}"
+    );
+    assert_eq!(handler["timeout"], 60);
+    // A backup of the (absent) original is not needed; status agrees.
+    let status = ok(&env, &ws, &["hooks", "status"]);
+    assert!(
+        status.contains("claude project local: installed"),
+        "{status}"
+    );
+}
+
+#[test]
+fn install_preserves_other_hooks() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let file = ws.join(".claude/settings.local.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let original = serde_json::json!({
+        "model": "opus",
+        "hooks": {
+            "Stop": [{
+                "hooks": [{"type": "command", "command": "echo keep-me", "timeout": 5}]
+            }],
+            "PreToolUse": [{
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": "echo also-keep"}]
+            }]
+        }
+    });
+    fs::write(&file, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+    ok(&env, &ws, &["hooks", "install", "claude"]);
+    let merged: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(merged["model"], "opus");
+    assert_eq!(
+        merged["hooks"]["PreToolUse"],
+        original["hooks"]["PreToolUse"]
+    );
+    assert_eq!(merged["hooks"]["Stop"][0], original["hooks"]["Stop"][0]);
+    let ours = &merged["hooks"]["Stop"][1]["hooks"][0];
+    assert!(
+        ours["command"]
+            .as_str()
+            .unwrap()
+            .contains("snap --hook claude"),
+        "{ours}"
+    );
+    // The merged file as a byte contract, with the binary path redacted.
+    let shown = fs::read_to_string(&file).unwrap().replace(
+        std::env::var("CARGO_BIN_EXE_tidepack")
+            .unwrap_or_default()
+            .as_str(),
+        "tidepack",
+    );
+    insta::assert_snapshot!(shown);
+    // The backup holds the original bytes.
+    let backup = ws.join(".claude/settings.local.json.tidepack-bak");
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(backup).unwrap()).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn install_twice_is_noop() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["hooks", "install", "claude"]);
+    let file = ws.join(".claude/settings.local.json");
+    let first = fs::read_to_string(&file).unwrap();
+    let out = ok(&env, &ws, &["hooks", "install", "claude"]);
+    assert!(out.contains("already installed"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), first);
+}
+
+#[test]
+fn uninstall_restores_original() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let file = ws.join(".claude/settings.local.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let original = serde_json::json!({
+        "hooks": {
+            "Stop": [{
+                "hooks": [{"type": "command", "command": "echo keep-me"}]
+            }]
+        }
+    });
+    fs::write(&file, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+    ok(&env, &ws, &["hooks", "install", "claude"]);
+    ok(&env, &ws, &["hooks", "uninstall", "claude"]);
+    let after: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(after, original);
+    let status = ok(&env, &ws, &["hooks", "status"]);
+    assert!(
+        status.contains("claude project local: not installed"),
+        "{status}"
+    );
+}
+
+#[test]
+fn invalid_json_refused() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let file = ws.join(".claude/settings.local.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{oops").unwrap();
+    let output = run(&env, &ws, &["hooks", "install", "claude"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("settings.local.json"), "{stderr}");
+    assert!(stderr.contains("not valid JSON"), "{stderr}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{oops");
+}
+
+#[test]
+fn codex_install_prints_trust_hint() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let out = ok(&env, &ws, &["hooks", "install", "codex"]);
+    assert!(
+        out.contains("Open Codex and run /hooks to review and trust the Tidepack hook; Codex skips untrusted hooks."),
+        "{out}"
+    );
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(ws.join(".codex/hooks.json")).unwrap()).unwrap();
+    assert!(
+        value["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("snap --hook codex"),
+        "{value}"
+    );
+}
+
+#[test]
+fn hook_outside_workspace_is_silent() {
+    let env = TestEnv::new();
+    let output = run_stdin(
+        &env,
+        env.root(),
+        &["snap", "--hook", "claude"],
+        &hook_json(env.root(), "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{:?}", text(&output.stdout));
+}
+
+#[test]
+fn hook_reads_cwd_and_session_id() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    // A Claude session for this workspace, so capture has something to take.
+    let encoded: String = ws
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                *b as char
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let folder = env
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encoded);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("sid-123456789.jsonl"),
+        format!(
+            "{{\"sessionId\":\"sid-123456789\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"lorem\"}}}}\n",
+            ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { changed(); }\n").unwrap();
+    // Run from outside the workspace: the JSON cwd decides.
+    let output = run_stdin(
+        &env,
+        env.root(),
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws, "sid-123456789"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty());
+    let log = json(&env, &ws, &["log", "-n", "1"]);
+    let snap = &log["snapshots"][0];
+    assert_eq!(snap["method"], "hook");
+    assert_eq!(snap["message"], "turn end (claude, session sid-1234)");
+    let show = json(&env, &ws, &["show", "@"]);
+    assert!(
+        show["sessions"].as_str().is_some_and(|s| !s.is_empty()),
+        "{show}"
+    );
+    let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
+    assert!(hook_log.contains("snapshot"), "{hook_log}");
+}
+
+#[test]
+fn hook_never_fails() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    // Garbage on stdin is ignored; the snapshot still happens.
+    fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
+    let output = run_stdin(&env, &ws, &["snap", "--hook", "claude"], b"not json at all");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    // A broken workspace config: still exit 0, nothing on stdout, one
+    // log line and the single quiet stderr line.
+    let config = ws.join(".tidepack.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{original}bogus = [\n")).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v3(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{:?}", text(&output.stdout));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("snapshot skipped (see"), "{stderr}");
+    let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
+    assert!(hook_log.contains("error:"), "{hook_log}");
+}
+
+#[test]
+fn hook_skips_when_busy() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    // Hold the store lock the way a long snapshot would.
+    let config_text = fs::read_to_string(ws.join(".tidepack.toml")).unwrap();
+    let repo_id: RepoId = config_text
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("id = ")
+                .and_then(|rest| rest.split('"').nth(1))
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    let lock_path = env
+        .paths()
+        .home()
+        .join(repo_id.to_string())
+        .join("store.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+    let started = std::time::Instant::now();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws, "sid-1"),
+    );
+    let elapsed = started.elapsed();
+    drop(lock_file);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert!(elapsed >= std::time::Duration::from_secs(9), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+    let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
+    assert!(hook_log.contains("writing to this store"), "{hook_log}");
+}

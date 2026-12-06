@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 use std::time::SystemTime;
 
 use serde_json::Value;
-use tidepack_testkit::{TestEnv, read_tree};
+use tidepack_testkit::{TestEnv, read_tree, tidepack_binary};
 
 fn tidepack(env: &TestEnv, dir: &Path, args: &[&str]) -> String {
     let output = env.cmd().current_dir(dir).args(args).output().unwrap();
@@ -292,6 +292,86 @@ fn story_handoff_and_back() {
         .collect();
     assert!(names.contains(&"main@laptop-1"), "{names:?}");
     let _ = session;
+}
+
+/// Run the installed hook the way an agent would: from any folder,
+/// with the Stop JSON on stdin.
+fn run_hook(env: &TestEnv, ws: &Path) {
+    use std::io::Write;
+    let mut child = env
+        .command(&tidepack_binary())
+        .current_dir(env.root())
+        .args(["snap", "--hook", "claude", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&hook_stdin(ws))
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "hook failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty(), "hook printed on stdout");
+}
+
+fn hook_stdin(ws: &Path) -> Vec<u8> {
+    format!(
+        "{{\"cwd\":\"{}\",\"session_id\":\"sid-1\",\"hook_event_name\":\"Stop\"}}",
+        ws.to_string_lossy()
+    )
+    .into_bytes()
+}
+
+fn shell(ws: &Path, script: &str) {
+    let status = Command::new("sh")
+        .current_dir(ws)
+        .args(["-c", script])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// Design doc story: an agent changes files only through shell commands
+/// (which its own rewind cannot see), a hook snapshot lands each turn,
+/// and `restore @-1` undoes exactly the last turn.
+#[test]
+fn story_undo_shell_edits() {
+    let env = TestEnv::new();
+    let ws = env.workspace("shop-api");
+    write_file(&ws, "src/main.rs", b"v0\n");
+    write_file(&ws, "notes.txt", b"one\n");
+    write_file(&ws, "gone.txt", b"x\n");
+    tidepack(&env, &ws, &["init"]);
+    tidepack(&env, &ws, &["snap", "-m", "turn 0"]);
+
+    // Turn 1, through the shell only.
+    shell(
+        &ws,
+        "printf 'v1\\n' > src/main.rs && printf 'two\\n' > notes.txt && mv notes.txt renamed.txt && rm gone.txt && printf 'new\\n' > created.txt",
+    );
+    run_hook(&env, &ws);
+    let after_turn_1 = read_tree(&ws).unwrap();
+
+    // Turn 2, also shell-only.
+    shell(
+        &ws,
+        "printf 'v2\\n' > src/main.rs && printf 'junk\\n' > renamed.txt && rm created.txt",
+    );
+    run_hook(&env, &ws);
+
+    tidepack(&env, &ws, &["restore", "@-1"]);
+    assert_eq!(read_tree(&ws).unwrap(), after_turn_1);
+    assert!(ws.join("created.txt").exists());
+    assert!(!ws.join("gone.txt").exists());
+    assert_eq!(fs::read(ws.join("src/main.rs")).unwrap(), b"v1\n");
 }
 
 #[test]
