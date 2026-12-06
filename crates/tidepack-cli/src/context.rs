@@ -23,6 +23,9 @@ pub struct Context {
 pub struct Opened {
     pub engine: Engine,
     pub checkout: Checkout,
+    /// The workspace's `.tidepack.toml`, for commands that need settings
+    /// beyond scan rules (agents, secrets, retention).
+    pub config: config::WorkspaceConfig,
 }
 
 impl Context {
@@ -80,7 +83,11 @@ impl Context {
             ref_name,
             rules: workspace.config.scan_rules(),
         };
-        Ok(Opened { engine, checkout })
+        Ok(Opened {
+            engine,
+            checkout,
+            config: workspace.config,
+        })
     }
 }
 

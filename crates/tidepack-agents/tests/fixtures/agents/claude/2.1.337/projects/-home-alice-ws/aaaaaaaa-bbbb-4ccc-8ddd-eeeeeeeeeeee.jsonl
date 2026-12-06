@@ -1,0 +1,3 @@
+{"sessionId":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","cwd":"/home/alice/ws","version":"2.1.337","type":"user","message":{"role":"user","content":"lorem"}}
+{"sessionId":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","cwd":"/home/alice/ws/sub/dir","version":"2.1.337","type":"assistant","message":{"role":"assistant","content":"lorem about /home/alice/ws in prose"}}
+{"sessionId":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","type":"summary","summary":"lorem"}

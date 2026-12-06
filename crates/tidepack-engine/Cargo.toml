@@ -18,6 +18,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tidepack-testkit = { workspace = true }
+tidepack-agents = { workspace = true }
 age = { workspace = true }
 
 [lints]

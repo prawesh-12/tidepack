@@ -3189,6 +3189,19 @@ dependencies = [
 [[package]]
 name = "tidepack-agents"
 version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tidepack-chunk",
+ "tidepack-core",
+ "tidepack-scan",
+ "tidepack-store",
+ "tidepack-testkit",
+]
 
 [[package]]
 name = "tidepack-chunk"
@@ -3225,6 +3238,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tidepack-agents",
  "tidepack-chunk",
  "tidepack-core",
  "tidepack-engine",
@@ -3279,6 +3293,7 @@ dependencies = [
  "age",
  "rayon",
  "thiserror 2.0.21",
+ "tidepack-agents",
  "tidepack-chunk",
  "tidepack-core",
  "tidepack-scan",

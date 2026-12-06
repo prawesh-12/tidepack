@@ -11,11 +11,45 @@ use tidepack_scan::{ExcludeReason, scan};
 use tidepack_store::SnapshotRow;
 use tidepack_store::store::now_ms;
 
+use tidepack_agents::{AgentKind, SessionAdapter, adapters, capture_into};
+use tidepack_store::CommitRequest;
+
 use crate::cli::{LogArgs, ShowArgs, SnapArgs};
 use crate::commands::print_changes;
 use crate::context::{Context, Opened};
 use crate::exit::Hinted;
 use crate::output::{self, StageLines};
+
+/// Capture the enabled agents' session files for this workspace into
+/// the store and return the sessions tree id, for the snapshot being
+/// taken. The objects are committed in their own transaction first, so
+/// the snapshot transaction can point at them.
+pub(crate) fn sessions_tree(
+    context: &Context,
+    opened: &Opened,
+    last_session: Option<(AgentKind, String)>,
+) -> Result<Option<ObjectId>> {
+    let owned = adapters(&context.paths);
+    let enabled: Vec<&dyn SessionAdapter> = owned
+        .iter()
+        .filter_map(|adapter| {
+            let on = match adapter.agent() {
+                AgentKind::Claude => opened.config.agents.claude,
+                AgentKind::Codex => opened.config.agents.codex,
+            };
+            on.then(|| adapter.as_ref())
+        })
+        .collect();
+    if enabled.is_empty() {
+        return Ok(None);
+    }
+    let store = opened.engine.store();
+    let txn = store.begin_write()?;
+    let hints: Vec<(AgentKind, String)> = last_session.into_iter().collect();
+    let id = capture_into(store, &txn, &enabled, &opened.checkout.path, &hints)?;
+    txn.commit(CommitRequest::default())?;
+    Ok(id)
+}
 
 pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
     let opened = context.open()?;
@@ -40,10 +74,11 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
         }
     }
 
+    let sessions = sessions_tree(context, &opened, None)?;
     let options = SnapOptions {
         message: args.message.unwrap_or_default(),
         method: SnapMethod::Manual,
-        sessions: None,
+        sessions,
         allow_empty: args.allow_empty,
     };
     let outcome = opened

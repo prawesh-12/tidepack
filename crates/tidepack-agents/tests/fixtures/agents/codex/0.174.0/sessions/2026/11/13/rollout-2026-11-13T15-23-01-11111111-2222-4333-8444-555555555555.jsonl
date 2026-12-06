@@ -1,0 +1,3 @@
+{"timestamp":"2026-11-13T15:23:01.000Z","type":"session_meta","payload":{"id":"11111111-2222-4333-8444-555555555555","cwd":"/home/alice/ws","runtime_workspace_roots":["/home/alice/ws","/home/alice/ws/sub"],"cli_version":"0.174.0"}}
+{"timestamp":"2026-11-13T15:24:01.000Z","type":"turn_context","payload":{"cwd":"/home/alice/ws/sub","turn_id":"turn-1"}}
+{"timestamp":"2026-11-13T15:25:01.000Z","type":"event_msg","payload":{"type":"agent_message","message":"lorem about /home/alice/ws in prose"}}

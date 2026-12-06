@@ -16,5 +16,6 @@ Exact, versioned specifications of everything another program or another Tidepac
 | `cli-exit-codes.md` | Exit codes and machine-readable output | [Written](cli-exit-codes.md) |
 | `workspace-config.md` | `.tidepack.toml`, `machine.toml`, keys accepted as arguments | [Written](workspace-config.md) |
 | `secret-scan.md` | Rules, what gets scanned, the allow list, redacted output | [Written](secret-scan.md) |
+| `agent-sessions.md` | Sessions tree and manifest, Claude Code and Codex adapters, rewriting and import rules | [Written](agent-sessions.md) |
 
 For how these pieces fit together, see [architecture](../architecture.md). For why they're shaped this way, see the [ADRs](../adr/README.md).

@@ -431,3 +431,96 @@ fn tree_at_finds_nested() {
         None
     );
 }
+
+/// Capture the test environment's Claude sessions into the store and
+/// return the sessions tree id.
+fn capture_sessions(env: &TestEnv, engine: &Engine, ws: &Path) -> Option<ObjectId> {
+    let owned = tidepack_agents::adapters(&env.paths());
+    let refs: Vec<&dyn tidepack_agents::SessionAdapter> =
+        owned.iter().map(|a| a.as_ref()).collect();
+    let store = engine.store().clone();
+    let txn = store.begin_write().unwrap();
+    let id = tidepack_agents::capture_into(&store, &txn, &refs, ws, &[]).unwrap();
+    txn.commit(tidepack_store::CommitRequest::default())
+        .unwrap();
+    id
+}
+
+fn claude_session(env: &TestEnv, ws: &Path) {
+    let cwd = ws.to_string_lossy().into_owned();
+    let folder = env
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(tidepack_agents::claude::encode_workspace_path(ws));
+    write(
+        &folder,
+        "sid-1.jsonl",
+        format!(
+            "{{\"sessionId\":\"sid-1\",\"cwd\":\"{cwd}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"lorem\"}}}}\n"
+        )
+        .as_bytes(),
+    );
+}
+
+#[test]
+fn snap_captures_sessions() {
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("shop-api");
+    write(&ws, "a.txt", b"one");
+    claude_session(&env, &ws);
+    let sessions = capture_sessions(&env, &engine, &ws).expect("sessions captured");
+    let mut opts = options(SnapMethod::Hook);
+    opts.sessions = Some(sessions);
+    let (id, _) = created(engine.snap(&checkout(&ws), opts, &NoProgress).unwrap());
+    let snapshot = engine.store().get_snapshot(&id).unwrap();
+    assert_eq!(snapshot.sessions, Some(sessions));
+    let paths: Vec<String> = engine
+        .walk_tree(sessions)
+        .map(|item| String::from_utf8(item.unwrap().0).unwrap())
+        .collect();
+    assert!(paths.contains(&"manifest.json".to_owned()), "{paths:?}");
+    assert!(
+        paths.contains(&"claude/sid-1.jsonl".to_owned()),
+        "{paths:?}"
+    );
+    let manifest_entry = engine
+        .tree_at(sessions, b"manifest.json")
+        .unwrap()
+        .expect("manifest in tree");
+    let Entry::File { chunks, .. } = manifest_entry else {
+        panic!("manifest is a file");
+    };
+    let bytes: Vec<u8> = chunks
+        .iter()
+        .flat_map(|c| engine.store().get(c).unwrap())
+        .collect();
+    let manifest = tidepack_agents::Manifest::from_bytes(&bytes).unwrap();
+    let claude = manifest.agent(tidepack_agents::AgentKind::Claude).unwrap();
+    assert_eq!(claude.last_session_id.as_deref(), Some("sid-1"));
+    assert_eq!(claude.sessions[0].id, "sid-1");
+}
+
+#[test]
+fn sessions_unchanged_no_new_snapshot() {
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("shop-api");
+    write(&ws, "a.txt", b"one");
+    claude_session(&env, &ws);
+    let sessions = capture_sessions(&env, &engine, &ws).unwrap();
+    let mut opts = options(SnapMethod::Hook);
+    opts.sessions = Some(sessions);
+    let first_sessions = sessions;
+    let (id, _) = created(engine.snap(&checkout(&ws), opts, &NoProgress).unwrap());
+    // Nothing changed on disk or in the captured sessions: no new snapshot.
+    let sessions = capture_sessions(&env, &engine, &ws).unwrap();
+    assert_eq!(sessions, first_sessions);
+    let mut opts2 = options(SnapMethod::Hook);
+    opts2.sessions = Some(sessions);
+    match engine.snap(&checkout(&ws), opts2, &NoProgress).unwrap() {
+        SnapOutcome::NoChanges { head } => assert_eq!(head, id),
+        other => panic!("expected no new snapshot, got {other:?}"),
+    }
+}

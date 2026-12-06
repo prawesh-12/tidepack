@@ -8,6 +8,19 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+tidepack-core = { workspace = true }
+tidepack-chunk = { workspace = true }
+tidepack-scan = { workspace = true }
+tidepack-store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tidepack-testkit = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

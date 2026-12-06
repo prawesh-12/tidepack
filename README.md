@@ -45,7 +45,7 @@ What it doesn't do:
 | Ownership between machines | `take`, `refs`; fencing, leases and side refs | Works; a stale machine can't overwrite the owner's work |
 | Secret scan before a push | `push --allow-secret <glob>`, `[secrets] allow` in `.tidepack.toml` | Works; blocks the push (exit 5), sends nothing, never prints the secret |
 | `s3://` remotes | `remote add`, `push`, `pull`, `doctor --remote` over AWS S3, R2 or MinIO | Works; conditional writes, HTTPS only, no server to run |
-| Agent sessions (Claude Code, Codex) | | Planned |
+| Agent sessions (Claude Code, Codex) | captured by every `snap` (disable per agent in `[agents]`), imported with working-folder fields rewritten | Works; capture and placement are tested per recorded version |
 | Hand-off and resume on another machine | | Planned |
 | Automatic snapshots from agent hooks | | Planned |
 | Garbage collection | `gc` | Planned |
@@ -90,6 +90,8 @@ ignored = ["node_modules", "target", ".venv"]
 ```
 
 Secrets such as `.env` files and private keys are always left out. `tidepack snap --show-excluded` lists what was left out and why.
+
+A snapshot also carries the agent's own session files for this workspace — Claude Code's transcript folder or Codex's rollout files — read stably and trimmed to the last complete line, so the conversation can be placed on another machine later. Tidepack never writes an agent's own databases, and on import it rewrites only the recorded working-folder fields, never message text. Turn either adapter off in `.tidepack.toml` with `[agents] claude = false` or `codex = false`. See [agent sessions](docs/formats/agent-sessions.md).
 
 Snapshots are named by `@` (the newest), `@-N` (N before it), a ref name such as `main`, or the first 6 or more hex digits of an id.
 

@@ -19,6 +19,7 @@ tidepack-scan = { workspace = true }
 tidepack-engine = { workspace = true }
 tidepack-restore = { workspace = true }
 tidepack-transport = { workspace = true }
+tidepack-agents = { workspace = true }
 age = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
