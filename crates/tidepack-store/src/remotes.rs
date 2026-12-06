@@ -362,7 +362,7 @@ fn index_pack(tx: &Transaction<'_>, pack: &PackId, reader: &PackReader) -> Resul
     let mut snapshot_row = tx.prepare_cached(
         "INSERT OR IGNORE INTO snapshots(id, root, first_parent, log_parent, created_at_ms,
            machine_name, message, method)
-         VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for entry in reader.entries() {
         object_row.execute(params![
@@ -377,6 +377,7 @@ fn index_pack(tx: &Transaction<'_>, pack: &PackId, reader: &PackReader) -> Resul
             snapshot_row.execute(params![
                 entry.id.as_bytes().as_slice(),
                 snapshot.root.as_bytes().as_slice(),
+                snapshot.parents.first().map(|id| id.as_bytes().to_vec()),
                 snapshot.parents.first().map(|id| id.as_bytes().to_vec()),
                 snapshot.created_at_ms as i64,
                 snapshot.machine_name,

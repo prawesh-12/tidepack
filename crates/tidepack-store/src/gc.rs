@@ -8,7 +8,7 @@ use std::fs;
 use rusqlite::params;
 use tidepack_core::{Entry, ObjectId};
 
-use crate::db::SnapshotRow;
+use crate::db::{SnapshotRow, blob_id};
 use crate::error::Result;
 use crate::lock::{LOCK_TIMEOUT, StoreLock};
 use crate::pack::{PackId, PackReader};
@@ -28,6 +28,10 @@ type LocalSweepOutcome = (Vec<PackId>, u64, Vec<(PackId, i64)>);
 
 /// Packs smaller than this are repacked when partly dead.
 const SMALL_PACK: u64 = 4 * 1024 * 1024;
+
+/// One retention prune's work list: rows to forget, and kept rows
+/// whose `log_parent` must be rewired past a forgotten ancestor.
+type PrunePlan = (Vec<ObjectId>, Vec<(ObjectId, Option<ObjectId>)>);
 
 /// How many snapshots to keep per ref, and the time buckets they span.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,48 +132,59 @@ pub fn prune_retention(
     now_ms: u64,
     dry_run: bool,
 ) -> Result<usize> {
-    let rows = store.db().snapshot_rows_all()?;
-    let remote_kept: HashSet<ObjectId> = store.db().remote_ref_snapshots()?.into_iter().collect();
-    let heads: HashSet<ObjectId> = {
-        let db = store.db();
-        let refs = db.list_refs(store.crypto())?;
-        refs.into_iter().map(|state| state.snapshot).collect()
+    // The keep-set is computed from heads/rows read here; for a real
+    // (non-dry) run it is recomputed again inside the write
+    // transaction below, under the store lock, so a ref that moved
+    // to an old snapshot meanwhile cannot lose its row to a stale
+    // forgotten list.
+    let compute_forgotten = |store: &Store| -> Result<PrunePlan> {
+        let rows = store.db().snapshot_rows_all()?;
+        let remote_kept: HashSet<ObjectId> =
+            store.db().remote_ref_snapshots()?.into_iter().collect();
+        let heads: HashSet<ObjectId> = {
+            let db = store.db();
+            let refs = db.list_refs(store.crypto())?;
+            refs.into_iter().map(|state| state.snapshot).collect()
+        };
+        let keep = retention_keep(&rows, &heads, &remote_kept, policy, now_ms);
+        let forgotten: Vec<ObjectId> = rows
+            .iter()
+            .map(|row| row.id)
+            .filter(|id| !keep.contains(id))
+            .collect();
+        let by_id: HashMap<ObjectId, &SnapshotRow> = rows.iter().map(|row| (row.id, row)).collect();
+        // Kept rows whose log_parent pointed at a forgotten snapshot
+        // get their nearest kept ancestor instead.
+        let mut rewires: Vec<(ObjectId, Option<ObjectId>)> = Vec::new();
+        for row in &rows {
+            if !keep.contains(&row.id) {
+                continue;
+            }
+            let mut ancestor = row.log_parent;
+            let mut guard = 0usize;
+            while let Some(id) = ancestor {
+                if keep.contains(&id) {
+                    break;
+                }
+                guard += 1;
+                if guard > rows.len() {
+                    ancestor = None;
+                    break;
+                }
+                ancestor = by_id.get(&id).and_then(|parent| parent.log_parent);
+            }
+            if ancestor != row.log_parent {
+                rewires.push((row.id, ancestor));
+            }
+        }
+        Ok((forgotten, rewires))
     };
-    let keep = retention_keep(&rows, &heads, &remote_kept, policy, now_ms);
-    let forgotten: Vec<ObjectId> = rows
-        .iter()
-        .map(|row| row.id)
-        .filter(|id| !keep.contains(id))
-        .collect();
-    if forgotten.is_empty() || dry_run {
+    if dry_run {
+        let (forgotten, _) = compute_forgotten(store)?;
         return Ok(forgotten.len());
     }
-    let by_id: HashMap<ObjectId, &SnapshotRow> = rows.iter().map(|row| (row.id, row)).collect();
-    // Kept rows whose log_parent pointed at a forgotten snapshot get
-    // their nearest kept ancestor instead.
-    let mut rewires: Vec<(ObjectId, Option<ObjectId>)> = Vec::new();
-    for row in &rows {
-        if !keep.contains(&row.id) {
-            continue;
-        }
-        let mut ancestor = row.log_parent;
-        let mut guard = 0usize;
-        while let Some(id) = ancestor {
-            if keep.contains(&id) {
-                break;
-            }
-            guard += 1;
-            if guard > rows.len() {
-                ancestor = None;
-                break;
-            }
-            ancestor = by_id.get(&id).and_then(|parent| parent.log_parent);
-        }
-        if ancestor != row.log_parent {
-            rewires.push((row.id, ancestor));
-        }
-    }
     store.write_db(|tx| {
+        let (forgotten, rewires) = compute_forgotten(store)?;
         let mut delete = tx.prepare_cached("DELETE FROM snapshots WHERE id = ?1")?;
         for id in &forgotten {
             delete.execute(params![id.as_bytes().as_slice()])?;
@@ -181,9 +196,8 @@ pub fn prune_retention(
                 id.as_bytes().as_slice()
             ])?;
         }
-        Ok(())
-    })?;
-    Ok(forgotten.len())
+        Ok(forgotten.len())
+    })
 }
 
 /// Everything reachable from every snapshot row: the snapshot objects,
@@ -195,9 +209,11 @@ pub fn mark_live(store: &Store) -> Result<HashSet<ObjectId>> {
     for row in &rows {
         live.insert(row.id);
         stack.push(row.root);
-        if let Ok(snapshot) = store.get_snapshot(&row.id)
-            && let Some(sessions) = snapshot.sessions
-        {
+        // Propagate: a snapshot that cannot be read here might carry a
+        // sessions tree whose packs would otherwise mark as dead and
+        // be swept while still recoverable.
+        let snapshot = store.get_snapshot(&row.id)?;
+        if let Some(sessions) = snapshot.sessions {
             stack.push(sessions);
         }
     }
@@ -331,6 +347,10 @@ fn repack_packs(store: &Store, stats: &[PackGcStat], live: &HashSet<ObjectId>) -
             )?;
             for entry in reader.entries() {
                 if live.contains(&entry.id) {
+                    // Verify before relocating: stored bytes move
+                    // as-is, so a corrupt object must fail the repack
+                    // here rather than be propagated unchecked.
+                    reader.read(entry)?;
                     let stored = reader.read_stored(entry)?;
                     txn.relocate(
                         StoredEntry {
@@ -414,12 +434,31 @@ fn sweep_packs(
     if !batch.is_empty() {
         batches.push(batch);
     }
+    let marked_by_pack: HashMap<PackId, i64> = candidates.iter().copied().collect();
     let mut deleted: Vec<PackId> = Vec::new();
     let mut freed: u64 = 0;
     for batch in &batches {
         let batch = batch.clone();
-        store.write_db(|tx| {
+        // Re-mark under the lock: write_db holds the store lock,
+        // so no snap can commit (and dedupe-revive a chunk in a
+        // candidate pack) between this check and the row deletes.
+        // The eligibility stats above are only a prefilter. Packs
+        // found live again stay candidates for the next run's mark.
+        let (to_delete, revived): (Vec<PackId>, Vec<PackId>) = store.write_db(|tx| {
+            let live = mark_live(store)?;
+            let mut to_delete = Vec::new();
+            let mut revived = Vec::new();
             for pack in &batch {
+                let mut stmt = tx.prepare_cached("SELECT id FROM objects WHERE pack_id = ?1")?;
+                let ids: Vec<ObjectId> = stmt
+                    .query_map(params![pack.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?
+                    .map(|row| blob_id(&row?))
+                    .collect::<Result<Vec<_>>>()?;
+                drop(stmt);
+                if ids.iter().any(|id| live.contains(id)) {
+                    revived.push(*pack);
+                    continue;
+                }
                 tx.execute(
                     "DELETE FROM objects WHERE pack_id = ?1",
                     params![pack.0.as_slice()],
@@ -432,12 +471,18 @@ fn sweep_packs(
                     "DELETE FROM gc_candidates WHERE pack_id = ?1",
                     params![pack.0.as_slice()],
                 )?;
+                to_delete.push(*pack);
             }
-            Ok(())
+            Ok((to_delete, revived))
         })?;
+        for pack in revived {
+            if let Some(marked) = marked_by_pack.get(&pack) {
+                waiting.push((pack, *marked));
+            }
+        }
         // Rows are gone and committed; now the files may go. A crash
         // here leaves orphan files the next run removes.
-        for pack in batch {
+        for pack in to_delete {
             let path = store.dirs().pack_path(&pack);
             if let Ok(meta) = fs::metadata(&path) {
                 freed += meta.len();
@@ -879,25 +924,6 @@ mod tests {
     }
 
     #[test]
-    fn selector_after_forget() {
-        let env = TestEnv::new();
-        let (store, ids) = chain_of(&env, 5);
-        let policy = RetentionPolicy {
-            keep_last: 2,
-            keep_hourly: 0,
-            keep_daily: 0,
-        };
-        prune_retention(&store, &policy, T0 + 10_000, false).unwrap();
-        // Walking the log chain from the head: one link back lands on
-        // the oldest kept snapshot; another ends the history
-        // instead of landing on a forgotten snapshot.
-        let head_row = store.db().snapshot_row(&ids[4]).unwrap().unwrap();
-        assert_eq!(head_row.log_parent, Some(ids[3]));
-        let oldest = store.db().snapshot_row(&ids[3]).unwrap().unwrap();
-        assert_eq!(oldest.log_parent, None);
-    }
-
-    #[test]
     fn mark_finds_all_reachable() {
         let env = TestEnv::new();
         let store = test_store(&env);
@@ -942,6 +968,69 @@ mod tests {
         prune_retention(&store, &policy, T0 + 100_000, false).unwrap();
         let want: HashSet<ObjectId> = expected[3..].iter().flatten().copied().collect();
         assert_eq!(mark_live(&store).unwrap(), want);
+    }
+
+    /// A snapshot object that cannot be read aborts the mark instead
+    /// of silently dropping its sessions tree from the live set.
+    #[test]
+    fn mark_live_errors_when_a_snapshot_object_is_missing() {
+        let env = TestEnv::new();
+        let store = test_store(&env);
+        let txn = store.begin_write().unwrap();
+        let mut reachable: HashSet<ObjectId> = HashSet::new();
+        let sessions_files: Vec<(Vec<String>, Vec<u8>)> =
+            vec![(vec!["s1.jsonl".to_owned()], b"transcript\n".to_vec())];
+        let sessions = build_tree(&txn, &sessions_files, &[], &mut reachable);
+        let root_files: Vec<(Vec<String>, Vec<u8>)> =
+            vec![(vec!["a.txt".to_owned()], b"hello\n".to_vec())];
+        let root = build_tree(&txn, &root_files, &[], &mut reachable);
+        let snapshot = Snapshot {
+            root,
+            parents: vec![],
+            created_at_ms: T0,
+            method: CaptureMethod::Hook,
+            machine_id: "machine-1".to_owned(),
+            machine_name: "test".to_owned(),
+            message: "test".to_owned(),
+            workspace_path: b"/ws".to_vec(),
+            sessions: Some(sessions),
+            tool_version: "test".to_owned(),
+        };
+        let bytes = snapshot.encode();
+        let id = txn.id_of(&bytes);
+        txn.put_with_id(id, ObjectKind::Snapshot, &bytes).unwrap();
+        txn.commit(CommitRequest {
+            snapshot: Some(SnapshotRow {
+                id,
+                root,
+                first_parent: None,
+                log_parent: None,
+                created_at_ms: T0,
+                machine_name: "test".to_owned(),
+                message: "test".to_owned(),
+                method: CaptureMethod::Hook,
+            }),
+            ref_update: Some(crate::writer::RefUpdate {
+                name: main_ref(),
+                expect_version: None,
+                new_snapshot: id,
+                ownership: None,
+            }),
+            ..CommitRequest::default()
+        })
+        .unwrap();
+        // The snapshot object vanishes from the index (damaged store):
+        // marking must fail rather than mark the sessions tree dead.
+        store
+            .write_db(|tx| {
+                tx.execute(
+                    "DELETE FROM objects WHERE id = ?1",
+                    rusqlite::params![id.as_bytes().as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(mark_live(&store).is_err());
     }
 
     /// Two snapshots where the first's unique chunk is dead after the

@@ -470,11 +470,12 @@ impl Writer {
             tx.execute(
                 "INSERT OR IGNORE INTO snapshots(id, root, first_parent, log_parent, created_at_ms,
                    machine_name, message, method)
-                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     snapshot.id.as_bytes().as_slice(),
                     snapshot.root.as_bytes().as_slice(),
                     snapshot.first_parent.map(|id| id.0.to_vec()),
+                    snapshot.log_parent.map(|id| id.0.to_vec()),
                     snapshot.created_at_ms as i64,
                     snapshot.machine_name,
                     snapshot.message,

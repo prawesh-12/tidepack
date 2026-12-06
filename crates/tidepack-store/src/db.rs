@@ -277,6 +277,22 @@ impl MetaDb {
         Self::from_conn(conn, false)
     }
 
+    /// Open an existing `meta.db` strictly read-only: no journal
+    /// mode changes, no migrations, no writes of any kind. For
+    /// `serve --read-only`, whose reads must work on a read-only
+    /// filesystem and never modify the store.
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(StoreError::NoStore(path.display().to_string()));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", "30000")?;
+        Self::from_conn(conn, true)
+    }
+
     fn from_conn(conn: Connection, read_only: bool) -> Result<Self> {
         let meta = load_meta(&conn)?;
         Ok(Self {

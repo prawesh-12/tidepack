@@ -42,6 +42,12 @@ impl ChunkParams {
         if self.min_len == 0 || self.min_len >= self.max_len {
             return Err(ParamsError::MinLen);
         }
+        // These size buffers elsewhere (chunker capacities), and the
+        // values arrive sealed in the repository config: bound them
+        // so a crafted config cannot force giant allocations.
+        if self.max_len > 64 * 1024 * 1024 || self.small_file_max > 1024 * 1024 * 1024 {
+            return Err(ParamsError::TooLarge);
+        }
         if !(12..=24).contains(&self.lambda_log2) {
             return Err(ParamsError::Lambda);
         }
@@ -60,6 +66,8 @@ impl ChunkParams {
 pub enum ParamsError {
     #[error("min_len must be non-zero and smaller than max_len")]
     MinLen,
+    #[error("max_len or small_file_max is unreasonably large")]
+    TooLarge,
     #[error("lambda_log2 must be between 12 and 24")]
     Lambda,
     #[error("window must be between 16 and 256 bytes")]

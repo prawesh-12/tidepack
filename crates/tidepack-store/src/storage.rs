@@ -224,6 +224,16 @@ pub struct StorageSide {
 impl StorageSide {
     /// Open the store at `dirs`; `None` if there is none.
     pub fn open(dirs: StoreDirs, repo_id: RepoId) -> Result<Option<Self>> {
+        Self::open_inner(dirs, repo_id, false)
+    }
+
+    /// Like `open`, but the database is opened strictly read-only:
+    /// no WAL setup, no migration, no writes (for `serve --read-only`).
+    pub fn open_readonly(dirs: StoreDirs, repo_id: RepoId) -> Result<Option<Self>> {
+        Self::open_inner(dirs, repo_id, true)
+    }
+
+    fn open_inner(dirs: StoreDirs, repo_id: RepoId, read_only: bool) -> Result<Option<Self>> {
         match fs::symlink_metadata(dirs.root()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -238,7 +248,11 @@ impl StorageSide {
         }
         dirs.check_private()?;
         let root = open_dir(rustix::fs::CWD, dirs.root())?;
-        let db = MetaDb::open(&dirs.meta_db())?;
+        let db = if read_only {
+            MetaDb::open_readonly(&dirs.meta_db())?
+        } else {
+            MetaDb::open(&dirs.meta_db())?
+        };
         if db.meta().repo_id != repo_id {
             return Err(StoreError::RepoMismatch {
                 expected: repo_id,
@@ -546,6 +560,9 @@ impl StorageSide {
     /// only. The stored record is the client's, as sealed; only the
     /// numbers are checked.
     pub fn cas_ref(&mut self, request: &CasRequest) -> Result<CasOutcome> {
+        // Under the store lock, like gc_sweep: a sweep's lease check
+        // and this CAS must exclude each other (see gc_sweep).
+        let _lock = self.lock()?;
         if request.new_sealed.len() > MAX_SMALL_BLOB {
             return Err(StoreError::Limit(
                 "sealed ref record is over 64 KiB".to_owned(),
@@ -642,6 +659,10 @@ impl StorageSide {
 
     /// Start an upload lease of `ttl_ms`.
     pub fn acquire_lease(&mut self, ttl_ms: u64) -> Result<Lease> {
+        // Under the store lock: gc_sweep's lease snapshot must be
+        // atomic with lease creation, or a push could acquire a
+        // lease and skip an upload for a pack mid-sweep.
+        let _lock = self.lock()?;
         let ttl_ms = check_ttl(ttl_ms)?;
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|error| io::Error::other(error.to_string()))?;
@@ -658,6 +679,7 @@ impl StorageSide {
 
     /// Push a live lease's expiry to `ttl_ms` from now.
     pub fn renew_lease(&mut self, id: &str, ttl_ms: u64) -> Result<Lease> {
+        let _lock = self.lock()?;
         let ttl_ms = check_ttl(ttl_ms)?;
         let expires_ms = now_ms() + ttl_ms;
         let changed = self.db.conn().execute(
@@ -675,6 +697,7 @@ impl StorageSide {
 
     /// End a lease. Releasing one that is already gone is not an error.
     pub fn release_lease(&mut self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
         self.db
             .conn()
             .execute("DELETE FROM leases WHERE lease_id = ?1", [id])?;
