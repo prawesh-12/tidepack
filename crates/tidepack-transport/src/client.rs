@@ -349,8 +349,12 @@ impl Inner {
             .rev()
             .find(|line| !line.trim().is_empty())
             .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
+            .map(|line| {
+                // Remote stderr is attacker-controlled text that lands
+                // in our error messages: strip control characters.
+                line.chars().filter(|c| !c.is_control()).collect::<String>()
+            })
+            .unwrap_or_default();
         if !replied {
             if self.peer == Peer::Ssh && status == Some(255) {
                 let detail = if last_line.is_empty() {

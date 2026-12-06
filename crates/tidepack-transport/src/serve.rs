@@ -399,7 +399,11 @@ impl Session<'_> {
         self.side = None;
         self.protocol_ok = protocol == PROTOCOL;
         let exists = if self.protocol_ok {
-            self.side = StorageSide::open(self.dirs(repo_id), repo_id)?;
+            self.side = if self.options.read_only {
+                StorageSide::open_readonly(self.dirs(repo_id), repo_id)?
+            } else {
+                StorageSide::open(self.dirs(repo_id), repo_id)?
+            };
             self.side.is_some()
         } else {
             false

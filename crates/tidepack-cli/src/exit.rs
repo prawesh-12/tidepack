@@ -85,6 +85,7 @@ fn store_error<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a S
 fn sync_code(error: &SyncError) -> Option<u8> {
     match error {
         SyncError::Diverged { .. }
+        | SyncError::HeadMoved { .. }
         | SyncError::Conflict { .. }
         | SyncError::Fenced { .. }
         | SyncError::OwnedElsewhere { .. } => Some(CONFLICT),
@@ -121,6 +122,9 @@ fn sync_hint(error: &SyncError) -> Option<String> {
             "the remote has snapshots this machine lacks: pull first, then push".to_owned()
         }
         SyncError::Conflict { .. } => "someone pushed meanwhile: pull, then push again".to_owned(),
+        SyncError::HeadMoved { .. } => {
+            "a new snapshot landed meanwhile: run push again (it rescans first)".to_owned()
+        }
         SyncError::Fenced { side_ref, .. } => match side_ref {
             Some(side) => format!(
                 "nothing is lost. `tidepack pull` gets the new owner's work, `tidepack diff {side}` \
@@ -257,6 +261,12 @@ mod tests {
             id: None,
             reason: "bad bytes".to_owned(),
         };
+        // The numbers are the contract (docs/formats/cli-exit-codes.md);
+        // pin them so renumbering a constant cannot slip through.
+        assert_eq!(
+            (ERROR, CONFLICT, CORRUPT, SECRET_BLOCKED, BUSY),
+            (1, 3, 4, 5, 6)
+        );
         let rows: Vec<(&str, anyhow::Error, u8)> = vec![
             ("plain error", anyhow::anyhow!("something failed"), ERROR),
             (

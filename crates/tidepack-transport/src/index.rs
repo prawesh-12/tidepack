@@ -84,6 +84,9 @@ pub(crate) async fn list_all_packs(remote: &dyn Remote) -> Result<BTreeMap<PackI
             after = Some(info.id);
             listed.insert(info.id, *info);
         }
+        if listed.len() > 1_000_000 {
+            return Err(SyncError::corrupt("pack list is over a million packs"));
+        }
         if !page.more {
             return Ok(listed);
         }

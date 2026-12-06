@@ -82,6 +82,10 @@ pub enum SyncError {
     /// The ref moved while this sync ran.
     #[error("ref {name} moved while syncing")]
     Conflict { name: String },
+    /// The local head is not the one the caller scanned/decided on,
+    /// so nothing was sent (the scan would not cover the new head).
+    #[error("ref {name} moved since it was scanned; nothing was sent")]
+    HeadMoved { name: String },
     /// Something the remote sent failed a check. Nothing from it was kept.
     #[error("the remote sent bad data: {reason}")]
     CorruptRemote { reason: String },

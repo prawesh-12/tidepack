@@ -36,6 +36,11 @@ pub struct PushOptions {
     /// ref (a handoff): the ref ends released, fence raised by one, and
     /// this machine's local copy mirrors that.
     pub release: bool,
+    /// When set, push proceeds only if the local ref still heads at
+    /// this snapshot (the head a secret scan just covered); a hook
+    /// snap landing in between fails the push instead of sending
+    /// unscanned bytes.
+    pub expected_head: Option<ObjectId>,
 }
 
 impl Default for PushOptions {
@@ -44,6 +49,7 @@ impl Default for PushOptions {
             pack_target: PACK_TARGET,
             in_flight: 4,
             release: false,
+            expected_head: None,
         }
     }
 }
@@ -124,6 +130,13 @@ pub async fn push(
         .ok_or_else(|| SyncError::NoLocalRef {
             name: target.ref_name.to_string(),
         })?;
+    if let Some(expected) = options.expected_head
+        && local.snapshot != expected
+    {
+        return Err(SyncError::HeadMoved {
+            name: target.ref_name.to_string(),
+        });
+    }
     connect(store, remote.as_ref(), true).await?;
     let mut lease = Leased {
         lease: remote.acquire_upload_lease(LEASE_TTL).await?,

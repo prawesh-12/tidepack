@@ -8,7 +8,7 @@ use tidepack_core::{Decode, Entry, ObjectId, ObjectKind, RefName, Snapshot, Tree
 use tidepack_store::storage::{MAX_RANGE_BYTES, MAX_RANGES};
 use tidepack_store::{
     CommitOutcome, CommitRequest, PackId, PackInfo, RefState, RefUpdate, SnapshotRow, Store,
-    StoredEntry, WriteTxn, open_verified,
+    StoredEntry, open_verified,
 };
 
 use crate::SyncTarget;
@@ -134,18 +134,33 @@ pub async fn pull(
     // the head and every snapshot kept above it are complete. The head
     // itself incomplete is still an error.
     //
-    // Everything goes into one write transaction; nothing is recorded
-    // unless the kept prefix verified. Trees fetched for a truncated
-    // snapshot stay queued as unreferenced objects; gc collects them.
-    let txn = store.begin_write()?;
+    // Objects are written in short transactions as they verify, never
+    // holding the store lock across network fetches (a pull would
+    // otherwise stall every snap and hook turn for its whole
+    // duration). Rows and the ref move only in the final transaction
+    // below, so a crash mid-pull leaves at worst unreferenced
+    // objects for gc — no snapshot ever points at missing bytes.
+    // Trees fetched for a truncated snapshot likewise stay as
+    // unreferenced objects; gc collects them.
     let mut seen_trees: HashSet<ObjectId> = HashSet::new();
     let mut seen_chunks: HashSet<ObjectId> = HashSet::new();
     let mut kept: Vec<(ObjectId, Snapshot, Vec<u8>)> = Vec::new();
+    let mut pending: Vec<StoredEntry> = Vec::new();
+    let mut pending_bytes: u64 = 0;
+    let mut sink = |entry: StoredEntry| -> Result<()> {
+        pending_bytes += entry.stored.len() as u64;
+        pending.push(entry);
+        if pending.len() >= 1024 || pending_bytes >= 64 * 1024 * 1024 {
+            flush_pending(store, &mut pending)?;
+            pending_bytes = 0;
+        }
+        Ok(())
+    };
     for (id, snapshot, stored) in &chain {
         let closure = fetch_closure(
             store,
             &mut fetcher,
-            &txn,
+            &mut sink,
             snapshot,
             &mut seen_trees,
             &mut seen_chunks,
@@ -153,7 +168,7 @@ pub async fn pull(
         .await;
         match closure {
             Ok(()) => {
-                txn.put_stored(StoredEntry {
+                sink(StoredEntry {
                     id: *id,
                     kind: ObjectKind::Snapshot,
                     stored: stored.clone(),
@@ -164,6 +179,7 @@ pub async fn pull(
             Err(error) => return Err(error),
         }
     }
+    flush_pending(store, &mut pending)?;
     // Oldest first for the import below.
     kept.reverse();
     let chain = kept;
@@ -244,7 +260,7 @@ pub async fn pull(
             method: snapshot.method,
         })
         .collect();
-    let committed = txn.commit(CommitRequest {
+    let committed = store.begin_write()?.commit(CommitRequest {
         ref_update: Some(ref_update),
         extra_ref_updates: extra,
         imported,
@@ -263,6 +279,20 @@ pub async fn pull(
     Ok(report)
 }
 
+/// Write buffered objects in one short transaction (the store lock
+/// is held only for this commit, never across a fetch).
+fn flush_pending(store: &Store, pending: &mut Vec<StoredEntry>) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let txn = store.begin_write()?;
+    for entry in pending.drain(..) {
+        txn.put_stored(entry)?;
+    }
+    txn.commit(CommitRequest::default())?;
+    Ok(())
+}
+
 /// Fetch every tree and chunk `snapshot` needs that this store (and
 /// the running transaction, tracked by the `seen` sets) lacks.
 /// `RemoteIncomplete` means the remote no longer holds something this
@@ -271,7 +301,7 @@ pub async fn pull(
 async fn fetch_closure(
     store: &Store,
     fetcher: &mut Fetcher<'_>,
-    txn: &WriteTxn,
+    sink: &mut dyn FnMut(StoredEntry) -> Result<()>,
     snapshot: &Snapshot,
     seen_trees: &mut HashSet<ObjectId>,
     seen_chunks: &mut HashSet<ObjectId>,
@@ -299,7 +329,7 @@ async fn fetch_closure(
                         _ => {}
                     }
                 }
-                txn.put_stored(StoredEntry {
+                sink(StoredEntry {
                     id,
                     kind: ObjectKind::Tree,
                     stored,
@@ -312,7 +342,7 @@ async fn fetch_closure(
     let chunks = absent(store, chunks)?;
     fetcher
         .fetch(&chunks, ObjectKind::Chunk, |id, stored, _| {
-            txn.put_stored(StoredEntry {
+            sink(StoredEntry {
                 id,
                 kind: ObjectKind::Chunk,
                 stored,

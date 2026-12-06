@@ -231,7 +231,13 @@ impl S3Remote {
     /// (a `resume --from s3://…` on a fresh machine) learns which
     /// repository the bucket holds, before any hello.
     pub async fn repo_id_at_prefix(&self) -> Result<Option<RepoId>> {
-        match self.get_object(&config_key(&self.prefix)).await? {
+        match self
+            .get_object_capped(
+                &config_key(&self.prefix),
+                tidepack_store::storage::MAX_SMALL_BLOB as u64,
+            )
+            .await?
+        {
             Some((bytes, _)) => Ok(Some(parse_config(&bytes)?.0)),
             None => Ok(None),
         }
@@ -265,6 +271,26 @@ impl S3Remote {
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(store_failed(&error)),
         }
+    }
+
+    /// `get_object` with the size checked from HEAD before any bytes
+    /// are loaded: a hostile or corrupted bucket must not be able to
+    /// force an unbounded allocation. `max` is in bytes.
+    async fn get_object_capped(
+        &self,
+        key: &str,
+        max: u64,
+    ) -> Result<Option<(Vec<u8>, ObjectMeta)>> {
+        let Some(meta) = self.head_object(key).await? else {
+            return Ok(None);
+        };
+        if meta.size > max {
+            return Err(SyncError::corrupt(format!(
+                "object {key} is {} bytes, over the {max} byte limit",
+                meta.size
+            )));
+        }
+        self.get_object(key).await
     }
 
     async fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
@@ -324,6 +350,11 @@ impl S3Remote {
         let mut out = Vec::new();
         while let Some(item) = stream.next().await {
             out.push(item.map_err(|error| store_failed(&error))?);
+            if out.len() > 1_000_000 {
+                return Err(SyncError::corrupt(
+                    "the bucket listing is over a million objects",
+                ));
+            }
         }
         Ok(out)
     }
@@ -331,6 +362,37 @@ impl S3Remote {
     /// What the server's clock says now, by writing and reading a probe
     /// lease object. Falls back to `fallback_ms` when the probe fails, which
     /// keeps a lease looking live longer (the safe direction).
+    /// Start times of the upload leases active at `probe_now`
+    /// (server clock): a lease object's last-modified time is its
+    /// creation time.
+    async fn active_lease_starts(&self, probe_now: u64) -> Result<Vec<u64>> {
+        let mut starts = Vec::new();
+        for meta in self.list_prefix("leases/").await? {
+            let name = meta.location.filename().unwrap_or_default();
+            if !name.ends_with(".json") || name.starts_with(".probe-") {
+                continue;
+            }
+            let created = last_modified_ms(&meta);
+            let ttl_ms = match self
+                .get_object_capped(
+                    meta.location.as_ref(),
+                    tidepack_store::storage::MAX_SMALL_BLOB as u64,
+                )
+                .await?
+            {
+                Some((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|value| value.get("ttl_ms").and_then(|v| v.as_u64()))
+                    .unwrap_or(0),
+                None => 0,
+            };
+            if created.saturating_add(ttl_ms) > probe_now {
+                starts.push(created);
+            }
+        }
+        Ok(starts)
+    }
+
     async fn server_now_ms(&self, fallback_ms: u64) -> u64 {
         let mut random = [0u8; 8];
         if getrandom::fill(&mut random).is_err() {
@@ -354,7 +416,10 @@ impl S3Remote {
         hidden: &HiddenRef,
     ) -> Result<Option<(RemoteRef, RefState, ObjectMeta)>> {
         let key = ref_key(&self.prefix, hidden);
-        let Some((bytes, meta)) = self.get_object(&key).await? else {
+        let Some((bytes, meta)) = self
+            .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
+            .await?
+        else {
             return Ok(None);
         };
         if bytes.len() > tidepack_store::storage::MAX_SMALL_BLOB {
@@ -420,7 +485,7 @@ impl Remote for S3Remote {
             None => false,
             Some(_) => {
                 let (bytes, _) = self
-                    .get_object(&key)
+                    .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
                     .await?
                     .ok_or_else(|| corrupt("the config object vanished"))?;
                 let (found, _) = parse_config(&bytes)?;
@@ -487,7 +552,7 @@ impl Remote for S3Remote {
         self.said_hello()?;
         let key = config_key(&self.prefix);
         let (bytes, _) = self
-            .get_object(&key)
+            .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
             .await?
             .ok_or_else(|| not_found("the repository config"))?;
         Ok(parse_config(&bytes)?.1)
@@ -502,7 +567,10 @@ impl Remote for S3Remote {
                 continue;
             }
             let key = join_key(&self.prefix, &format!("keys/{name}"));
-            let Some((bytes, _)) = self.get_object(&key).await? else {
+            let Some((bytes, _)) = self
+                .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
+                .await?
+            else {
                 continue;
             };
             files.push(KeyFile { name, bytes });
@@ -636,7 +704,7 @@ impl Remote for S3Remote {
         for id in ids {
             let key = idx_key(&self.prefix, id);
             let (bytes, _) = self
-                .get_object(&key)
+                .get_object_capped(&key, 16 * 1024 * 1024 + 8)
                 .await?
                 .ok_or_else(|| not_found("a pack index"))?;
             out.push((*id, bytes));
@@ -673,6 +741,11 @@ impl Remote for S3Remote {
         let mut replies: Vec<Vec<u8>> = vec![Vec::new(); ranges.len()];
         match plan_ranges(meta.size, ranges) {
             RangePlan::Whole => {
+                if meta.size > tidepack_store::storage::MAX_PACK_LEN {
+                    return Err(SyncError::corrupt(
+                        "a pack reply is over the pack size limit",
+                    ));
+                }
                 let (bytes, _) = self
                     .get_object(&key)
                     .await?
@@ -899,7 +972,10 @@ impl Remote for S3Remote {
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         lease_ttl_check(ttl_ms)?;
         let key = lease_key(&self.prefix, &lease.id);
-        let holder = match self.get_object(&key).await? {
+        let holder = match self
+            .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
+            .await?
+        {
             Some((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
                 .and_then(|value| {
@@ -934,7 +1010,10 @@ impl Remote for S3Remote {
         self.said_hello()?;
         let mut marks: HashMap<PackId, u64> = HashMap::new();
         for meta in self.list_prefix("gc/marks/").await? {
-            let Some((bytes, _)) = self.get_object(meta.location.as_ref()).await? else {
+            let Some((bytes, _)) = self
+                .get_object_capped(meta.location.as_ref(), 16 * 1024 * 1024)
+                .await?
+            else {
                 continue;
             };
             if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
@@ -996,7 +1075,10 @@ impl Remote for S3Remote {
         // Earliest mark per pack across every marks object.
         let mut marks: HashMap<PackId, u64> = HashMap::new();
         for meta in self.list_prefix("gc/marks/").await? {
-            let Some((bytes, _)) = self.get_object(meta.location.as_ref()).await? else {
+            let Some((bytes, _)) = self
+                .get_object_capped(meta.location.as_ref(), 16 * 1024 * 1024)
+                .await?
+            else {
                 continue;
             };
             if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
@@ -1014,24 +1096,7 @@ impl Remote for S3Remote {
         // falls back to 0, which keeps every lease and every grace
         // period closed (the safe direction).
         let probe_now = self.server_now_ms(0).await;
-        let mut lease_starts: Vec<u64> = Vec::new();
-        for meta in self.list_prefix("leases/").await? {
-            let name = meta.location.filename().unwrap_or_default();
-            if !name.ends_with(".json") || name.starts_with(".probe-") {
-                continue;
-            }
-            let created = last_modified_ms(&meta);
-            let ttl_ms = match self.get_object(meta.location.as_ref()).await? {
-                Some((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .and_then(|value| value.get("ttl_ms").and_then(|v| v.as_u64()))
-                    .unwrap_or(0),
-                None => 0,
-            };
-            if created.saturating_add(ttl_ms) > probe_now {
-                lease_starts.push(created);
-            }
-        }
+        let mut lease_starts = self.active_lease_starts(probe_now).await?;
         let mut deleted: Vec<PackId> = Vec::new();
         let mut kept: Vec<(PackId, String)> = Vec::new();
         for pack in pack_ids {
@@ -1051,6 +1116,18 @@ impl Remote for S3Remote {
                 kept.push((*pack, "grace".to_owned()));
                 continue;
             }
+            if !lease_starts.is_empty() {
+                kept.push((*pack, "lease".to_owned()));
+                continue;
+            }
+            // S3 has no lock to make this atomic: re-list leases
+            // immediately before deleting, so a push that acquired a
+            // lease after the sweep began (and may have skipped
+            // uploading this pack as present) still blocks the
+            // delete. The remaining window is this listing-to-delete
+            // gap, narrowed to milliseconds; the grace period is the
+            // backstop when a lease is still not visible.
+            lease_starts = self.active_lease_starts(probe_now).await?;
             if !lease_starts.is_empty() {
                 kept.push((*pack, "lease".to_owned()));
                 continue;
