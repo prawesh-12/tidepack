@@ -164,7 +164,7 @@ Notes:
 | `repo_id` | 16 bytes |
 | `sealed_config` | record type 2 (see [encryption](encryption.md)): JSON `{"v":1,"workspace_name":…,"chunk":{"algorithm":"phte-v1","small_file_max":…,"min_len":…,"max_len":…,"lambda_log2":…,"window":…}}`, associated-data context `config` |
 | `created_at_ms` | integer, Unix milliseconds |
-| `created_by_version` | text, e.g. `tidepack 0.1.0` |
+| `created_by_version` | text, for example `tidepack 0.1.0` |
 | `remote_gc_ms:<remote>` | integer, time of the last successful gc of that remote |
 | `active_side_ref:<ref>` | text, the side ref this machine's snapshots of `<ref>` go to while another machine owns it ([ownership](wire-protocol.md#ownership)); removed when this machine claims `<ref>` |
 

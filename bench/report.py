@@ -145,7 +145,7 @@ def main():
         return hf_median_ms(RAW / f"{workload}-{section}.json")
 
     lines = []
-    lines.append(f"# Benchmark results — {date} ({machine})")
+    lines.append(f"# Benchmark results ({date}, {machine})")
     lines.append("")
     lines.append("Measured with `bench/run.sh` (hyperfine timings, warm cache) and")
     lines.append("`bench/engine` (storage engines, chunker speed, security costs).")
@@ -194,7 +194,7 @@ def main():
     lines.append("Hook budget (plan 22): under 300 ms warm on the `rust` workload.")
     rust_hook = med("rust", "hook-snap")
     if rust_hook is not None:
-        lines.append(f"Measured rust hook snap: **{fmt_ms(rust_hook)}** — {'within' if rust_hook < 300 else 'OVER'} budget.")
+        lines.append(f"Measured rust hook snap: **{fmt_ms(rust_hook)}**. {'Within' if rust_hook < 300 else 'Over'} the 300 ms budget.")
     lines.append("")
 
     # Comparisons.
@@ -251,13 +251,13 @@ def main():
     for name, w in workloads.items():
         pct = w.get("push_second_pct")
         verdict = "within" if pct is not None and pct < 5 else "OVER"
-        lines.append(f"- Second push bytes < 5% of first ({name}): {pct:.3f}% — {verdict}." if pct is not None else f"- Second push bytes ({name}): not measured.")
+        lines.append(f"- Second push bytes < 5% of first ({name}): {pct:.3f}%. {'Within' if pct is not None and pct < 5 else 'Over'} budget." if pct is not None else f"- Second push bytes ({name}): not measured.")
     rebuild = hf_median_ms(RAW / "rust-hook-rebuild.json")
     if rebuild is not None:
-        lines.append(f"- Hook snap after a 100 MB binary rewrite (rust): {fmt_ms(rebuild)} — recorded, no budget (plan 22).")
+        lines.append(f"- Hook snap after a 100 MB binary rewrite (rust): {fmt_ms(rebuild)}. Recorded, no budget (plan 22).")
     rescan = hf_median_ms(RAW / "rescan.json")
     if rescan is not None:
-        lines.append(f"- Rescan of 100,000 unchanged files (no-change snap): {fmt_ms(rescan)} — {'within' if rescan < 1500 else 'OVER'} the 1.5 s budget.")
+        lines.append(f"- Rescan of 100,000 unchanged files (no-change snap): {fmt_ms(rescan)}. {'Within' if rescan < 1500 else 'Over'} the 1.5 s budget.")
     lines.append("")
 
     # Engine comparison.
@@ -300,13 +300,13 @@ def main():
             lines.append(f"- Keyed Chk-PHTE chunker: **{chunker['phte_mbps_per_core']:.0f} MB/s per core** "
                          f"({chunker['phte_chunks_per_run'][0]} chunks over {fmt_bytes(chunker['bytes'])}).")
             lines.append(f"- FastCDC v2020 (bench-only baseline, same min/avg/max shape): {chunker['fastcdc_mbps_per_core']:.0f} MB/s per core.")
-            lines.append(f"- Keyed chunker budget: at least 70 MB/s — {'within' if chunker['phte_mbps_per_core'] >= 70 else 'UNDER'}. "
+            lines.append(f"- Keyed chunker budget: at least 70 MB/s. {'Within' if chunker['phte_mbps_per_core'] >= 70 else 'Under'} budget. "
                          "The gap is the price of keyed boundaries (AES + field arithmetic per position); "
                          "small files skip the chunker entirely.")
             lines.append("")
         if padding:
             lines.append(f"- Sealing + Padmé padding overhead on incompressible chunks: **{padding['overhead_pct']:.1f}%** "
-                         f"of plaintext ({fmt_bytes(padding['plain_bytes'])} → {fmt_bytes(padding['stored_bytes'])}). "
+                         f"of plaintext ({fmt_bytes(padding['plain_bytes'])} to {fmt_bytes(padding['stored_bytes'])}). "
                          "Bound is 12%; small objects carry the fixed seal overhead, large ones the padding rule.")
             lines.append("")
         if keyed:
@@ -343,7 +343,7 @@ def main():
             )
         lines.append("")
 
-    # Where Tidepack loses — computed from the tables above.
+    # Where Tidepack loses, computed from the tables above.
     lines.append("## Where Tidepack loses, and why")
     lines.append("")
     computed = []
@@ -362,7 +362,7 @@ def main():
     for name in workloads:
         rf, tf = med(name, "restic-first"), med(name, "first-snap")
         if rf and tf and tf > rf:
-            computed.append(f"- First snap on {name} ({fmt_ms(tf)}) is slower than restic's first backup ({fmt_ms(rf)}): "
+            computed.append(f"- First snap on {name} ({fmt_ms(tf)}) is slower than restic's first backup ({fmt_ms(rf)}). "
                             "Tidepack seals and Padmé-pads every object and builds trees bottom-up; restic compresses only.")
         hk = med(name, "hook-snap")
         if name == "rust" and hk and hk >= 300:

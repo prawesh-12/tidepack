@@ -80,7 +80,7 @@ fn parse_duration_ms(text: &str) -> Result<u64> {
 
 fn resolve_grace(args: &GcArgs) -> Result<u64> {
     // Test seam, debug builds only: the torture tests waive the grace
-    // period entirely. A release binary ignores the variable, so the
+    // period. A release binary ignores the variable, so the
     // 1 h floor below cannot be env-overridden in production.
     #[cfg(debug_assertions)]
     if let Ok(test_ms) = std::env::var("TIDEPACK_GC_TEST_GRACE_MS")
