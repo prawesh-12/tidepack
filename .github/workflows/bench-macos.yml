@@ -1,0 +1,43 @@
+name: macOS benchmarks (manual)
+
+# Dispatch-only: measures the security-cost numbers (chunker speed,
+# padding, keyed ids) on Apple Silicon, which the Linux reference
+# laptop cannot. Downloads as a workflow artifact; the numbers are
+# then recorded in bench/results/ by hand.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bench-macos
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    name: Security-cost benchmarks (Apple Silicon)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.100.1"
+      - name: Build the bench binary
+        run: cargo build --release --manifest-path bench/engine/Cargo.toml
+      - name: Run security-cost measurements
+        run: |
+          mkdir -p bench-out
+          bench/engine/target/release/tidepack-bench chunker --bytes 1073741824 --runs 3 > bench-out/chunker.json
+          bench/engine/target/release/tidepack-bench keyed-id --iters 1000000 > bench-out/keyed-id.json
+          bench/engine/target/release/tidepack-bench padding --dir bench-out/padding-store > bench-out/padding.json
+          cat bench-out/chunker.json bench-out/keyed-id.json bench-out/padding.json
+      - name: Upload measurements
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-bench-${{ github.run_id }}
+          path: bench-out/*.json
