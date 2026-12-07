@@ -213,11 +213,11 @@ stateDiagram-v2
     [*] --> Live : referenced by a snapshot
     Live --> Candidate : gc mark (no snapshot uses it)
     Candidate --> Live : a new snapshot references it again
-    Candidate --> Deleted : grace period passed, fresh mark agrees, no older upload lease
+    Candidate --> Deleted : grace period passed, fresh mark agrees, no active upload lease
     Deleted --> [*]
 ```
 
-Retention forgets old snapshots; unused packs wait out a grace period and a fresh re-check before deletion, and an upload lease still active (locally: one older than the pack's mark) holds them back. Remotes have no key, so a key holder drives their gc, sweeping only packs an earlier run marked, while an SSH store enforces the grace period and leases itself; on S3 the bucket's own timestamps and conditional writes play that part. `tidepack rekey` rewrites the kept history under a new master key to revoke access ([ADR 0015](adr/0015-gc-grace-leases-fresh-mark.md); rules in [gc](formats/gc.md)).
+Retention forgets old snapshots; unused packs wait out a grace period and a fresh re-check before deletion, and any upload lease still active holds them back. Remotes have no key, so a key holder drives their gc, sweeping only packs an earlier run marked, while an SSH store enforces the grace period and leases itself; on S3 the bucket's own timestamps and conditional writes play that part. `tidepack rekey` rewrites the kept history under a new master key to revoke access ([ADR 0015](adr/0015-gc-grace-leases-fresh-mark.md); rules in [gc](formats/gc.md)).
 
 ## Prior art
 Tidepack borrows from [git's object model](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects), [restic's repository format](https://restic.readthedocs.io/en/stable/100_references.html), [Borg's security model](https://borgbackup.readthedocs.io/en/stable/internals/security.html), [Breaking and Fixing Content-Defined Chunking](https://eprint.iacr.org/2025/558), and [fencing tokens](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html). For local parallel forks, [graft](https://github.com/projekt11th/graft) goes further; for live two-way sync, use [Mutagen](https://mutagen.io/documentation/introduction).

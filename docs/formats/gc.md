@@ -50,7 +50,7 @@ A candidate pack is deleted only if **all** of these hold, checked at sweep time
 
 1. `now - marked_ms ≥ grace` (default 24 h; `--grace` accepts values like `24h`, `7d`, `90m`, `1h30m` and refuses anything under 1 h outside tests).
 2. **A fresh mark still finds none of its objects live.**
-3. **No upload lease protects it.** Locally, an active lease created at or before the mark blocks the sweep (a push that started before the mark may be about to reference these objects. Once it ends, it either committed, which makes them live in check 2, or died). On SSH, file and S3 remotes the rule is stricter: *any* active upload lease blocks, which covers the same case.
+3. **No upload lease is active.** Any active upload lease blocks the sweep: a push in flight may already have seen a candidate pack as present and skipped uploading its objects, whether it started before or after the mark. The check runs under the store lock, so lease creation and the sweep cannot interleave; once the push ends it either committed, which makes its objects live in check 2, or died. On SSH, file and S3 remotes the remote enforces the same rule itself.
 
 **Delete order (local).** In one writer transaction per batch of at most 1,000 `objects` rows: delete the pack's `objects` rows, then its `packs` row, then its `gc_candidates` row; COMMIT; **then** unlink the pack file. A crash between commit and unlink leaves an orphan file, which the next run removes. Never the reverse order. If any pack was deleted, the stat cache is emptied (a cached chunk list could name a deleted chunk; the next snap re-reads files once).
 

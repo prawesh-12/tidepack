@@ -16,11 +16,11 @@ Old snapshots must be forgotten and unused data deleted, or stores grow forever.
 
 ## Decision
 - Retention forgets old snapshots. By default it keeps every ref's head (side refs and forks included), the newest 50, the newest per hour for 48 hours and the newest per day for 30 days. Side refs are deleted only by the user, never by gc.
-- A pack nothing uses is marked as a candidate. It's deleted only when **all three** hold: the grace period (24 h by default) has passed since marking; a fresh mark in this gc run still finds none of its objects live; and no upload lease that started before the mark is still active. Every push holds an upload lease.
+- A pack nothing uses is marked as a candidate. It's deleted only when **all three** hold: the grace period (24 h by default) has passed since marking; a fresh mark in this gc run still finds none of its objects live; and no upload lease is active. Every push holds an upload lease, and any active lease blocks a sweep because a push may already have seen a candidate pack as present and skipped uploading its objects.
 - Index rows are deleted first, in batches of up to 1,000 through the writer; the pack file is unlinked after the commit. A crash in between leaves an orphan file, which a later run removes.
 - Mostly-dead packs are repacked: their live entries' stored bytes are copied into new packs, without decrypting or recompressing.
 - After gc, `PRAGMA incremental_vacuum` returns space from `meta.db` (created with `auto_vacuum = INCREMENTAL`).
-- **Remotes hold no key, so gc of a remote is driven by a client that has one.** The client marks; an SSH store records mark times with its own clock and refuses to delete before the grace period or past an older upload lease, so a buggy or hostile client can't skip the rules. On S3 the client does everything, using S3's timestamps as the clock.
+- **Remotes hold no key, so gc of a remote is driven by a client that has one.** The client marks; an SSH store records mark times with its own clock and refuses to delete before the grace period or while any upload lease is active, so a buggy or hostile client can't skip the rules. On S3 the client does everything, using S3's timestamps as the clock.
 - **`tidepack rekey`** is the real way to revoke access: a new master key, every kept snapshot rewritten under it, then the old repository removed through the same grace-period rules.
 
 ## Consequences

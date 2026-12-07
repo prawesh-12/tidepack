@@ -391,6 +391,10 @@ fn sweep_packs(
     dry_run: bool,
 ) -> Result<LocalSweepOutcome> {
     let leases = store.db().leases()?;
+    // Any active upload lease blocks: a push that started after the
+    // mark may already have seen this pack as present and skipped
+    // uploading its objects. Re-checked under the store lock below.
+    let active_lease = leases.iter().any(|lease| lease.expires_ms > now_ms);
     let by_pack: HashMap<PackId, &PackGcStat> =
         stats.iter().map(|stat| (stat.info.id, stat)).collect();
     let mut eligible: Vec<PackId> = Vec::new();
@@ -402,10 +406,7 @@ fn sweep_packs(
         if stat.live_bytes > 0 {
             continue;
         }
-        let blocked_by_lease = leases
-            .iter()
-            .any(|lease| lease.expires_ms > now_ms && lease.created_ms <= *marked as u64);
-        if blocked_by_lease {
+        if active_lease {
             waiting.push((*pack, *marked));
             continue;
         }
@@ -439,15 +440,27 @@ fn sweep_packs(
     let mut freed: u64 = 0;
     for batch in &batches {
         let batch = batch.clone();
-        // Re-mark under the lock: write_db holds the store lock,
-        // so no snap can commit (and dedupe-revive a chunk in a
-        // candidate pack) between this check and the row deletes.
-        // The eligibility stats above are only a prefilter. Packs
-        // found live again stay candidates for the next run's mark.
-        let (to_delete, revived): (Vec<PackId>, Vec<PackId>) = store.write_db(|tx| {
+        // Re-check under the lock: write_db holds the store lock, so
+        // no snap can commit (and dedupe-revive a chunk in a candidate
+        // pack) and no push can acquire an upload lease between these
+        // checks and the row deletes. The eligibility stats above are
+        // only a prefilter; packs found live again or blocked by a
+        // lease stay candidates for the next run.
+        let (to_delete, kept): (Vec<PackId>, Vec<PackId>) = store.write_db(|tx| {
+            // A push holds its lease while it decides what is missing.
+            // If it saw a candidate pack as present it will not upload
+            // those objects again, so any active lease keeps the batch.
+            let active_lease: bool = tx.query_row(
+                "SELECT count(*) > 0 FROM leases WHERE expires_ms > ?1",
+                [now_ms as i64],
+                |row| row.get(0),
+            )?;
+            if active_lease {
+                return Ok((Vec::new(), batch.clone()));
+            }
             let live = mark_live(store)?;
             let mut to_delete = Vec::new();
-            let mut revived = Vec::new();
+            let mut kept = Vec::new();
             for pack in &batch {
                 let mut stmt = tx.prepare_cached("SELECT id FROM objects WHERE pack_id = ?1")?;
                 let ids: Vec<ObjectId> = stmt
@@ -456,7 +469,7 @@ fn sweep_packs(
                     .collect::<Result<Vec<_>>>()?;
                 drop(stmt);
                 if ids.iter().any(|id| live.contains(id)) {
-                    revived.push(*pack);
+                    kept.push(*pack);
                     continue;
                 }
                 tx.execute(
@@ -473,9 +486,9 @@ fn sweep_packs(
                 )?;
                 to_delete.push(*pack);
             }
-            Ok((to_delete, revived))
+            Ok((to_delete, kept))
         })?;
-        for pack in revived {
+        for pack in kept {
             if let Some(marked) = marked_by_pack.get(&pack) {
                 waiting.push((pack, *marked));
             }
@@ -611,7 +624,7 @@ pub struct GcReport {
 /// sweep under grace and lease checks, orphan cleanup, and SQLite
 /// housekeeping. Ordering is the safety story: a pack is deleted only
 /// when this run's fresh mark still finds it dead, its grace has
-/// passed, and no upload lease older than its mark is active.
+/// passed, and no upload lease is active.
 pub fn run_gc(store: &Store, options: &GcOptions) -> Result<GcReport> {
     let now = options.now_ms;
     let meta_db_before = meta_db_size(store);
@@ -1118,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_not_blocked_by_new_lease() {
+    fn sweep_blocked_by_new_lease() {
         let env = TestEnv::new();
         let (store, _chunk, pack) = dead_pack_setup(&env);
         run_gc(&store, &gc_options(HOUR_MS, T0 + 2000)).unwrap();
@@ -1130,10 +1143,13 @@ mod tests {
             .find(|(id, _)| *id == pack)
             .map(|(_, at)| at)
             .unwrap();
+        // A push that starts after the mark can still have seen this
+        // pack as present and skipped uploading its objects.
         insert_lease(&store, "lease-new", (marked + 5) as u64, T0 + 10_000_000);
         let report = run_gc(&store, &gc_options(0, T0 + 3000)).unwrap();
-        assert!(report.packs_deleted >= 1, "{report:?}");
-        assert!(!store.dirs().pack_path(&pack).exists());
+        assert_eq!(report.packs_deleted, 0);
+        assert!(report.waiting.iter().any(|(id, _)| *id == pack));
+        assert!(store.dirs().pack_path(&pack).exists());
     }
 
     #[test]
