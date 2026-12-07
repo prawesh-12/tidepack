@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      checks: read
       contents: write
       pull-requests: write
     steps:
@@ -49,10 +50,8 @@ jobs:
         run: python3 bench/nightly-compare.py
       # Results land by PR, not by direct push: main's branch
       # protection requires green checks on the pushed commit, which
-      # a direct bot push can never satisfy. The PR's checks do not
-      # trigger on their own (token-created PRs skip pull_request
-      # runs), so CI is dispatched explicitly on the branch, then
-      # the PR is merged by the same token.
+      # a direct bot push can never satisfy. Dispatch CI on the branch
+      # and wait for that run before merging the results.
       - name: Commit results to bench/results/ci
         env:
           GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
@@ -70,6 +69,7 @@ jobs:
           branch="bench/nightly-$(date +%F)-${GITHUB_RUN_ID}"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:"refs/heads/$branch"
           gh pr create --title "bench: nightly results $(date +%F)" --body "Automated nightly benchmark results from the Nightly benchmarks workflow." --head "$branch" --base main
-          gh workflow run ci.yml --ref "$branch"
-          gh pr checks "$branch" --watch --fail-fast
-          gh pr merge "$branch" --squash --delete-branch
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            -H "X-GitHub-Api-Version: 2026-03-10" -f ref="$branch" --jq '.workflow_run_id')
+          gh run watch "$run_id" --exit-status --interval 30
+          gh pr merge "$branch" --match-head-commit "$(git rev-parse HEAD)" --squash --delete-branch

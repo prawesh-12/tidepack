@@ -8,7 +8,6 @@ use rustix::fs::{AtFlags, Mode, OFlags};
 use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -331,14 +330,14 @@ fn settings_dir(file: &Path, create: bool) -> Result<Option<OwnedFd>> {
     }
 }
 
-fn settings_bytes(dir: &OwnedFd, file: &Path) -> Result<Option<(Vec<u8>, u32)>> {
+fn settings_bytes(dir: &OwnedFd, file: &Path) -> Result<Option<(Vec<u8>, Mode)>> {
     let mut opened =
         match tidepack_scan::beneath::regular(dir, file.file_name().context("missing filename")?) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
         };
-    let mode = opened.metadata()?.permissions().mode() & 0o777;
+    let mode = Mode::from_raw_mode(rustix::fs::fstat(&opened)?.st_mode & 0o777);
     let mut bytes = Vec::new();
     opened.read_to_end(&mut bytes)?;
     Ok(Some((bytes, mode)))
@@ -388,7 +387,7 @@ fn write_atomic(
     dir: &OwnedFd,
     file: &Path,
     text: &str,
-    original: Option<&(Vec<u8>, u32)>,
+    original: Option<&(Vec<u8>, Mode)>,
 ) -> Result<()> {
     let name = file.file_name().context("missing settings filename")?;
     if settings_bytes(dir, file)?.as_ref() != original {
@@ -412,8 +411,8 @@ fn write_atomic(
         let mut random = [0u8; 8];
         getrandom::fill(&mut random).map_err(std::io::Error::other)?;
         let temp = format!(".hooks-tmp-{}", hex::encode(random));
-        let mode = original.map_or(0o600, |(_, mode)| *mode);
-        let fd = match rustix::fs::openat(dir, &temp, flags, Mode::from_raw_mode(mode)) {
+        let mode = original.map_or(Mode::RUSR | Mode::WUSR, |(_, mode)| *mode);
+        let fd = match rustix::fs::openat(dir, &temp, flags, mode) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::EXIST) => continue,
             Err(e) => return Err(e.into()),
