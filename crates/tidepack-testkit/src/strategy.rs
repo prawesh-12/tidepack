@@ -41,7 +41,24 @@ pub fn arb_tree(cfg: TreeGenConfig) -> impl Strategy<Value = TreeModel> {
             }
             tree
         })
+        // macOS limits an absolute path to 1024 bytes, including the NUL.
+        // Reserve 255 bytes for the temporary root; count each separator below.
+        .prop_filter("fits under a temporary workspace", |tree| {
+            paths_fit(tree, 768)
+        })
         .boxed()
+}
+
+fn paths_fit(tree: &TreeModel, remaining: usize) -> bool {
+    tree.entries.iter().all(|(name, node)| {
+        let Some(left) = remaining.checked_sub(1 + name.len()) else {
+            return false;
+        };
+        match node {
+            NodeModel::Dir { children, .. } => paths_fit(children, left),
+            _ => true,
+        }
+    })
 }
 
 /// Drop sibling entries whose names collide under case folding or
