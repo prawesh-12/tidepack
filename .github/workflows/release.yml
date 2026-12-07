@@ -9,6 +9,7 @@ permissions: {}
 # dist matches the tag version to the Cargo package version.
 on:
   pull_request:
+    paths-ignore: ["README.md"]
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
