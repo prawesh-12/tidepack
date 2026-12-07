@@ -44,6 +44,9 @@ jobs:
       - name: Fuzz ${{ matrix.target }} for 10 minutes
         env:
           FUZZ_TARGET: "${{ matrix.target }}"
+          # The repo pins stable in rust-toolchain.toml, which would
+          # override the installed nightly for cargo-fuzz's builds.
+          RUSTUP_TOOLCHAIN: nightly-2026-09-01
         run: cargo fuzz run "$FUZZ_TARGET" -- -max_total_time=600
       - name: Upload crash artifacts
         if: failure()
