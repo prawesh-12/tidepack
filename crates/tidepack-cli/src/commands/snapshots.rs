@@ -12,7 +12,7 @@ use tidepack_scan::{ExcludeReason, ScanWarning, scan};
 use tidepack_store::SnapshotRow;
 use tidepack_store::store::now_ms;
 
-use tidepack_agents::{AgentKind, SessionAdapter, adapters, capture_into};
+use tidepack_agents::{AgentKind, SessionAdapter, adapters, put_captured};
 use tidepack_store::CommitRequest;
 
 use crate::cli::{LogArgs, ShowArgs, SnapArgs};
@@ -64,14 +64,19 @@ pub(crate) fn capture_sessions_tree(
     if enabled.is_empty() {
         return Ok(None);
     }
+    let hints: Vec<(AgentKind, String)> = last_session.into_iter().collect();
+    // Discover first: with nothing captured there is no transaction
+    // at all (no empty commit, no lock wait).
+    let Some(files) = tidepack_agents::capture_files(&enabled, workspace, &hints)? else {
+        return Ok(None);
+    };
     let txn = store.begin_write_with(tidepack_store::WriteOptions {
         lock_timeout,
         ..tidepack_store::WriteOptions::default()
     })?;
-    let hints: Vec<(AgentKind, String)> = last_session.into_iter().collect();
-    let id = capture_into(store, &txn, &enabled, workspace, &hints)?;
+    let id = put_captured(store, &txn, &files)?;
     txn.commit(CommitRequest::default())?;
-    Ok(id)
+    Ok(Some(id))
 }
 
 pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {

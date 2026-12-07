@@ -17,5 +17,5 @@ The S3 remote runs in the Tidepack client process and holds the repository keys 
 
 ## Consequences
 - A bucket remote never exposes ref versions, fences, owners or lease expiries in plaintext; it does expose object timestamps (`last_modified`), which the lease arithmetic needs.
-- A malicious or buggy client can seal any record it likes — it could do that through `serve` too, where the fence check is the only barrier. The conditional write stops two well-behaved clients overwriting each other, which is the race that matters.
+- A malicious or buggy client can seal any record it likes. It could do that through `serve` too, where the fence check is the only barrier. The conditional write stops two well-behaved clients overwriting each other, which is the race that matters.
 - A Tidepack process talking to a bucket must hold the repository keys before it can read or move refs. Reading packs, footers, the config object and key files needs none, so a store can be created from a bucket before its keys are unlocked.

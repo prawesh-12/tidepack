@@ -68,7 +68,13 @@ fn fake_ssh(devbox: &TestEnv, name: &str, cut_after: Option<u64>) -> PathBuf {
     script.push_str(&env_var("CODEX_HOME", paths.codex_home()));
     script.push_str(&format!("export PATH={}:\"$PATH\"\n", quote(&dir)));
     match cut_after {
-        Some(bytes) => script.push_str(&format!("head -c {bytes} | sh -c \"$1\"\n")),
+        // A streaming forwarder with a byte cap, forwarding each
+        // read at once. Buffered variants (head -c on macOS, buffered
+        // python reads) can stall the transfer until timeouts fire
+        // with nothing landed.
+        Some(bytes) => script.push_str(&format!(
+            "python3 -c 'import os\nleft={bytes}\nwhile left:\n chunk=os.read(0,min(65536,left))\n if not chunk: break\n os.write(1,chunk); left-=len(chunk)' | sh -c \"$1\"\n"
+        )),
         None => script.push_str("exec sh -c \"$1\"\n"),
     }
     let path = dir.join(name);

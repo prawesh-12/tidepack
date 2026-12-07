@@ -27,7 +27,7 @@ pub fn sub_mod_p(left: u128, right: u128) -> u128 {
 
 /// Multiply two field elements.
 ///
-/// The 256-bit product is formed from four `u64 × u64 → u128` products. Then
+/// The 256-bit product is formed from four `u64 × u64` products widened to `u128`. Then
 /// `2^127 ≡ 1 (mod P)` folds the high half onto the low half:
 /// `x mod P = (x & P) + (x >> 127)`, applied twice, followed by a conditional
 /// subtract. Operands are below `P < 2^127`, so the product is below `2^254`

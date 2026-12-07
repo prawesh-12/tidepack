@@ -45,6 +45,24 @@ fn moved(decoded: &str, old: &str, new: &str) -> String {
     format!("{new}{}", &decoded[old.len()..])
 }
 
+/// `decoded` rewritten from `old` to `new` when it names `old` or a
+/// path under it — by string, or by canonical path when the strings
+/// differ only in spelling (macOS `/var` vs `/private/var`).
+/// `None` when `decoded` is somewhere else entirely.
+fn moved_value(decoded: &str, old: &str, new: &str) -> Option<String> {
+    if under(decoded, old) {
+        return Some(moved(decoded, old, new));
+    }
+    let decoded_canonical = std::fs::canonicalize(decoded).ok()?;
+    let old_canonical = std::fs::canonicalize(old).ok()?;
+    let rest = decoded_canonical.strip_prefix(&old_canonical).ok()?;
+    if rest.as_os_str().is_empty() {
+        Some(new.to_owned())
+    } else {
+        Some(format!("{new}/{}", rest.to_string_lossy()))
+    }
+}
+
 /// Find the JSON string literal for `key` in `line` starting at `from`:
 /// returns its byte span (quotes included) and decoded value. JSON string
 /// bodies are scanned honouring backslash escapes, so a quote inside a
@@ -114,13 +132,13 @@ fn rewrite_claude_line(line: &[u8], old: &str, new: &str) -> Vec<u8> {
     let Some(cwd) = value.get("cwd").and_then(|v| v.as_str()) else {
         return line.to_vec();
     };
-    if !under(cwd, old) {
+    let Some(moved_cwd) = moved_value(cwd, old, new) else {
         return line.to_vec();
-    }
+    };
     let mut from = 0;
     while let Some((lo, hi, decoded)) = string_span(line, "cwd", from) {
         if decoded == cwd {
-            return splice(line, (lo, hi), &moved(&decoded, old, new));
+            return splice(line, (lo, hi), &moved_cwd);
         }
         from = hi;
     }
@@ -144,12 +162,12 @@ fn rewrite_codex_line(line: &[u8], old: &str, new: &str) -> Vec<u8> {
     };
     let mut out = line.to_vec();
     if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str())
-        && under(cwd, old)
+        && let Some(moved_cwd) = moved_value(cwd, old, new)
     {
         let mut from = 0;
         while let Some((lo, hi, decoded)) = string_span(&out, "cwd", from) {
             if decoded == cwd {
-                out = splice(&out, (lo, hi), &moved(&decoded, old, new));
+                out = splice(&out, (lo, hi), &moved_cwd);
                 break;
             }
             from = hi;
@@ -161,11 +179,10 @@ fn rewrite_codex_line(line: &[u8], old: &str, new: &str) -> Vec<u8> {
             .and_then(|v| v.as_array())
     {
         for root in roots.iter().filter_map(|v| v.as_str()) {
-            if !under(root, old) {
+            let Some(moved_root) = moved_value(root, old, new) else {
                 continue;
-            }
+            };
             let needle = serde_json::to_string(root).unwrap_or_default();
-            let moved_root = moved(root, old, new);
             let encoded = serde_json::to_string(&moved_root).unwrap_or_default();
             // Replace every occurrence of this exact string literal.
             let mut rebuilt = Vec::with_capacity(out.len());

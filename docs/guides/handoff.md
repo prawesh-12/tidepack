@@ -1,6 +1,6 @@
 # Handoff: moving a workspace and its conversation to another machine
 
-`handoff` snapshots the workspace (including agent session files), pushes what's new to a remote, and gives up ownership in the same compare-and-swap that moves the ref — there is no moment where the remote has the new snapshot but this machine still owns the workspace. `resume` on the other machine pulls it, claims ownership, restores the folder (at any path), places the agent session with its recorded paths rewritten, and prints the command that continues the conversation.
+`handoff` snapshots the workspace (including agent session files), pushes what's new to a remote, and gives up ownership in the same compare-and-swap that moves the ref. There is no moment where the remote has the new snapshot but this machine still owns the workspace. `resume` on the other machine pulls it, claims ownership, restores the folder (at any path), places the agent session with its recorded paths rewritten, and prints the command that continues the conversation.
 
 ```sh
 # on the laptop, in the workspace:
@@ -37,7 +37,7 @@ tidepack resume shop-api --launch         # resume, then run the agent's resume 
 How `resume` finds things:
 
 - With `--from <url>`, it learns the repository id from the remote (the bucket's config object, a folder listing, or the id given as the workspace argument for `ssh://`), creates a local store from the remote's sealed config and key files when this machine has none, then pulls.
-- Without `--from`, it searches this machine's stores by workspace name (or repository id prefix). If the workspace you run it in (or any remote this store has synced with) holds the ref, that remote is the source of truth; otherwise this machine's own store is — the case where the machine you're resuming on *is* the ssh remote. Several matches are listed with their ids; name one to choose.
+- Without `--from`, it searches this machine's stores by workspace name (or repository id prefix). If the workspace you run it in (or any remote this store has synced with) holds the ref, that remote is the source of truth; otherwise this machine's own store is the source. That is the case where the machine you are resuming on *is* the ssh remote. Several matches are listed with their ids; name one to choose.
 - The folder is `--to` if given, else this repository's existing checkout on this machine, else the folder recorded in the snapshot when it doesn't exist or is empty. Anything else is an error asking for `--to`.
 - The ref is claimed before anything is restored. If another machine owns it under a live lease, resume refuses (exit 3) and names that machine; `--force` takes it anyway, and `--force` also backs up (rather than refuses) session files that differ on this machine.
 - If the folder is an existing checkout, its current state is snapped first, exactly as `restore` saves before restoring.

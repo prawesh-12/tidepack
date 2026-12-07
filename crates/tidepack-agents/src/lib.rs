@@ -524,17 +524,18 @@ pub(crate) fn format_known(kind: AgentKind, files: &[CapturedFile]) -> bool {
     })
 }
 
-/// Capture every enabled adapter's sessions for `workspace` into the
-/// store under one write transaction, and return the sessions tree id.
+/// Discover and export every enabled adapter's captured files for
+/// `workspace` (manifest included, sorted), or `None` when nothing
+/// was captured. No store transaction is opened: callers begin one
+/// only when this returns `Some`, so an empty capture never commits
+/// (nor takes the store lock).
 /// `hints` gives a preferred last session per agent (from a hook's
 /// `session_id`); without one, the most recently modified session wins.
-pub fn capture_into(
-    store: &Store,
-    txn: &WriteTxn,
+pub fn capture_files(
     adapters: &[&dyn SessionAdapter],
     workspace: &Path,
     hints: &[(AgentKind, String)],
-) -> Result<Option<ObjectId>> {
+) -> Result<Option<Vec<CapturedFile>>> {
     let mut captured: Vec<CapturedFile> = Vec::new();
     let mut manifest = Manifest {
         v: 1,
@@ -569,7 +570,13 @@ pub fn capture_into(
         bytes: manifest.to_bytes(),
     });
     captured.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(Some(put_tree(store, txn, &captured)?))
+    Ok(Some(captured))
+}
+
+/// Chunk, seal and tree `files` (from `capture_files`) into the
+/// store under `txn`; returns the sessions tree id.
+pub fn put_captured(store: &Store, txn: &WriteTxn, files: &[CapturedFile]) -> Result<ObjectId> {
+    put_tree(store, txn, files)
 }
 
 fn agent_manifest(

@@ -1,6 +1,6 @@
 # Automatic snapshots from agent hooks
 
-Snapshot at the end of every agent turn, so every state you might want back exists, and `tidepack restore @-1` undoes exactly one turn — including edits the agent made through its shell, which the agent's own rewind cannot see.
+Snapshot at the end of every agent turn, so every state you might want back exists, and `tidepack restore @-1` undoes exactly one turn. That includes edits the agent made through its shell, which the agent's own rewind cannot see.
 
 ```sh
 tidepack hooks install claude
@@ -38,10 +38,10 @@ After installing for Codex, open Codex and run `/hooks` to review and trust the 
 
 `tidepack snap --hook <agent>` reads the JSON the agent sends on stdin (working folder, session id), finds the workspace from its `cwd`, and snapshots with the session captured and named in the snapshot message (`turn end (claude, session 3b5f9abc)`). Guarantees:
 
-- It always exits 0 and prints nothing on stdout — exit code 2, which would block the agent from stopping, is never produced.
+- It always exits 0 and prints nothing on stdout. Exit code 2, which would block the agent from stopping, is never produced.
 - Outside a Tidepack workspace it exits 0 silently, so a `--user` install is harmless everywhere else.
 - It waits at most 10 seconds for a busy store, then skips the turn.
 - Errors and timings go to `$TIDEPACK_STATE_DIR/hook.log` (one line each, rotated at 1 MiB keeping one old file). With `--quiet` (as installed), the only stderr output ever is one line on failure: `tidepack: snapshot skipped (see <log path>)`.
 - If this machine no longer owns the ref (after a handoff), the snapshot goes to the side ref, noted in the log.
 
-The per-turn budget is under 300 ms for small changes with a warm stat cache; a rebuild that rewrites a 100 MB binary costs a second or two of chunking and compression — leave such folders out of `[include].ignored` if you don't want them in every turn's snapshot.
+The per-turn budget is under 300 ms for small changes with a warm stat cache; a rebuild that rewrites a 100 MB binary costs a second or two of chunking and compression. Leave such folders out of `[include].ignored` if you don't want them in every turn's snapshot.

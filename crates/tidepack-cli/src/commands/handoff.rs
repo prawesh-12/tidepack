@@ -1,6 +1,6 @@
 //! `tidepack handoff` and `tidepack resume`: move a workspace and its
-//! agent session to another machine, giving up ownership on the way out
-//! and claiming it on arrival.
+//! agent session to another machine. Handoff releases ownership on
+//! the way out. Resume claims it on arrival.
 
 use std::ffi::OsStr;
 use std::fs;

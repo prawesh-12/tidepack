@@ -139,7 +139,7 @@ pub async fn pull(
     // otherwise stall every snap and hook turn for its whole
     // duration). Rows and the ref move only in the final transaction
     // below, so a crash mid-pull leaves at worst unreferenced
-    // objects for gc — no snapshot ever points at missing bytes.
+    // objects for gc. No snapshot ever points at missing bytes.
     // Trees fetched for a truncated snapshot likewise stay as
     // unreferenced objects; gc collects them.
     let mut seen_trees: HashSet<ObjectId> = HashSet::new();

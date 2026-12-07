@@ -149,7 +149,7 @@ flowchart LR
 
 A crash before the SQLite commit (5) leaves the previous state untouched (the new packs are orphans that gc removes). After it the snapshot fully exists. The SQLite commit is the single moment a snapshot starts to exist.
 
-Each arrow is a crash point in test builds. The crash tests kill `tidepack` at every one of them and at random moments, and a power-loss test on [LazyFS](https://github.com/dsrhaslab/lazyfs) drops every unsynced write. After each, `tidepack verify` must pass and the last confirmed snapshot must restore ([ADR 0018](adr/0018-crash-testing-failpoints-and-lazyfs.md), [verify](formats/verify.md)). A restore killed halfway can simply be run again; it also removes the temp files the killed one left.
+Each arrow is a crash point in test builds. The crash tests kill `tidepack` at every one of them and at random moments, and a power-loss test on [LazyFS](https://github.com/dsrhaslab/lazyfs) drops every unsynced write. After each, `tidepack verify` must pass and the last confirmed snapshot must restore ([ADR 0018](adr/0018-crash-testing-failpoints-and-lazyfs.md), [verify](formats/verify.md)). A restore killed halfway can be run again; it also removes the temp files the killed one left.
 
 ## Restore and fork
 Restore takes a snapshot first (so it can be undone), writes only files that differ, reads chunks in pack order, writes each file to a temporary name and renames it into place, and never follows a symlink while writing, so it can't write outside the workspace. It plans every change before making one, so a restore that would lose files no snapshot tracks stops with nothing changed ([restore rules](formats/restore.md)). Fork makes a new folder for a parallel agent from a snapshot, on its own ref `fork/<name>`. It is a restore into an empty folder: files the source folder still holds unchanged (by the stat-cache rule) are cloned with `FICLONE` where the filesystem can, or copied, both through descriptors opened without following symlinks; changed files come from the store. Never hard links, so an edit in one copy can't change the other ([fork rules](formats/restore.md#fork)).
@@ -192,8 +192,8 @@ sequenceDiagram
     participant Lap as Laptop
     participant Ref as Ref (remote)
     participant Dev as Devbox
-    Lap->>Ref: handoff: push S, release ownership (fence 7 → 8)
-    Dev->>Ref: resume: claim ownership (fence 8 → 9)
+    Lap->>Ref: handoff: push S, release ownership (fence 7 to 8)
+    Dev->>Ref: resume: claim ownership (fence 8 to 9)
     Note over Lap: a stale agent on the laptop<br/>still holds fence 7
     Lap->>Ref: push S' with fence 7
     Ref-->>Lap: rejected, saved as main@laptop-1
@@ -217,7 +217,7 @@ stateDiagram-v2
     Deleted --> [*]
 ```
 
-Retention forgets old snapshots; unused packs wait out a grace period and a fresh re-check before deletion, and an upload lease still active (locally: one older than the pack's mark) holds them back. Remotes have no key, so a key holder drives their gc — sweeping only packs an earlier run marked — while an SSH store enforces the grace period and leases itself; on S3 the bucket's own timestamps and conditional writes play that part. `tidepack rekey` rewrites the kept history under a new master key to truly revoke access ([ADR 0015](adr/0015-gc-grace-leases-fresh-mark.md); rules in [gc](formats/gc.md)).
+Retention forgets old snapshots; unused packs wait out a grace period and a fresh re-check before deletion, and an upload lease still active (locally: one older than the pack's mark) holds them back. Remotes have no key, so a key holder drives their gc, sweeping only packs an earlier run marked, while an SSH store enforces the grace period and leases itself; on S3 the bucket's own timestamps and conditional writes play that part. `tidepack rekey` rewrites the kept history under a new master key to revoke access ([ADR 0015](adr/0015-gc-grace-leases-fresh-mark.md); rules in [gc](formats/gc.md)).
 
 ## Prior art
 Tidepack borrows from [git's object model](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects), [restic's repository format](https://restic.readthedocs.io/en/stable/100_references.html), [Borg's security model](https://borgbackup.readthedocs.io/en/stable/internals/security.html), [Breaking and Fixing Content-Defined Chunking](https://eprint.iacr.org/2025/558), and [fencing tokens](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html). For local parallel forks, [graft](https://github.com/projekt11th/graft) goes further; for live two-way sync, use [Mutagen](https://mutagen.io/documentation/introduction).

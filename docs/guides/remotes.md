@@ -35,9 +35,9 @@ tidepack remote add store s3://my-bucket/workspaces
 tidepack push store
 ```
 
-No Tidepack runs anywhere for a bucket remote: your machine talks to the storage service's S3 API directly, over HTTPS, and ref updates are conditional writes (`If-Match`/`If-None-Match`), so two machines pushing at once can't overwrite each other — exactly one wins, the other gets a conflict. The bucket must support those headers: AWS S3 and Cloudflare R2 do; a server that ignores them is unsafe for Tidepack remotes, and the test suite's conformance check says so plainly.
+No Tidepack runs anywhere for a bucket remote: your machine talks to the storage service's S3 API directly, over HTTPS, and ref updates are conditional writes (`If-Match`/`If-None-Match`), so two machines pushing at once can't overwrite each other. Exactly one wins. The other gets a conflict. The bucket must support those headers: AWS S3 and Cloudflare R2 do; a server that ignores them is unsafe for Tidepack remotes, and the test suite's conformance check says so plainly.
 
-Credentials come from the environment or AWS's usual config files and credential chain (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, …) — never from `.tidepack.toml`, which snapshots capture. For a local server such as MinIO over plain HTTP, set `AWS_ENDPOINT=http://127.0.0.1:9000` and `TIDEPACK_ALLOW_HTTP=1`; a non-loopback HTTP endpoint is refused. `https://` endpoints need no opt-in.
+Credentials come from the environment or AWS's usual config files and credential chain (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, …). Tidepack never reads credentials from `.tidepack.toml`, which snapshots capture. For a local server such as MinIO over plain HTTP, set `AWS_ENDPOINT=http://127.0.0.1:9000` and `TIDEPACK_ALLOW_HTTP=1`; a non-loopback HTTP endpoint is refused. `https://` endpoints need no opt-in.
 
 Give each machine only the prefix it needs. A policy limited to the prefix is enough:
 
@@ -52,7 +52,7 @@ Give each machine only the prefix it needs. A policy limited to the prefix is en
 }
 ```
 
-A machine that should only push can simply be denied `s3:DeleteObject`. Harden the bucket with **versioning** and **Object Lock** (governance mode, retention at least the 24 h gc grace period) so stolen credentials can't erase history permanently; `tidepack doctor --remote store` prints the two `aws s3api` commands that check those settings. The full layout — packs, `.idx` index objects, sealed refs, leases — is in [S3 bucket layout](../formats/s3-layout.md).
+A machine that should only push can be denied `s3:DeleteObject`. Harden the bucket with **versioning** and **Object Lock** (governance mode, retention at least the 24 h gc grace period) so stolen credentials can't erase history permanently; `tidepack doctor --remote store` prints the two `aws s3api` commands that check those settings. The [S3 bucket layout](../formats/s3-layout.md) documents the full layout: packs, `.idx` index objects, sealed refs, leases.
 
 ## Push and pull
 
