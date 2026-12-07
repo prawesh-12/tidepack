@@ -228,11 +228,10 @@ pub struct FileToScan {
 pub fn tree_files(store: &Store, root: ObjectId) -> Result<Vec<FileToScan>> {
     let mut out = Vec::new();
     let mut stack: Vec<(Vec<u8>, ObjectId)> = vec![(Vec::new(), root)];
-    let mut seen: HashSet<ObjectId> = HashSet::new();
+    // No dedupe by tree id: two folders with identical contents share one
+    // tree id, and both paths still have to be listed (and scanned).
+    // Objects are hash-checked on read, so a tree cannot form a cycle.
     while let Some((prefix, tree_id)) = stack.pop() {
-        if !seen.insert(tree_id) {
-            continue;
-        }
         let tree = store.get_tree(&tree_id)?;
         for entry in tree.entries() {
             let path = if prefix.is_empty() {
@@ -655,6 +654,23 @@ mod tests {
         assert_eq!(outcome.blocked.len(), 1, "{outcome:?}");
         assert_eq!(outcome.blocked[0].path, b"secret.txt");
         assert_eq!(outcome.blocked[0].rule, "github-token");
+    }
+
+    #[test]
+    fn scans_identical_tree_at_a_new_path() {
+        let env = TestEnv::new();
+        let ws = env.workspace("shop-api");
+        let store = store(&env);
+        write(&ws, "a/secret.txt", fake("aws-access-key-id").as_bytes());
+        let base = snap(&store, &ws, None);
+        // `0/` has the same contents as `a/`, so both share one tree id.
+        // The new path must still be scanned even though `a/**` is allowed.
+        write(&ws, "0/secret.txt", fake("aws-access-key-id").as_bytes());
+        let next = snap(&store, &ws, None);
+        let allow = AllowList::new(&["a/**".to_owned()]).unwrap();
+        let outcome = scan_snapshots(&store, Some(base), &[next], &allow).unwrap();
+        assert_eq!(outcome.blocked.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.blocked[0].path, b"0/secret.txt");
     }
 
     #[test]
