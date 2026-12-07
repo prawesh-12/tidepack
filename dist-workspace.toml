@@ -23,7 +23,7 @@ cargo-auditable = true
 cargo-cyclonedx = true
 # The maintainer creates this repository before the first release;
 # dist pushes the generated formula there on each release.
-tap = "tidepack/homebrew-tap"
+tap = "prawesh-12/homebrew-tap"
 publish-jobs = ["homebrew"]
 # release.yml is hand-hardened after generation (per-job permissions,
 # env indirection in run blocks, SHA pins above) and zizmor-checked;
