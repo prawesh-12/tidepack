@@ -45,6 +45,10 @@ jobs:
         run: python3 bench/report.py
       - name: Compare with previous nightly (warn only)
         run: python3 bench/nightly-compare.py
+      # Push by URL with the token embedded: checkout's env-level git
+        # config (persist-credentials: false) outranks -c extraheader,
+        # which silently drops the credential and the push then fails
+        # asking for a username. GitHub masks the token in logs.
       - name: Commit results to bench/results/ci
         env:
           GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
@@ -58,5 +62,5 @@ jobs:
             echo "no new nightly results to commit"
           else
             git commit -m "bench: nightly results $(date +%F)"
-            git -c "http.https://github.com/.extraheader=Authorization: Bearer ${GH_TOKEN}" push
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
           fi
