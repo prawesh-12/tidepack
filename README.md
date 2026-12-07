@@ -269,15 +269,6 @@ flowchart LR
 
 [docs/architecture.md](docs/architecture.md) has the full picture, and [docs/adr/](docs/adr/README.md) records each decision and why it was made.
 
-## Neighbours
-
-Tidepack sits next to tools that solve adjacent problems; pick by the job, not by loyalty:
-
-- **[graft](https://github.com/projekt11th/graft).** Parallel agent workspaces on reflink filesystems. If your disk clones blocks and you mainly want many cheap copies of one tree, graft is purpose-built. Tidepack's forks are the same idea plus encrypted history you can push.
-- **Mutagen.** Continuous two-way sync between machines (files only, always-on). Choose it when two live folders must mirror each other constantly; choose Tidepack when you want named, restorable snapshots that travel.
-- **restic / rustic.** Mature encrypted backup with deduplication and repositories you can prune, forget and check. Choose them for backing up volumes and servers; Tidepack's niche is agent-workspace undo and handoff, with sessions carried along. (Our benchmarks compare against restic fairly, defaults and all.)
-- **BranchFS / AgentFS.** Filesystem-level branching experiments. Interesting if you want divergence enforced by the filesystem itself rather than by a tool above it.
-
 ## Repository layout
 
 | Crate | What it does |
