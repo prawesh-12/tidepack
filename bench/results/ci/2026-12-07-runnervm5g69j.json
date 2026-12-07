@@ -2,7 +2,7 @@
   "date": "2026-12-07",
   "machine": "runnervm5g69j",
   "machine_details": {
-    "CPU": "AMD EPYC 7763 64-Core Processor (4 threads)",
+    "CPU": "AMD EPYC 9V74 80-Core Processor (4 threads)",
     "RAM": "15.6 GiB",
     "Disk": "",
     "Filesystem (repo)": "ext4",
@@ -12,7 +12,7 @@
   },
   "versions": {
     "tidepack_version": "tidepack 0.1.0",
-    "tidepack_commit": "a33b2a5fb96b6a8006bbbf61e16834bf0faaa2cb",
+    "tidepack_commit": "4e08d09e426bf46a5a59b0ced8506eacdad5f616",
     "hyperfine": "hyperfine 2.0.0",
     "rsync": "rsync  version 3.4.1  protocol version 32",
     "restic": "restic 0.18.1 compiled with go1.25.0 on linux/amd64",
@@ -24,31 +24,31 @@
     "rust": {
       "workload": "rust",
       "touch_file": "crates/core/main.rs",
-      "push_first_bytes": 57137398,
+      "push_first_bytes": 57985262,
       "push_second_bytes": 9392,
-      "push_second_pct": 0.016437570363284658,
-      "store_bytes": 57681149,
-      "workspace_bytes": 223045014,
-      "rsync_first_bytes": 271631871,
-      "rsync_second_bytes": 43953,
-      "fork_target_bytes": 271514725,
-      "cp_target_bytes": 271514725,
-      "restic_repo_bytes": 57717307
+      "push_second_pct": 0.016197219217531516,
+      "store_bytes": 58508531,
+      "workspace_bytes": 223047659,
+      "rsync_first_bytes": 271634417,
+      "rsync_second_bytes": 43855,
+      "fork_target_bytes": 271517370,
+      "cp_target_bytes": 271517370,
+      "restic_repo_bytes": 58219009
     }
   },
   "medians_ms": {
     "rust": {
-      "first-snap": 2240.6271848399997,
-      "next-snap": 37.56741898,
-      "hook-snap": 25.1877634,
-      "restore": 237.04138454000002,
-      "fork": 119.13838552,
-      "worktree": 29.17166778,
-      "cp": 112.63229274000001,
-      "rsync-first": 297.00672714,
-      "rsync-second": 55.194843320000004,
-      "restic-first": 1646.8944267799998,
-      "restic-second": 735.5868880200001
+      "first-snap": 2001.33548752,
+      "next-snap": 28.445027900000003,
+      "hook-snap": 21.88967686,
+      "restore": 232.75553026000003,
+      "fork": 96.70395562,
+      "worktree": 23.786244059999998,
+      "cp": 92.47665334000001,
+      "rsync-first": 239.11745924000002,
+      "rsync-second": 53.511904920000006,
+      "restic-first": 1579.4159669,
+      "restic-second": 721.33686028
     },
     "python": {
       "first-snap": 870.9828810200001,
