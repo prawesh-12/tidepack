@@ -978,23 +978,23 @@ fn save_resume_checkout(
     folder: &Path,
     prior: &RefName,
 ) -> Result<Option<RefName>> {
-    let found = config::discover(folder)?;
+    let workspace = config::load(&folder.join(config::CONFIG_FILE))?;
     anyhow::ensure!(
-        found.root == folder && found.config.repo_id()? == engine.store().repo_id(),
+        workspace.repo_id()? == engine.store().repo_id(),
         "destination belongs to a different workspace"
     );
     let sessions = snapshots::capture_sessions_tree(
         context,
         engine.store(),
         folder,
-        &found.config.agents,
+        &workspace.agents,
         None,
         tidepack_store::WriteOptions::default().lock_timeout,
     )?;
     let checkout = Checkout {
         path: folder.to_owned(),
         ref_name: prior.clone(),
-        rules: found.config.scan_rules(),
+        rules: workspace.scan_rules(),
     };
     match engine.save_checkout(
         &checkout,
