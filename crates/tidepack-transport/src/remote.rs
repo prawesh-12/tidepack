@@ -99,7 +99,7 @@ pub trait Remote: Send + Sync {
             "this remote does not support deleting a repository",
         ))
     }
-    /// End the session cleanly. A remote that is simply dropped ends it too,
+    /// End the session cleanly. A remote that is dropped ends it too,
     /// less politely.
     async fn close(&self) -> Result<()> {
         Ok(())

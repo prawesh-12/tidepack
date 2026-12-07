@@ -38,24 +38,24 @@ Each request and reply is one JSON object with a type field `t`. Unknown fields 
 
 | Request `t` | Fields | Body | Reply |
 |---|---|---|---|
-| `hello` | `protocol: 1`, `tool_version`, `repo_id` | — | `hello_ok { protocol, tool_version, exists, machine_id? }` |
+| `hello` | `protocol: 1`, `tool_version`, `repo_id` | none | `hello_ok { protocol, tool_version, exists, machine_id? }` |
 | `init_repo` | `repo_id` | `u32 len + sealed config`, then each key file as `u32 len + bytes` | `ok` |
-| `sealed_config` / `key_files` | — | — | `ok`, body: the config / the key files, each `u32 len + bytes` |
-| `put_key_file` | — | the key file | `ok` |
-| `list_packs` | `after?` (64 hex) | — | `ok { packs: [[id_hex, size, is_tree], …], more }` |
+| `sealed_config` / `key_files` | none | none | `ok`, body: the config / the key files, each `u32 len + bytes` |
+| `put_key_file` | none | the key file | `ok` |
+| `list_packs` | `after?` (64 hex) | none | `ok { packs: [[id_hex, size, is_tree], …], more }` |
 | `has_packs` | `count` | `count × 32` bytes | `ok`, body: bitmap, 1 bit per id, least significant bit first |
 | `put_pack` | `pack_id` | the pack file | `ok` |
 | `get_footers` | `count` | `count × 32` bytes | `ok`, body: per pack `id (32) len (u32) header (8) sealed footer` |
-| `get_ranges` | `pack_id`, `ranges: [[offset, len], …]` | — | `ok`, body: the ranges, concatenated |
-| `read_ref` | `hidden` | — | `ok { ref? }` (absent: no such ref) |
-| `list_refs` | — | — | `ok { refs: [...] }` |
+| `get_ranges` | `pack_id`, `ranges: [[offset, len], …]` | none | `ok`, body: the ranges, concatenated |
+| `read_ref` | `hidden` | none | `ok { ref? }` (absent: no such ref) |
+| `list_refs` | none | none | `ok { refs: [...] }` |
 | `cas_ref` | `hidden`, `expect_version?`, `machine`, `fence`, `expect_new_fence`, `owner_change?`, `force?` | the new sealed record | `cas_ok { version, fence }` / `cas_conflict { current? }` / `cas_fenced { current }` |
-| `lease_acquire` / `lease_renew` / `lease_release` | `ttl_ms` / `lease_id`, `ttl_ms` / `lease_id` | — | `lease { lease_id, expires_ms }` / `lease { … }` / `ok` |
-| `gc_marks` | `pack_ids` | — | `ok { gc_marks: [[pack_id, marked_ms], …] }` (a read; works on `--read-only` remotes) |
-| `gc_mark` | `pack_ids` | — | `ok { gc_marks: [[pack_id, marked_ms], …] }` |
-| `gc_sweep` | `pack_ids`, `grace_ms` | — | `ok { gc_deleted: [pack_id, …], gc_kept: [[pack_id, reason], …] }` |
-| `gc_delete_repo` | — | — | `ok` |
-| `bye` | — | — | (the connection closes) |
+| `lease_acquire` / `lease_renew` / `lease_release` | `ttl_ms` / `lease_id`, `ttl_ms` / `lease_id` | none | `lease { lease_id, expires_ms }` / `lease { … }` / `ok` |
+| `gc_marks` | `pack_ids` | none | `ok { gc_marks: [[pack_id, marked_ms], …] }` (a read; works on `--read-only` remotes) |
+| `gc_mark` | `pack_ids` | none | `ok { gc_marks: [[pack_id, marked_ms], …] }` |
+| `gc_sweep` | `pack_ids`, `grace_ms` | none | `ok { gc_deleted: [pack_id, …], gc_kept: [[pack_id, reason], …] }` |
+| `gc_delete_repo` | none | none | `ok` |
+| `bye` | none | none | (the connection closes) |
 
 A ref in a reply is `{hidden, version, fence, owner, lease_expires_ms, sealed}`, with `sealed` in base64. Integers are little-endian. Every call other than `hello` needs a `hello` first. A remote answers `hello` with `hello_ok` even when the client's protocol differs, so the client can name the remote's version; every later call is then refused with `protocol_mismatch`.
 
@@ -120,7 +120,7 @@ frame := header_len u32 LE | header (UTF-8 JSON object) | body_len u64 LE | body
 | `file:///abs/path` | A store root on this machine. `serve` runs as a child process of this tidepack. |
 | `ssh://[user@]host[:port]` | The remote machine's default store root, so a push lands in that machine's own store. |
 | `ssh://[user@]host[:port]/abs/path`, `…/~/path` | A store root on the remote; `/~/` is the remote user's home. |
-| `s3://bucket/prefix` | An S3-compatible bucket and prefix; no server runs anywhere — see [S3 bucket layout](s3-layout.md). |
+| `s3://bucket/prefix` | An S3-compatible bucket and prefix. No server runs anywhere. See [S3 bucket layout](s3-layout.md). |
 
 scp syntax (`host:path`) is refused as ambiguous; the error shows the `ssh://` spelling. A user name and host may only use `a-z A-Z 0-9 . _ -` (an IPv6 address goes in brackets), and neither may start with `-`, so nothing in a URL can reach `ssh` as an option. A URL is stored, and its refs remembered, in its normal form (default port 22 dropped, no trailing `/`).
 
@@ -152,7 +152,7 @@ The client keeps the last 16 KiB of the remote's stderr for these messages and l
 
 A remote checks only what needs no key.
 
-**`put_pack`:**
+**`put_pack`.**
 
 1. Take the store lock (wait at most 30 s).
 2. If the pack is listed already: done (packs are idempotent).
@@ -167,16 +167,16 @@ A pack that fails a check is deleted from `tmp/`; nothing about it is kept. A pa
 
 ```text
 cur = the ref's row (may be absent)
-1. expect_version differs from cur.version (absent counts as none)        → cas_conflict { cur }
-2. cur exists and the request's fence < cur.fence                          → cas_fenced { cur }
-3. a claim, cur.owner is another machine whose lease is live, and no force → cas_conflict { cur }
+1. expect_version differs from cur.version (absent counts as none): the reply is cas_conflict { cur }.
+2. cur exists and the request's fence < cur.fence: the reply is cas_fenced { cur }.
+3. a claim, cur.owner is another machine whose lease is live, and no force: the reply is cas_conflict { cur }.
 4. version = cur.version + 1 (or 1); the owner change sets the rest:
-     none    → owner, fence and lease unchanged
-     release → owner none, fence + 1, no lease
-     claim   → owner = the requesting machine, fence + 1, lease = now + lease_ms
-     renew   → only if cur.owner is the requesting machine (else cas_conflict): lease = now + lease_ms
-5. the resulting fence differs from expect_new_fence                       → cas_conflict { cur }
-6. store the numbers and the client's sealed record                       → cas_ok { version, fence }
+     none: owner, fence and lease are unchanged
+     release: owner none, fence + 1, no lease
+     claim: owner is the requesting machine, fence + 1, lease = now + lease_ms
+     renew: only if cur.owner is the requesting machine (else cas_conflict), lease = now + lease_ms
+5. the resulting fence differs from expect_new_fence: the reply is cas_conflict { cur }.
+6. store the numbers and the client's sealed record: the reply is cas_ok { version, fence }.
 ```
 
 A refused request changes nothing. "Live" and "now" are the serving machine's clock only; a client never compares its own clock with a lease. A release bumps the fence too, so a machine that handed a ref off holds a fence below the ref's and is fenced off even before anyone claims it.
@@ -228,7 +228,7 @@ cas_ref(expect R's version, the held fence, a new sealed record: version + 1, sa
     ok: record it in remote_refs   conflict: stop, "someone pushed meanwhile"   fenced: below
 ```
 
-**Fenced:** the ref was handed off since this machine last held it. The push changes nothing on the ref and keeps the local head instead:
+**Fenced.** The ref was handed off since this machine last held it. The push changes nothing on the ref and keeps the local head instead:
 
 - If the head is the remote head this machine last saw (or before it), the remote already has it: nothing more is sent.
 - Otherwise the head goes to a side ref on the remote: this machine's active side ref (below) if the remote's copy of it is on the head's line, else the first `<ref>@<machine>-<n>` free both here and on the remote. It is pushed like any ref, and a side ref has no owner or fence.
@@ -236,9 +236,9 @@ cas_ref(expect R's version, the held fence, a new sealed record: version + 1, sa
 
 The command reports both names and exits 3. Nothing is merged.
 
-**Closure:** because data lands before trees, and a tree pack is sent only after every pack before it landed, a remote never holds a tree whose children it lacks. That is what lets the walk skip everything under a tree the remote has. Local tree packs are never sent whole: one can hold a tree whose child sits in an older pack the remote lacks.
+**Closure.** Data lands before trees, and a tree pack is sent only after every pack before it landed, a remote never holds a tree whose children it lacks. That is what lets the walk skip everything under a tree the remote has. Local tree packs are never sent whole: one can hold a tree whose child sits in an older pack the remote lacks.
 
-**Resuming:** run push again. The index refresh finds every pack that landed, and the walk skips what they hold. Packs a failed push left stay on the remote; no ref reaches them, so a gc of the remote may remove them once the upload lease has ended.
+**Resuming.** Run push again. The index refresh finds every pack that landed, and the walk skips what they hold. Packs a failed push left stay on the remote; no ref reaches them, so a gc of the remote may remove them once the upload lease has ended.
 
 ## Pull
 

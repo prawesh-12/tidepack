@@ -37,10 +37,10 @@ Forgetting deletes the `snapshots` row and rewires each kept child's `log_parent
 
 - **Live set** = everything reachable from every remaining snapshot row: the snapshot object, its root tree, its sessions tree, all sub-trees and all chunks. The live set is a `HashSet<ObjectId>` in memory (about 64 bytes per object: fine up to several million objects; past roughly ten million objects, switch to a temporary table).
 - For each pack, compare live entry bytes with total entry bytes:
-  - **0% live** → candidate: a `gc_candidates (pack_id, marked_ms)` row is inserted with the current time if none is there yet.
-  - **Some live, and (live under half the pack's bytes or the pack under 4 MiB)** → repack (below).
-  - Otherwise → leave it.
-- A candidate whose objects became live again (a new snapshot used them) loses its `gc_candidates` row: candidate → live.
+  - **0% live.** Candidate. A `gc_candidates (pack_id, marked_ms)` row is inserted with the current time if none is there yet.
+  - **Some live, and (live under half the pack's bytes or the pack under 4 MiB).** Repack (below).
+  - Otherwise, leave it.
+- A candidate whose objects became live again (a new snapshot used them) loses its `gc_candidates` row. The pack is live again.
 
 Local gc runs the mark, repacks, then marks again before sweeping, so the sweep always decides from a fresh view taken in the same run.
 
@@ -50,16 +50,16 @@ A candidate pack is deleted only if **all** of these hold, checked at sweep time
 
 1. `now - marked_ms ≥ grace` (default 24 h; `--grace` accepts values like `24h`, `7d`, `90m`, `1h30m` and refuses anything under 1 h outside tests).
 2. **A fresh mark still finds none of its objects live.**
-3. **No upload lease protects it.** Locally, an active lease created at or before the mark blocks the sweep (a push that started before the mark may be about to reference these objects; once it ends, it either committed — making them live in check 2 — or died). On SSH, file and S3 remotes the rule is stricter: *any* active upload lease blocks, which covers the same case.
+3. **No upload lease protects it.** Locally, an active lease created at or before the mark blocks the sweep (a push that started before the mark may be about to reference these objects. Once it ends, it either committed, which makes them live in check 2, or died). On SSH, file and S3 remotes the rule is stricter: *any* active upload lease blocks, which covers the same case.
 
-**Delete order (local):** in one writer transaction per batch of at most 1,000 `objects` rows: delete the pack's `objects` rows, then its `packs` row, then its `gc_candidates` row; COMMIT; **then** unlink the pack file. A crash between commit and unlink leaves an orphan file, which the next run removes. Never the reverse order. If any pack was deleted, the stat cache is emptied (a cached chunk list could name a deleted chunk; the next snap re-reads files once).
+**Delete order (local).** In one writer transaction per batch of at most 1,000 `objects` rows: delete the pack's `objects` rows, then its `packs` row, then its `gc_candidates` row; COMMIT; **then** unlink the pack file. A crash between commit and unlink leaves an orphan file, which the next run removes. Never the reverse order. If any pack was deleted, the stat cache is emptied (a cached chunk list could name a deleted chunk; the next snap re-reads files once).
 
 ### Remote sweeps take two runs
 
 A remote sweep needs care a local sweep doesn't: between the client's live computation and the sweep, a push can land that references a pack the client just found dead. So remote gc only sweeps packs an **earlier** run marked:
 
 1. The client reads existing marks (`gc_marks`), computes liveness, then marks this run's candidates (`gc_mark`).
-2. Only candidates that already had a mark before this run are swept (`gc_sweep`), and only if no remote ref head moved while liveness was being computed. If a head moved, the sweep is skipped entirely and reported as kept for `grace`; the next run re-decides.
+2. Only candidates that already had a mark before this run are swept (`gc_sweep`), and only if no remote ref head moved while liveness was being computed. If a head moved, the sweep is skipped and reported as kept for `grace`; the next run re-decides.
 3. Packs marked by this very run wait for the next one.
 
 A push in flight during the run either holds an active upload lease (the remote keeps everything) or committed before the live computation (its objects are live in it). The grace check still applies on top of both.
@@ -71,7 +71,7 @@ Copy the live entries' **stored bytes** (no decrypt, no recompress) into new pac
 ## Orphans and leftovers
 
 - **Local and SSH stores, while holding the store lock:** any pack file under `packs/` with no `packs` row is an orphan (no writer can be mid-commit while the lock is held). Delete it. Empty `tmp/`.
-- **S3:** a pack with no `.idx`, or not in any downloaded index, reads as absent already; the pack object is removed by the sweep that deletes its `.idx` first, then the pack (an object without `.idx` already counts as absent — see [S3 bucket layout](s3-layout.md)).
+- **S3:** a pack with no `.idx`, or not in any downloaded index, reads as absent already; the pack object is removed by the sweep that deletes its `.idx` first, then the pack (an object without `.idx` already counts as absent. See [S3 bucket layout](s3-layout.md)).
 - **Stat cache:** cleared whenever any pack is deleted (above).
 
 ## SQLite housekeeping
@@ -103,13 +103,13 @@ Four extra wire messages (see [wire protocol](wire-protocol.md#messages)). `gc_m
 | `gc_marks` | `pack_ids` | replies with the marks recorded so far, `[pack_id, marked_ms]` rows; marks nothing |
 | `gc_mark` | `pack_ids` | records `marked_ms = now` (its own clock) for each pack not already marked; replies with all the marks |
 | `gc_sweep` | `pack_ids`, `grace_ms` | deletes a pack only if it was marked at least `grace_ms` ago **and** no upload lease is active; replies with what it deleted and what it kept, with a reason each: `grace`, `lease`, `not marked`, `not found` |
-| `gc_delete_repo` | — | deletes the whole repository this session said hello to; used after a sweep emptied it |
+| `gc_delete_repo` | none | deletes the whole repository this session said hello to; used after a sweep emptied it |
 
 The client runs retention and marking with its key, reads marks, marks, and sweeps only packs an earlier run marked (above). The remote enforces grace and leases itself, so a buggy or malicious client with write access can't skip them. A stolen key with write access can still delete after the grace period; versioned buckets or backups of the storage box are the defence (see [S3 hardening](s3-layout.md#hardening-the-bucket)).
 
 ## Pulling after a gc
 
-Remote retention can forget snapshots another machine still references, and a sweep can remove the packs between an ancestor snapshot object and its trees. Pull fetches each snapshot's closure head-first and keeps a snapshot only when its whole closure verifies: an ancestor whose trees or chunks are gone truncates the chain there instead of failing the pull, because the head and everything kept above it are complete. The head itself incomplete is still an error. A forgotten snapshot that another machine pushes again simply comes back.
+Remote retention can forget snapshots another machine still references, and a sweep can remove the packs between an ancestor snapshot object and its trees. Pull fetches each snapshot's closure head-first and keeps a snapshot only when its whole closure verifies: an ancestor whose trees or chunks are gone truncates the chain there instead of failing the pull, because the head and everything kept above it are complete. The head itself incomplete is still an error. A forgotten snapshot that another machine pushes again comes back.
 
 ## The command
 
@@ -127,7 +127,7 @@ A remote holds no key, so it can't clean itself. Nothing is lost if gc never run
 - `tidepack gc --all-remotes` runs remote gc on every remote in `.tidepack.toml`, one after another. A remote it can't reach is skipped with a warning naming it; after the others finish, the command exits 1.
 - `tidepack doctor` warns about any remote that holds packs and has had no gc in the last 30 days (or never), and prints the `tidepack gc --remote <name>` command to run.
 
-On an SSH storage box, run gc from a machine holding a key for the repository against the remote's URL — the box itself never needs one. See the [remotes guide](../guides/remotes.md).
+On an SSH storage box, run gc from a machine holding a key for the repository against the remote's URL. The box itself never needs one. See the [remotes guide](../guides/remotes.md).
 
 ## `tidepack rekey`
 

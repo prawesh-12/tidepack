@@ -340,7 +340,7 @@ fn restore_removes_stale_temps() {
         "src/.a.rs.tidepack-tmp-12345678",
     ];
     let lookalikes = [
-        ".a.rs.tidepack-tmp-0BADC0DE",
+        ".b.rs.tidepack-tmp-0BADC0DE",
         ".a.rs.tidepack-tmp-123",
         "a.rs.tidepack-tmp-0badc0de",
         "..tidepack-tmp-0badc0de",

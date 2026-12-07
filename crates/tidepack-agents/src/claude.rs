@@ -82,15 +82,29 @@ pub fn encode_workspace_path(workspace: &Path) -> String {
         .collect()
 }
 
+/// Whether a recorded cwd and a workspace path name the same
+/// folder. String equality first; otherwise both sides are
+/// canonicalized, so a symlinked spelling (`/var/...` vs
+/// `/private/var/...` on macOS) still matches.
+pub(crate) fn same_workspace(recorded: &str, workspace: &Path) -> bool {
+    if recorded == workspace.to_string_lossy() {
+        return true;
+    }
+    match (fs::canonicalize(recorded), fs::canonicalize(workspace)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Whether any of the first 50 lines of `file` records `workspace` as cwd.
 fn records_workspace(file: &Path, workspace: &Path) -> bool {
     let Ok(bytes) = fs::read(file) else {
         return false;
     };
-    let wanted = workspace.to_string_lossy();
     for line in bytes.split(|byte| *byte == b'\n').take(50) {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
-            && value.get("cwd").and_then(|v| v.as_str()) == Some(wanted.as_ref())
+            && let Some(cwd) = value.get("cwd").and_then(|v| v.as_str())
+            && same_workspace(cwd, workspace)
         {
             return true;
         }

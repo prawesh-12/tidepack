@@ -98,11 +98,17 @@ impl SessionAdapter for CodexAdapter {
             let Some((id, cwd)) = session_meta_cwd(&bytes) else {
                 continue;
             };
-            if cwd != wanted
-                && !cwd
+            // Exact or under the workspace, by string or after
+            // canonicalizing both sides (symlinked spellings such
+            // as macOS /var vs /private/var must still match).
+            let string_match = cwd == wanted
+                || cwd
                     .strip_prefix(wanted.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-            {
+                    .is_some_and(|rest| rest.starts_with('/'));
+            let canonical_match = fs::canonicalize(&cwd).ok().is_some_and(|cwd_canonical| {
+                fs::canonicalize(workspace).is_ok_and(|ws| cwd_canonical.starts_with(ws))
+            });
+            if !string_match && !canonical_match {
                 continue;
             }
             groups.push(SessionFiles {

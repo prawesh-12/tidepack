@@ -40,7 +40,7 @@ The human report starts with counts: `checked <n> packs, <n> objects, <n> snapsh
 
 `rebuild` is present only with `--rebuild-index`. Its fields are `backup` (path or `null`), `packs`, `objects`, `snapshots`, `skipped_packs` (`[{pack, reason}]`), `dropped_refs`, `config_defaulted`, and `refs`. `refs` is either `{"source": "copied", "count": n}` or `{"source": "heads", "main": id, "recovered": [{"name", "snapshot"}]}`.
 
-**Exit code:** 0 when there are no problems or only informational ones; 4 otherwise ([exit codes](cli-exit-codes.md)).
+**Exit code.** 0 means there are no problems, or only informational ones. 4 means otherwise. See [exit codes](cli-exit-codes.md).
 
 ## Rebuilding the index
 

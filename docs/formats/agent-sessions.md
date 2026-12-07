@@ -21,14 +21,14 @@ A snapshot can carry a **sessions tree**: the coding agent's own session files f
 
 `format` is `"known"` when the agent's format check passed on the captured bytes, else `"unknown"`. `last_session_id` is the session a hook named (`session_id` on the hook's stdin), or otherwise the session whose files were modified most recently.
 
-Capture reads each session file stably (the agent may still be appending) and stores bytes up to and including the last newline; a half-written final line waits for the next snapshot. Unstable or vanished files are left out of that snapshot. `[agents]` in `.tidepack.toml` (`claude = true`, `codex = true` by default) chooses which adapters capture. If nothing changed — same workspace tree and same sessions tree — no snapshot is made.
+Capture reads each session file stably (the agent may still be appending) and stores bytes up to and including the last newline; a half-written final line waits for the next snapshot. Unstable or vanished files are left out of that snapshot. `[agents]` in `.tidepack.toml` (`claude = true`, `codex = true` by default) chooses which adapters capture. If nothing changed (same workspace tree and same sessions tree), no snapshot is made.
 
 ## Claude Code adapter
 
 | Item | Value |
 |---|---|
 | Home | `$CLAUDE_CONFIG_DIR` if set, else `~/.claude` |
-| Project folder | `<home>/projects/<encoded path>/`, where the encoded path replaces every byte that is not ASCII alphanumeric with `-` (`/home/u/Each_day_work` → `-home-u-Each-day-work`) |
+| Project folder | `<home>/projects/<encoded path>/`, where the encoded path replaces every byte that is not ASCII alphanumeric with `-` (`/home/u/Each_day_work` becomes `-home-u-Each-day-work`) |
 | Discover | that folder, plus any `projects/*/` folder whose transcripts record this workspace in a `cwd` field within their first 50 lines |
 | Captured | the whole project folder: `<session-id>.jsonl`, `<session-id>/` folders, `memory/` |
 | Known-format check | at least one line parses as an object with string `cwd` and `sessionId` |
@@ -47,9 +47,9 @@ Capture reads each session file stably (the agent may still be appending) and st
 | Rewrite on import | `payload.cwd` in `session_meta` and `turn_context` lines, and each string in `session_meta.payload.runtime_workspace_roots` with the old prefix. Nothing else |
 | Import target | the same relative path under `<home>/sessions/` |
 | Resume | `codex resume <id>` in the workspace folder |
-| Never written | Codex's own SQLite files (`state_*.sqlite`, thread history, logs) and `session_index.jsonl` — copying the rollout file alone is enough for `codex resume` to find the session (verified on 0.174.0) |
+| Never written | Codex's own SQLite files (`state_*.sqlite`, thread history, logs) and `session_index.jsonl`. Copying the rollout file alone is enough for `codex resume` to find the session (verified on 0.174.0). |
 
-Rewriting is textual: the JSON string literal for the recorded value is located and replaced with the encoded new value, so every other byte of the line — key order, spacing, message text — survives exactly. A path mentioned in message prose is not rewritten; a path that merely shares a text prefix (`/home/alice/ws-other` for old path `/home/alice/ws`) is not under the old path and is left alone.
+Rewriting is textual: the JSON string literal for the recorded value is located and replaced with the encoded new value, so every other byte of the line survives exactly: key order, spacing, message text. A path mentioned in message prose is not rewritten; a path that merely shares a text prefix (`/home/alice/ws-other` for old path `/home/alice/ws`) is not under the old path and is left alone.
 
 ## Import rules
 
@@ -60,7 +60,7 @@ Existing files at the destination are never lost:
 | absent | write it |
 | identical to the (rewritten) incoming file | skip |
 | a prefix of the incoming file (the log grew elsewhere) | replace it |
-| anything else | stop, report every such path, and write nothing — with `--force`, first move the existing file to `<name>.tidepack-bak-<unix ms>` |
+| anything else | stop, report every such path, and write nothing. With `--force`, first move the existing file to `<name>.tidepack-bak-<unix ms>`. |
 
 Writes go to a temporary name beside the target and rename into place; files are never edited in place, and the snapshot's copies are never modified. All conflicts are checked before anything is written.
 

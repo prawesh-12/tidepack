@@ -1,4 +1,4 @@
-# Benchmark results — 2026-12-06 (prawesh-asus-vivobook)
+# Benchmark results (2026-12-06, prawesh-asus-vivobook)
 
 Measured with `bench/run.sh` (hyperfine timings, warm cache) and
 `bench/engine` (storage engines, chunker speed, security costs).
@@ -31,7 +31,7 @@ Raw numbers: the JSON files in `raw/` next to this file, merged into
 | nextjs | 2,682 ms | 235 ms | 172 ms | 1,273 ms | 1,173 ms | 19.2 ms | 326 ms |
 
 Hook budget (plan 22): under 300 ms warm on the `rust` workload.
-Measured rust hook snap: **67.6 ms** — within budget.
+Measured rust hook snap: **67.6 ms**. Within the 300 ms budget.
 
 ## Comparisons (same folder, competitor defaults)
 
@@ -62,11 +62,11 @@ bench store) after the setup snap and push, not one snapshot.
 
 ## Budget checks
 
-- Second push bytes < 5% of first (nextjs): 0.003% — within.
-- Second push bytes < 5% of first (python): 0.021% — within.
-- Second push bytes < 5% of first (rust): 0.010% — within.
-- Hook snap after a 100 MB binary rewrite (rust): 9,522 ms — recorded, no budget (plan 22).
-- Rescan of 100,000 unchanged files (no-change snap): 1,113 ms — within the 1.5 s budget.
+- Second push bytes < 5% of first (nextjs): 0.003%. Within budget.
+- Second push bytes < 5% of first (python): 0.021%. Within budget.
+- Second push bytes < 5% of first (rust): 0.010%. Within budget.
+- Hook snap after a 100 MB binary rewrite (rust): 9,522 ms. Recorded, no budget (plan 22).
+- Rescan of 100,000 unchanged files (no-change snap): 1,113 ms. Within the 1.5 s budget.
 
 ## Storage engines (§8.5 re-run in Rust, real disk)
 
@@ -93,9 +93,9 @@ Packs write 3.4× faster than all-in-SQLite on this disk.
 
 - Keyed Chk-PHTE chunker: **77 MB/s per core** (256 chunks over 1.0 GiB).
 - FastCDC v2020 (bench-only baseline, same min/avg/max shape): 2356 MB/s per core.
-- Keyed chunker budget: at least 70 MB/s — within. The gap is the price of keyed boundaries (AES + field arithmetic per position); small files skip the chunker entirely.
+- Keyed chunker budget: at least 70 MB/s. Within budget. The gap is the price of keyed boundaries (AES + field arithmetic per position); small files skip the chunker entirely.
 
-- Sealing + Padmé padding overhead on incompressible chunks: **3.3%** of plaintext (1.3 MiB → 1.3 MiB). Bound is 12%; small objects carry the fixed seal overhead, large ones the padding rule.
+- Sealing + Padmé padding overhead on incompressible chunks: **3.3%** of plaintext (1.3 MiB to 1.3 MiB). Bound is 12%; small objects carry the fixed seal overhead, large ones the padding rule.
 
 - Object ids at 6656 bytes: keyed_hash 2,479 ns/op vs plain hash 2,482 ns/op.
 
@@ -114,7 +114,7 @@ chunking pass alone. Files at or under `small_file_max` skip the chunker.
 
 Reading it: the shipped default (1M/768K) stores 1.5% more than the finest
 setting (256K/256K) with 32% fewer chunks, and the coarsest (4M/2M) stores
-3.4% more with 40% fewer chunks still — the dedupe cost of bigger thresholds
+3.4% more with 40% fewer chunks still. That is the dedupe cost of bigger thresholds
 is small on real build trees, while the wall time drops from 423 s to 193 s
 because files under 4 MiB skip the chunker entirely. The default sits at a
 reasonable knee: most of the chunk-count saving for a 1.5% storage premium.
@@ -122,12 +122,12 @@ reasonable knee: most of the chunk-count saving for a 1.5% storage premium.
 ## Where Tidepack loses, and why
 
 - Chunking big files is ~31× slower than FastCDC (77 vs 2356 MB/s per core): keyed boundaries cost AES + field arithmetic at every position. Files up to 1 MiB skip the chunker, so ordinary source snaps barely notice. The extreme case is in the budget checks: a hook snap after a 100 MB binary rewrite takes 9.5 s, almost all of it chunking, compressing and sealing the new binary. Rebuilds that rewrite large binaries will feel this on every turn.
-- First snapshots trail rsync's first transfer (rust: 1,437 ms vs 281 ms; nextjs: 2,682 ms vs 855 ms) because rsync streams raw bytes while Tidepack chunks, compresses, seals, builds trees and indexes. Against restic's first backup Tidepack is comparable (rust 1,437 ms vs 1,638 ms; python 871 ms vs 5,223 ms; nextjs 2,682 ms vs 10,026 ms) — restic has no bulk chunking advantage here, and its second backups are slower than Tidepack's next snaps on every workload.
-- Transfer bytes are where Tidepack wins back: a second push after one changed file sends 3.6–9.2 KiB (under 0.03% of the first push) where rsync resends 48–613 KiB, and first pushes send 24–29% of rsync's bytes on the heavy workloads (66% on python) — dedupe plus compression; rsync was run with defaults, no compression.
-- Fork is the weakest comparison on this machine: git worktree adds a checkout in ~20 ms by sharing the object store, while Tidepack fork snapshots the folder and then copies file by file — 103 ms on rust, 2,808 ms on python, 1,173 ms on nextjs — because ext4 has no reflinks to fall back on, so it pays a full copy plus per-file overhead (nextjs `cp -r` takes 326 ms). On a reflink filesystem the same fork is near-instant; `tidepack doctor` says which filesystems your machine has.
+- First snapshots trail rsync's first transfer (rust: 1,437 ms vs 281 ms; nextjs: 2,682 ms vs 855 ms) because rsync streams raw bytes while Tidepack chunks, compresses, seals, builds trees and indexes. Against restic's first backup Tidepack is comparable (rust 1,437 ms vs 1,638 ms; python 871 ms vs 5,223 ms; nextjs 2,682 ms vs 10,026 ms). Restic has no bulk chunking advantage here, and its second backups are slower than Tidepack's next snaps on every workload.
+- Transfer bytes are where Tidepack wins back: a second push after one changed file sends 3.6 to 9.2 KiB (under 0.03% of the first push) where rsync resends 48 to 613 KiB, and first pushes send 24 to 29% of rsync's bytes on the heavy workloads (66% on python). That is dedupe plus compression. Rsync was run with defaults, no compression.
+- Fork is the weakest comparison on this machine: git worktree adds a checkout in ~20 ms by sharing the object store, while Tidepack fork snapshots the folder and then copies file by file, 103 ms on rust, 2,808 ms on python, 1,173 ms on nextjs. Ext4 has no reflinks to fall back on, so it pays a full copy plus per-file overhead. Nextjs `cp -r` takes 326 ms. On a reflink filesystem the same fork is near-instant; `tidepack doctor` says which filesystems your machine has.
 - Restore to an empty folder is slower than `cp -r` on nextjs (1,273 ms vs 326 ms): every file is re-assembled from verified chunks with modes restored, not streamed. It is the price of the checked-on-read promise.
-- Rescanning 100,000 unchanged files takes 1.11 s for a no-change snap — inside the 1.5 s budget, but with little headroom on a machine this size; process startup and store opening are part of that second.
+- Rescanning 100,000 unchanged files takes 1.11 s for a no-change snap. It is inside the 1.5 s budget, but with little headroom on a machine this size. Process startup and store opening are part of that second.
 
-What the security does *not* cost, measured: keyed object ids are indistinguishable from plain BLAKE3 (2,479 vs 2,482 ns/op at 6.5 KiB), sealing plus Padmé padding adds 3.3% on incompressible data against a 12% bound, and the keyed chunker holds 77 MB/s per core against its 70 MB/s budget. On a real disk the packs engine also beats all-in-SQLite at its own game: 3.4× faster writes, 2.3× faster random reads and (on this compressible workload) far less disk — the §8.5 decision survives contact with an NVMe drive and real fsyncs.
+What the security does *not* cost, measured: keyed object ids are indistinguishable from plain BLAKE3 (2,479 vs 2,482 ns/op at 6.5 KiB), sealing plus Padmé padding adds 3.3% on incompressible data against a 12% bound, and the keyed chunker holds 77 MB/s per core against its 70 MB/s budget. On a real disk the packs engine also beats all-in-SQLite at its own game: 3.4× faster writes, 2.3× faster random reads and far less disk on this compressible workload. The §8.5 decision survives contact with an NVMe drive and real fsyncs.
 
 _(The bullets above the paragraphs are regenerated from the tables on each run by `bench/report.py`; the paragraphs are maintained by hand in this committed file.)_
