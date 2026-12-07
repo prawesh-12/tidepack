@@ -57,6 +57,9 @@ pub enum Command {
     /// What changed between two snapshots, or a snapshot and the folder
     Diff(DiffArgs),
     /// Put the folder back as a snapshot recorded it (saving it first)
+    #[command(
+        after_help = "Preview a restore to the snapshot before the latest one:\n  tidepack restore --dry-run @-1"
+    )]
     Restore(RestoreArgs),
     /// Manage who can open this workspace's store
     #[command(subcommand)]
@@ -307,15 +310,14 @@ pub struct InitArgs {
     /// Display name (defaults to the folder name)
     #[arg(long)]
     pub name: Option<String>,
-    /// Also let this age recipient (age1…) open the store; repeatable
+    /// Also grant access to a post-quantum age recipient (age1pq1…). Repeat for each recipient
     #[arg(long, value_name = "RECIPIENT")]
     pub recipient: Vec<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct SnapArgs {
-    /// Agent hook mode: read the hook's JSON on stdin and snapshot
-    /// silently, always exiting 0 (the agent named, claude or codex)
+    /// Read a Claude or Codex Stop hook from stdin. Use claude or codex. Always exits 0
     #[arg(long, value_name = "AGENT")]
     pub hook: Option<String>,
     /// Message to record with the snapshot
@@ -334,23 +336,23 @@ pub struct LogArgs {
     /// How many snapshots to list
     #[arg(short = 'n', default_value_t = 20)]
     pub count: usize,
-    /// Snapshots of every ref, not only this workspace's
+    /// Include snapshots from every ref in this store
     #[arg(long)]
     pub all_refs: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct ShowArgs {
-    /// The snapshot (default `@`)
+    /// Snapshot to inspect (@ selects the latest)
     #[arg(default_value = "@")]
     pub snap: String,
 }
 
 #[derive(Debug, Args)]
 pub struct DiffArgs {
-    /// The older side
+    /// Starting snapshot (use @ for the latest)
     pub a: String,
-    /// The newer side (default: the folder now)
+    /// Snapshot to compare against. Omit to compare with the current folder
     pub b: Option<String>,
     /// Only count changes of each kind
     #[arg(long)]
@@ -362,7 +364,7 @@ pub struct DiffArgs {
 
 #[derive(Debug, Args)]
 pub struct RestoreArgs {
-    /// The snapshot to restore
+    /// Snapshot ID, ref name, @ for the latest snapshot, or @-N for N snapshots earlier
     pub snap: String,
     /// Delete files snapshots don't track if the restore must remove them
     #[arg(long)]
@@ -393,7 +395,7 @@ pub enum KeyCommand {
 #[derive(Debug, Args)]
 #[command(group = clap::ArgGroup::new("kind").required(true).args(["recipient", "recovery", "passphrase"]))]
 pub struct KeyAddArgs {
-    /// An age recipient (age1…), such as another machine's `tidepack key show`
+    /// Post-quantum age recipient (age1pq1…) from the other machine's `tidepack key show`
     pub recipient: Option<String>,
     /// Generate a recovery key, shown once
     #[arg(long)]

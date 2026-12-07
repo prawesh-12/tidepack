@@ -1,8 +1,5 @@
 name: Fuzz
 
-# Daily and manual runs exercise the six targets below for ten minutes each.
-# A crash fails this workflow. Release workflows run independently.
-
 on:
   schedule:
     - cron: "41 2 * * *"

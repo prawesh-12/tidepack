@@ -1,6 +1,6 @@
 ## What and why
 
-<!-- One or two sentences. Link the issue/plan/ADR. -->
+<!-- Explain the change and link the public issue or ADR when available. -->
 
 ## Checklist
 

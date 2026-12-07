@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
-# Backwards-compatibility check (release gate, plan 25):
-#
-#   compat-check.sh <previous-release-binary> <new-binary>
-#
-# Exercise both on-disk compatibility and the stdio protocol between
-# distinct client and server binaries, with all stores under WORK.
-#
-# The release workflow runs this before publishing anything. On the
-# very first release there is no previous binary and the check is
-# skipped with a notice.
+# Check on-disk compatibility and exercise the stdio protocol with both client/server pairings.
 set -euo pipefail
 
 OLD_BIN="${1:?usage: compat-check.sh <old-binary> <new-binary>}"

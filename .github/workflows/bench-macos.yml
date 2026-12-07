@@ -1,9 +1,6 @@
 name: macOS benchmarks (manual)
 
-# Dispatch-only: measures the security-cost numbers (chunker speed,
-# padding, keyed ids) on Apple Silicon, which the Linux reference
-# laptop cannot. Downloads as a workflow artifact; the numbers are
-# then recorded in bench/results/ by hand.
+# Copy the measurements from the workflow artifact into bench/results/ after review.
 
 on:
   workflow_dispatch:

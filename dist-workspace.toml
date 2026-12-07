@@ -1,6 +1,4 @@
 # cargo-dist configuration. Docs: https://axodotdev.github.io/cargo-dist/book/
-# Regenerate the release workflow with `dist generate` after changing
-# this file; the generated workflow is committed and reviewed like code.
 
 [workspace]
 members = ["cargo:."]
@@ -8,31 +6,21 @@ members = ["cargo:."]
 [dist]
 cargo-dist-version = "0.34.0"
 ci = "github"
-# Shell installer (`curl … | sh`, read it first) and a Homebrew formula
-# published to the tap below. No Windows builds.
 installers = ["shell", "homebrew"]
 targets = [
   "x86_64-unknown-linux-gnu",
   "aarch64-unknown-linux-gnu",
   "aarch64-apple-darwin",
 ]
-# Attest the platform archives, embed dependencies in each executable,
-# and publish the CLI CycloneDX SBOM as a separate release asset.
 github-attestations = true
 cargo-auditable = true
 cargo-cyclonedx = true
-# The maintainer creates this repository before the first release;
-# dist pushes the generated formula there on each release.
 tap = "prawesh-12/homebrew-tap"
 publish-jobs = ["homebrew"]
-# release.yml is hand-hardened after generation (per-job permissions,
-# env indirection in run blocks, SHA pins above) and zizmor-checked;
-# tell dist not to clobber it. Re-run `dist generate` consciously on
-# dist upgrades and re-apply the hardening.
+# On dist upgrades, compare the generated workflow with release.yml to preserve
+# its per-job permissions, pinned actions and separate CLI SBOM upload.
 allow-dirty = ["ci"]
 
-# Pin every action dist's generated workflow uses to a full commit SHA
-# (the version is in the comment of each generated `uses:` line).
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7

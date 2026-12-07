@@ -52,7 +52,7 @@ What it doesn't do:
 | Remotes | `remote add/list/remove`, `push`, `pull`, `serve --stdio` over `ssh://` and `file://` | Works; interrupted pushes resume |
 | Ownership between machines | `take`, `refs`; fencing, leases and side refs | Works; a stale machine can't overwrite the owner's work |
 | Secret scan before a push | `push --allow-secret <glob>`, `[secrets] allow` in `.tidepack.toml` | Works; blocks the push (exit 5), sends nothing, never prints the secret |
-| `s3://` remotes | `remote add`, `push`, `pull`, `doctor --remote` over AWS S3, R2 or MinIO | Works; conditional writes, HTTPS only, no server to run |
+| `s3://` remotes | `remote add`, `push`, `pull`, `doctor --remote` over HTTPS | Conditional writes verified on AWS S3 (`ap-south-1`, 2026-12-08) and MinIO. Cloudflare R2 check pending. |
 | Agent sessions (Claude Code, Codex) | captured by every `snap` (disable per agent in `[agents]`), imported with working-folder fields rewritten | Works; capture and placement are tested per recorded version |
 | Hand-off and resume on another machine | `handoff`, `resume [--from] [--to] [--launch]` | Works over `ssh://`, `file://` and `s3://`; sessions placed and paths rewritten |
 | Automatic snapshots from agent hooks | `hooks install/uninstall/status`, `snap --hook` | Works for Claude Code and Codex; always exits 0, logs to `hook.log` |
@@ -82,8 +82,8 @@ gh attestation verify tidepack-cli-x86_64-unknown-linux-gnu.tar.xz --repo prawes
 The release workflow attests the platform archives, embeds a dependency list in each executable with cargo-auditable, and uploads a separate CycloneDX file for the CLI. You can also install with Cargo or Homebrew.
 
 ```sh
-cargo install tidepack-cli --locked   # never without --locked
-brew install prawesh-12/tap/tidepack-cli    # Homebrew, once the tap exists
+cargo install tidepack-cli --locked
+brew install prawesh-12/tap/tidepack-cli    # Available after the first formula release
 ```
 
 There is also a `curl … | sh` shell installer on each release page. Read the script first (it is short, and this is a tool that guards your secrets), then run it.
@@ -164,6 +164,8 @@ Every change of owner raises a number on the ref, its **fence**. A machine that 
 Nothing is merged. `tidepack diff main@laptop-1 main` shows the two lines, and you choose which to keep. `take` refuses to take a ref from a machine whose lease (7 days, renewed by its pushes) is still live unless you add `--force`, and it names that machine. See [two machines, one workspace](docs/guides/two-machines.md).
 
 ### First handoff in 5 minutes
+
+[Watch Codex resume a laptop conversation on EC2 and recall the build result (23-second video).](docs/media/codex-resume-on-ec2.mp4)
 
 ```sh
 # on the devbox, once:
@@ -322,5 +324,7 @@ After cloning, run `git config core.hooksPath .githooks` once. Some ground rules
 - Guides: [your first undo](docs/guides/first-undo.md), [parallel agents](docs/guides/parallel-agents.md), [remotes](docs/guides/remotes.md), [two machines, one workspace](docs/guides/two-machines.md), [a locked-down storage box](docs/guides/storage-box.md), [checking and repairing a store](docs/guides/check-and-repair.md), [gc and retention](docs/guides/gc-and-retention.md), [rekey](docs/guides/rekey.md)
 
 ## Licence
+
+Maintained by [prawesh-12](https://github.com/prawesh-12).
 
 Licensed under either of the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or the MIT licence ([LICENSE-MIT](LICENSE-MIT)), at your option.
