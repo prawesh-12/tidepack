@@ -1,7 +1,7 @@
 //! `verify --rebuild-index`: rebuild `meta.db` from the packs alone. The
 //! index is a cache; the packs are the truth.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use crate::dirs::{StoreDirs, fsync_dir};
 use crate::error::{Result, StoreError};
 use crate::keys::{RepoId, unlock};
 use crate::lock::{LOCK_TIMEOUT, StoreLock};
-use crate::pack::{PackEntry, PackReader};
+use crate::pack::PackReader;
 use crate::refs::{RefState, open_ref_record, seal_ref_record};
 use crate::store::{now_ms, tool_version};
 use crate::verify::pack_files;
@@ -57,6 +57,7 @@ pub struct RebuildReport {
 struct OldDb {
     meta: Option<OldMeta>,
     refs: Vec<OldRef>,
+    operational_meta: Vec<(String, Vec<u8>)>,
     checkouts: Vec<(Vec<u8>, String, i64)>,
     remote_refs: Vec<(String, String, Vec<u8>, i64, i64)>,
 }
@@ -90,11 +91,62 @@ pub fn rebuild_index(
     let keys = unlock(&dirs.keys(), repo_id, identities)?;
     let crypto = Arc::new(RepoCrypto { repo_id, keys });
 
-    let backup = move_aside(&dirs.meta_db())?;
-    let old = backup
-        .as_deref()
-        .map(|path| read_old(path, repo_id).unwrap_or_default())
-        .unwrap_or_default();
+    // A completed staging database survives an interruption while the old
+    // SQLite main file and sidecars are being moved aside.
+    for entry in fs::read_dir(dirs.root())? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(stamp) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("meta.db.rebuild-ready-"))
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            let pending = MetaDb::open_readonly(&entry.path())?;
+            if pending.meta().repo_id != repo_id {
+                return Err(StoreError::RepoMismatch {
+                    expected: repo_id,
+                    found: pending.meta().repo_id,
+                });
+            }
+            RepoConfig::open(&crypto, &pending.meta().sealed_config)?;
+            drop(pending);
+            install_rebuild(dirs, &entry.path(), stamp)?;
+        }
+    }
+    let old = if dirs.meta_db().try_exists()? {
+        // Even an explicitly requested rebuild cannot downgrade newer metadata.
+        if let Ok(db) = MetaDb::open_readonly(&dirs.meta_db())
+            && db.meta().schema_version > crate::db::SCHEMA_VERSION
+        {
+            return Err(StoreError::ReadOnly {
+                found: db.meta().schema_version,
+            });
+        }
+        match read_old(&dirs.meta_db(), repo_id) {
+            Ok(old) => old,
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(
+                        rusqlite::ErrorCode::SystemIoFailure
+                            | rusqlite::ErrorCode::CannotOpen
+                            | rusqlite::ErrorCode::DatabaseBusy
+                            | rusqlite::ErrorCode::DatabaseLocked
+                            | rusqlite::ErrorCode::PermissionDenied
+                            | rusqlite::ErrorCode::OutOfMemory
+                    )
+                ) =>
+            {
+                return Err(error.into());
+            }
+            Err(_) => OldDb::default(),
+        }
+    } else {
+        OldDb::default()
+    };
+    crate::dirs::create_private_dir(&dirs.tmp())?;
+    empty_tmp(&dirs.tmp())?;
+    let staged = dirs.tmp().join("rebuilt.db");
 
     // Meta rows: from the old db when its config still opens.
     let mut config_defaulted = false;
@@ -115,7 +167,7 @@ pub fn rebuild_index(
         }
     };
     let mut db = MetaDb::create(
-        &dirs.meta_db(),
+        &staged,
         &DbInit {
             repo_id,
             sealed_config,
@@ -125,7 +177,7 @@ pub fn rebuild_index(
     )?;
 
     let mut report = RebuildReport {
-        backup,
+        backup: None,
         packs: 0,
         objects: 0,
         snapshots: 0,
@@ -140,16 +192,20 @@ pub fn rebuild_index(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
     // Packs and objects from the footers.
-    let mut readers: HashMap<String, PackReader> = HashMap::new();
-    let mut snapshot_entries: Vec<(String, PackEntry)> = Vec::new();
+    let mut snapshots: BTreeMap<ObjectId, Snapshot> = BTreeMap::new();
     for (name, path) in pack_files(&dirs.packs())? {
         let reader = match checked_reader(&name, &path, &crypto) {
             Ok(reader) => reader,
-            Err(reason) => {
+            Err(StoreError::Corrupt { reason, .. }) => {
                 tracing::warn!(pack = %name, %reason, "pack left out of the rebuilt index");
+                tx.execute(
+                    "INSERT INTO meta(key,value) VALUES (?1,?2)",
+                    params![format!("quarantined_pack:{name}"), reason.as_bytes()],
+                )?;
                 report.skipped_packs.push((name, reason));
                 continue;
             }
+            Err(error) => return Err(error),
         };
         let size = fs::metadata(&path)?.len();
         let pack_id = hex::decode(&name)
@@ -171,29 +227,35 @@ pub fn rebuild_index(
                 entry.stored_len
             ])?;
             report.objects += added as u64;
+            // A protected chunk can have an older compressed copy with the same id.
+            if added == 0
+                && entry.kind == ObjectKind::Chunk
+                && reader.read_with_compression(entry)?.0 == tidepack_chunk::Compression::None
+            {
+                tx.execute(
+                    "UPDATE objects SET pack_id=?1, pack_offset=?2, stored_len=?3 WHERE id=?4 AND kind=?5",
+                    params![
+                        pack_id,
+                        entry.offset as i64,
+                        entry.stored_len,
+                        entry.id.as_bytes().as_slice(), entry.kind as u8
+                    ],
+                )?;
+            }
             if added == 1 && entry.kind == ObjectKind::Snapshot {
-                snapshot_entries.push((name.clone(), *entry));
+                match reader
+                    .read(entry)
+                    .and_then(|bytes| Ok(Snapshot::decode(&bytes)?))
+                {
+                    Ok(snapshot) => {
+                        snapshots.insert(entry.id, snapshot);
+                    }
+                    Err(error @ StoreError::Io(_)) => return Err(error),
+                    Err(error) => tracing::warn!(id = %entry.id, %error, "snapshot left out"),
+                }
             }
         }
         report.packs += 1;
-        readers.insert(name, reader);
-    }
-
-    // Snapshot rows. A snapshot that doesn't read back is left out (and
-    // `verify` reports it); its packs stay.
-    let mut snapshots: BTreeMap<ObjectId, Snapshot> = BTreeMap::new();
-    for (pack, entry) in &snapshot_entries {
-        let decoded = readers
-            .get(pack)
-            .ok_or_else(|| StoreError::corrupt(Some(pack.clone()), None, "pack reader missing"))
-            .and_then(|reader| reader.read(entry))
-            .and_then(|bytes| Ok(Snapshot::decode(&bytes)?));
-        match decoded {
-            Ok(snapshot) => {
-                snapshots.insert(entry.id, snapshot);
-            }
-            Err(error) => tracing::warn!(id = %entry.id, %error, "snapshot left out"),
-        }
     }
     {
         let mut insert = tx.prepare_cached(
@@ -265,6 +327,27 @@ pub fn rebuild_index(
             params![path, ref_name, created_at],
         )?;
     }
+    for (key, value) in &old.operational_meta {
+        if let Some(base) = key.strip_prefix("active_side_ref:") {
+            let Some(side) = std::str::from_utf8(value)
+                .ok()
+                .and_then(|name| RefName::parse(name).ok())
+            else {
+                continue;
+            };
+            let hidden = crate::refs::hidden_ref_name(&crypto.keys, &side);
+            if !side.is_side()
+                || side.base() != base
+                || !kept.iter().any(|row| row.hidden == hidden)
+            {
+                continue;
+            }
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
     for (remote, ref_name, snapshot, version, fence) in &old.remote_refs {
         tx.execute(
             "INSERT INTO remote_refs(remote, ref_name, snapshot, version, fence)
@@ -275,26 +358,36 @@ pub fn rebuild_index(
     tx.commit()?;
     drop(db);
 
+    let mut stamp = now_ms();
+    while dirs
+        .meta_db()
+        .with_added_extension(format!("bak-{stamp}"))
+        .try_exists()?
+    {
+        stamp += 1;
+    }
+    let ready = dirs.root().join(format!("meta.db.rebuild-ready-{stamp}"));
+    fs::File::open(&staged)?.sync_all()?;
+    fs::rename(&staged, &ready)?;
+    fsync_dir(dirs.root())?;
+    report.backup = install_rebuild(dirs, &ready, stamp)?;
     empty_tmp(&dirs.tmp())?;
     Ok(report)
 }
 
 /// Open a pack and check that its name is the BLAKE3 of its bytes.
-fn checked_reader(
-    name: &str,
-    path: &Path,
-    crypto: &Arc<RepoCrypto>,
-) -> std::result::Result<PackReader, String> {
+fn checked_reader(name: &str, path: &Path, crypto: &Arc<RepoCrypto>) -> Result<PackReader> {
     let mut hasher = blake3::Hasher::new();
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-    io::copy(&mut file, &mut hasher).map_err(|error| error.to_string())?;
+    let mut file = fs::File::open(path)?;
+    io::copy(&mut file, &mut hasher)?;
     if hasher.finalize().to_hex().as_str() != name {
-        return Err("content does not match its name".to_owned());
+        return Err(StoreError::corrupt(
+            Some(name.to_owned()),
+            None,
+            "content does not match its name",
+        ));
     }
-    PackReader::open(path, crypto.clone()).map_err(|error| match error {
-        StoreError::Corrupt { reason, .. } => reason,
-        other => other.to_string(),
-    })
+    PackReader::open(path, crypto.clone())
 }
 
 /// Snapshots nobody names as first parent; the newest becomes `main`.
@@ -350,13 +443,15 @@ fn heads_rule(
 
 /// Rename `meta.db` and its `-wal` / `-shm` to `meta.db.bak-<ms>`; the
 /// WAL must move with it or SQLite could apply it to the new file.
-fn move_aside(meta_db: &Path) -> Result<Option<PathBuf>> {
-    let stamp = now_ms();
-    let backup = PathBuf::from(format!("{}.bak-{stamp}", meta_db.display()));
+fn install_rebuild(dirs: &StoreDirs, ready: &Path, stamp: u64) -> Result<Option<PathBuf>> {
+    let meta_db = dirs.meta_db();
+    let backup = meta_db.with_added_extension(format!("bak-{stamp}"));
     let mut moved = false;
     for suffix in ["", "-wal", "-shm"] {
-        let from = PathBuf::from(format!("{}{suffix}", meta_db.display()));
-        let to = PathBuf::from(format!("{}{suffix}", backup.display()));
+        let mut from = meta_db.as_os_str().to_owned();
+        from.push(suffix);
+        let mut to = backup.as_os_str().to_owned();
+        to.push(suffix);
         match fs::rename(&from, &to) {
             Ok(()) => moved |= suffix.is_empty(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -366,6 +461,8 @@ fn move_aside(meta_db: &Path) -> Result<Option<PathBuf>> {
     if let Some(parent) = meta_db.parent() {
         fsync_dir(parent)?;
     }
+    fs::rename(ready, &meta_db)?;
+    fsync_dir(dirs.root())?;
     Ok(moved.then_some(backup))
 }
 
@@ -438,7 +535,11 @@ fn read_old(path: &Path, repo_id: RepoId) -> rusqlite::Result<OldDb> {
     })? {
         remote_refs.push(row?);
     }
+    let operational_meta = conn.prepare("SELECT key, value FROM meta WHERE typeof(value) = 'blob' AND (key GLOB 'active_side_ref:*' OR key GLOB 'observed_ref:*' OR key GLOB 'remote_gc_ms:*')")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(OldDb {
+        operational_meta,
         meta,
         refs,
         checkouts,

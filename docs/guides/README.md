@@ -14,5 +14,5 @@ Task-focused pages for people using Tidepack. Each one is written when the featu
 | `two-machines.md` | Ownership, side refs and what to do after a conflict | [Written](two-machines.md) |
 | `security.md` | Keys, recovery keys, hardware keys, verifying a download, default excludes and the secret scan | Not written yet |
 | `storage-box.md` | Locking down an SSH storage box (`authorized_keys` forced command, `--read-only`); S3 bucket hardening comes with S3 support | [Written](storage-box.md) |
-| `rekey.md` | Removing access properly: `key remove` vs `rekey` | [Written](rekey.md) |
+| `rekey.md` | Revoking access and upgrading legacy object IDs | [Written](rekey.md) |
 | `gc-and-retention.md` | How old snapshots are forgotten and space is freed | [Written](gc-and-retention.md) |

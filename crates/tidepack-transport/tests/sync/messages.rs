@@ -108,6 +108,17 @@ fn wire_message_shapes() {
         Request::LeaseRelease {
             lease_id: "ef".repeat(16),
         },
+        Request::CleanupReady {},
+        Request::GcSweepChecked {
+            pack_ids: vec![hex.clone()],
+            grace_ms: 1000,
+            refs: "12".repeat(32),
+        },
+        Request::GcDeleteChecked {
+            packs: "34".repeat(32),
+            grace_ms: 1000,
+            refs: "12".repeat(32),
+        },
         Request::Bye {},
     ];
     let replies = vec![

@@ -188,6 +188,8 @@ fn story_handoff_and_back() {
     let ws = laptop.workspace("shop-api");
     write_file(&ws, "a.txt", b"one\n");
     write_file(&ws, "asset.bin", &noise(300_000));
+    fs::create_dir(ws.join("empty")).unwrap();
+    write_file(&ws, "tree-format.bin", b"TPT1\0\0\0\0");
     let session = claude_session(&laptop, &ws, "sid-1");
     ok(&laptop, &ws, &["init"]);
     let desk_key = ok(&desk, desk.root(), &["key", "show"]);
@@ -226,6 +228,12 @@ fn story_handoff_and_back() {
         "{stdout}"
     );
     assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+    assert!(desk_ws.join("empty").is_dir());
+    assert_eq!(
+        fs::read(desk_ws.join("tree-format.bin")).unwrap(),
+        b"TPT1\0\0\0\0"
+    );
+    ok(&desk, &desk_ws, &["verify", "--read-data"]);
     let desk_session_path = desk
         .paths()
         .claude_config_dir()
@@ -524,21 +532,27 @@ fn resume_reuses_existing_checkout() {
     // Unsaved work in the checkout: resuming again saves it first, then
     // puts the folder back to the claimed snapshot.
     write_file(&desk_ws, "a.txt", b"unsaved desk edit\n");
-    let output = run(&desk, desk.root(), &["resume", "shop-api"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let resumed = json(&desk, desk.root(), &["resume", "shop-api"]);
+    let saved = resumed["saved_ref"].as_str().unwrap();
     assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
-    let log = json(&desk, &desk_ws, &["log", "-n", "1"]);
-    assert!(
-        log["snapshots"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("before resume"),
-        "{log}"
+    let pushed = json(&desk, &desk_ws, &["push"]);
+    assert_eq!(pushed["snapshot"], resumed["snapshot"]);
+    let recovered = desk.root().join("pre-resume");
+    ok(
+        &desk,
+        &desk_ws,
+        &["fork", "saved", saved, "--to", recovered.to_str().unwrap()],
     );
+    assert_eq!(
+        fs::read(recovered.join("a.txt")).unwrap(),
+        b"unsaved desk edit\n"
+    );
+    let again = json(
+        &desk,
+        desk.root(),
+        &["resume", "shop-api", "--to", desk_ws.to_str().unwrap()],
+    );
+    assert!(again["saved_ref"].is_null(), "{again}");
 }
 
 #[test]

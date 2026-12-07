@@ -530,3 +530,39 @@ fn sessions_unchanged_no_new_snapshot() {
         other => panic!("expected no new snapshot, got {other:?}"),
     }
 }
+
+#[test]
+fn protected_paths_select_raw_chunks_even_when_content_is_shared() {
+    use tidepack_chunk::Compression;
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("encode");
+    let mut co = checkout(&ws);
+    let existing = vec![b'a'; 8000];
+    let shared = vec![b'b'; 8000];
+    let ordinary = vec![b'c'; 8000];
+    write(&ws, "old", &existing);
+    let snap = |co: &Checkout| {
+        engine
+            .snap(co, options(SnapMethod::Manual), &NoProgress)
+            .unwrap()
+    };
+    snap(&co);
+    let store = engine.store();
+    let encoding = |bytes: &[u8]| {
+        let id = store.crypto().keys.id_key().for_chunk(bytes);
+        let (_, encoding, checked) = store.get_with_encoding(&id).unwrap();
+        assert_eq!(checked, bytes);
+        encoding
+    };
+    assert_ne!(encoding(&existing), Compression::None);
+    co.rules.never_compress.push("*.raw".to_owned());
+    write(&ws, "z.raw", &shared);
+    write(&ws, "a", &shared);
+    write(&ws, "old.raw", &existing);
+    write(&ws, "ordinary", &ordinary);
+    snap(&co);
+    assert_eq!(encoding(&existing), Compression::None);
+    assert_eq!(encoding(&shared), Compression::None);
+    assert_ne!(encoding(&ordinary), Compression::None);
+}

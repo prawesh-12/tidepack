@@ -555,11 +555,8 @@ fn double_scan_marks_fuzzy() {
 }
 
 #[test]
+#[ignore = "creates and scans 100,000 files"]
 fn rescan_100k_unchanged_files_fast() {
-    if std::env::var_os("TIDEPACK_SLOW_TESTS").is_none() {
-        eprintln!("skipped: set TIDEPACK_SLOW_TESTS=1");
-        return;
-    }
     let dir = TempDir::new().unwrap();
     for folder in 0..1_000 {
         let path = dir.path().join(format!("d{folder:04}"));
@@ -609,4 +606,50 @@ fn rescan_100k_unchanged_files_fast() {
     eprintln!("rescan of 100,000 unchanged files: {elapsed:?}");
     assert_eq!(reusable, 100_000);
     assert!(elapsed < Duration::from_millis(1_500), "took {elapsed:?}");
+}
+
+#[test]
+fn tracked_files_stay_in_scope_under_git_ignores() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    git(&["init", "-q"]);
+    for name in ["build/keep", "gone/old", "other/skip", "build/local.key"] {
+        write(root, name, "fixture");
+    }
+    git(&["add", "."]);
+    fs::remove_file(root.join("gone/old")).unwrap();
+    write(root, ".gitignore", "build/\ngone/\nother/\n");
+    write(root, ".tidepackignore", "other/skip\n");
+    write(root, "gone/untracked", "fixture");
+    let entries: Vec<_> = scan(root, &ScanRules::default())
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    for name in ["build", "build/keep"] {
+        assert!(entries.iter().any(|path| path == name.as_bytes()), "{name}");
+    }
+    for name in [
+        "other",
+        "gone",
+        "gone/untracked",
+        "other/skip",
+        "build/local.key",
+    ] {
+        assert!(
+            !entries.iter().any(|path| path == name.as_bytes()),
+            "{name}"
+        );
+    }
 }

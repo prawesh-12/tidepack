@@ -1,11 +1,12 @@
 //! `tidepack key show|add|list|remove`.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox, SecretString};
 use serde_json::json;
 use tidepack_store::{RecoveryKey, check_user_passphrase, generate_passphrase};
 
@@ -54,7 +55,7 @@ fn show(context: &Context) -> Result<()> {
 
 fn add(context: &Context, args: KeyAddArgs) -> Result<()> {
     let opened = context.open()?;
-    let identities: Vec<Box<dyn age::Identity>> = vec![Box::new(context.identity()?)];
+    let identities = context.unlock_identities()?;
     let store = opened.engine.store();
     let out = &context.out;
 
@@ -71,8 +72,7 @@ fn add(context: &Context, args: KeyAddArgs) -> Result<()> {
         out.line(format!(
             "added recovery key {id}. It is shown only now; keep it somewhere safe:"
         ));
-        out.line(format!("  {}", recovery.phrase()));
-        out.json(&json!({ "key_id": id, "recovery_key": recovery.phrase() }));
+        show_generated(context, &id, "recovery_key", recovery.phrase())?;
     } else {
         let (passphrase, generated) = if args.passphrase_stdin {
             (read_passphrase()?, false)
@@ -84,8 +84,7 @@ fn add(context: &Context, args: KeyAddArgs) -> Result<()> {
         let id = key_id(&path);
         if generated {
             out.line(format!("added passphrase key {id}. It is shown only now:"));
-            out.line(format!("  {}", passphrase.expose_secret()));
-            out.json(&json!({ "key_id": id, "passphrase": passphrase.expose_secret() }));
+            show_generated(context, &id, "passphrase", passphrase.expose_secret())?;
         } else {
             out.line(format!("added passphrase key {id}"));
             out.json(&json!({ "key_id": id }));
@@ -94,14 +93,30 @@ fn add(context: &Context, args: KeyAddArgs) -> Result<()> {
     Ok(())
 }
 
+// Borrow the secret directly for the requested output format.
+fn show_generated(context: &Context, id: &str, field: &str, phrase: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    if context.out.json {
+        serde_json::to_writer(
+            &mut stdout,
+            &BTreeMap::from([("key_id", id), (field, phrase)]),
+        )?;
+        writeln!(stdout)?;
+    } else if !context.out.quiet {
+        writeln!(stdout, "  {phrase}")?;
+    }
+    Ok(())
+}
+
 /// One line from stdin, never from argv or the environment.
 fn read_passphrase() -> Result<SecretString> {
-    let mut line = String::new();
-    BufReader::new(std::io::stdin().lock())
-        .read_line(&mut line)
+    let mut line = SecretBox::<String>::default();
+    std::io::stdin()
+        .lock()
+        .read_line(line.expose_secret_mut())
         .context("cannot read the passphrase from stdin")?;
-    let passphrase = line.trim_end_matches(['\n', '\r']).to_owned();
-    check_user_passphrase(&passphrase)?;
+    let passphrase = line.expose_secret().trim_end_matches(['\n', '\r']);
+    check_user_passphrase(passphrase)?;
     Ok(SecretString::from(passphrase))
 }
 
@@ -148,7 +163,11 @@ pub(crate) fn recipient_types(path: &Path) -> Result<Vec<String>> {
 pub(crate) fn key_files(dir: &Path) -> Result<Vec<(String, std::path::PathBuf)>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
-        let path = entry?.path();
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
         if path.extension().is_some_and(|extension| extension == "age") {
             files.push((key_id(&path), path));
         }
@@ -171,7 +190,10 @@ fn list(context: &Context) -> Result<()> {
 
 fn remove(context: &Context, id: &str) -> Result<()> {
     let opened = context.open()?;
-    let dir = opened.engine.store().dirs().keys();
+    let dirs = opened.engine.store().dirs();
+    let _lock =
+        tidepack_store::StoreLock::acquire(&dirs.lock_file(), tidepack_store::lock::LOCK_TIMEOUT)?;
+    let dir = dirs.keys();
     let files = key_files(&dir)?;
     let Some((_, path)) = files.iter().find(|(found, _)| found == id) else {
         return Err(Hinted::error(

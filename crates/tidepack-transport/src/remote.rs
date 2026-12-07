@@ -64,6 +64,25 @@ pub trait Remote: Send + Sync {
     async fn renew_lease(&self, lease: &Lease, ttl: Duration) -> Result<Lease>;
     async fn release_lease(&self, lease: Lease) -> Result<()>;
 
+    /// Probe before a cleanup that can mutate repository storage.
+    async fn cleanup_ready(&self) -> Result<()> {
+        Err(crate::error::SyncError::Remote {
+            code: crate::proto::ErrorCode::ProtocolMismatch,
+            message: "upgrade the serving tidepack to use coordinated cleanup".into(),
+        })
+    }
+
+    /// Include every registered pack when checking the scope of repository retirement.
+    async fn teardown_inventory(&self) -> Result<std::collections::BTreeMap<PackId, PackInfo>> {
+        crate::index::list_all_packs(self).await
+    }
+    /// Observe the ref set for teardown, including when the old key is unavailable.
+    async fn cleanup_refs(&self) -> Result<[u8; 32]> {
+        Ok(tidepack_store::storage::ref_set_digest(
+            &self.list_refs().await?,
+        ))
+    }
+
     /// Mark packs for garbage collection at the remote's own clock.
     /// Returns (pack, marked_ms) for the packs recorded.
     async fn gc_mark(&self, _pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
@@ -86,15 +105,20 @@ pub trait Remote: Send + Sync {
         &self,
         _pack_ids: &[PackId],
         _grace_ms: u64,
+        _expected_refs: &[u8; 32],
     ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
         Err(crate::error::SyncError::corrupt(
             "this remote does not support garbage collection",
         ))
     }
 
-    /// Delete the whole repository this session opened (after a sweep
-    /// emptied it).
-    async fn gc_delete_repo(&self) -> Result<()> {
+    /// Retire the observed repository only when all packs and writers permit it.
+    async fn gc_delete_repo(
+        &self,
+        _expected_packs: &[u8; 32],
+        _grace_ms: u64,
+        _expected_refs: &[u8; 32],
+    ) -> Result<tidepack_store::storage::GcSweepOutcome> {
         Err(crate::error::SyncError::corrupt(
             "this remote does not support deleting a repository",
         ))

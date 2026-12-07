@@ -45,6 +45,47 @@ struct Counters {
     new_bytes: AtomicU64,
 }
 
+/// Tracks the encoding chosen for each new chunk while a snapshot with
+/// compression exclusions is in flight, including its settle rounds.
+struct ChunkPolicy {
+    paths: tidepack_scan::Matchers,
+    pending: std::sync::Mutex<HashMap<ObjectId, bool>>,
+}
+
+impl ChunkPolicy {
+    fn put(
+        &self,
+        engine: &Engine,
+        txn: &WriteTxn,
+        chunk: &tidepack_chunk::RawChunk,
+        raw: bool,
+    ) -> Result<usize> {
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&was_raw) = pending.get(&chunk.id) {
+                if raw && !was_raw {
+                    return Err(std::io::Error::other(
+                        "a protected file changed during capture; retry the snapshot",
+                    )
+                    .into());
+                }
+                return Ok(0);
+            }
+            pending.insert(chunk.id, raw);
+        }
+        if raw {
+            return Ok(engine.store.put_raw_chunk(txn, chunk.id, &chunk.data)?);
+        }
+        if engine.store.has(&chunk.id)? {
+            return Ok(0);
+        }
+        Ok(txn.put_with_id(chunk.id, ObjectKind::Chunk, &chunk.data)?)
+    }
+}
+
 /// Everything learned about files during one snap.
 struct Capture {
     entries: Vec<ScanEntry>,
@@ -90,10 +131,30 @@ impl Engine {
         progress: &dyn Progress,
         lock_timeout: Duration,
     ) -> Result<SnapOutcome> {
-        let started = Instant::now();
-        let mut dest = self.destination(&checkout.ref_name)?;
+        self.capture_snapshot(checkout, options, progress, lock_timeout, false)
+    }
 
-        let rules = self.scan_rules(checkout);
+    /// Keep uncommitted checkout contents on a fresh side ref before materializing another head.
+    pub fn save_checkout(&self, checkout: &Checkout, options: SnapOptions) -> Result<SnapOutcome> {
+        self.capture_snapshot(
+            checkout,
+            options,
+            &crate::NoProgress,
+            tidepack_store::lock::LOCK_TIMEOUT,
+            true,
+        )
+    }
+
+    fn capture_snapshot(
+        &self,
+        checkout: &Checkout,
+        options: SnapOptions,
+        progress: &dyn Progress,
+        lock_timeout: Duration,
+        save: bool,
+    ) -> Result<SnapOutcome> {
+        let started = Instant::now();
+        let rules = self.scan_rules(checkout)?;
 
         progress.stage(Stage::Scanning);
         let scanned = scan(&checkout.path, &rules)?;
@@ -106,13 +167,56 @@ impl Engine {
         progress.scanned(scanned.entries.len() as u64);
         let root_perm = fs::metadata(&checkout.path)?.mode() & 0o777;
         let checkout_key = Self::checkout_key(checkout);
-        let cache = self.store.db().stat_cache_for(&checkout_key)?;
 
         // The store lock is taken only now, after the walk.
         let mut txn = self.store.begin_write_with(tidepack_store::WriteOptions {
             lock_timeout,
             ..tidepack_store::WriteOptions::default()
         })?;
+        // A command opened before rekey can wait on the old store lock.
+        // Check the checkout binding after acquiring it, before any publication.
+        match fs::read(checkout.path.join(crate::binding::WORKSPACE_FILE)) {
+            Ok(bytes)
+                if crate::binding::rebind(&bytes, self.store.repo_id(), &Default::default())?
+                    .is_some() =>
+            {
+                return Err(std::io::Error::other(
+                    "the checkout changed repository; reopen it and retry",
+                )
+                .into());
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        let mut dest = if save {
+            let name = self
+                .store
+                .free_side_ref(&checkout.ref_name, &self.machine.name, |_| Ok(false))?;
+            let parent = self
+                .store
+                .db()
+                .read_ref(&checkout.ref_name, self.store.crypto())?;
+            Destination {
+                side_ref: Some(SideRef {
+                    name: name.clone(),
+                    owner_name: None,
+                }),
+                name,
+                expect_version: None,
+                parent,
+                remember: None,
+            }
+        } else {
+            self.destination(&checkout.ref_name)?
+        };
+        let cache = self.store.db().stat_cache_for(&checkout_key)?;
+        let policy = (!rules.never_compress.is_empty())
+            .then(|| tidepack_scan::Matchers::new(&rules))
+            .transpose()?
+            .map(|paths| ChunkPolicy {
+                paths,
+                pending: Default::default(),
+            });
         let counters = Counters::default();
         let mut capture = Capture {
             entries: scanned.entries,
@@ -126,7 +230,12 @@ impl Engine {
                 continue;
             }
             match cache.get(&entry.path) {
-                Some(row) if cache_reusable(row, &entry.stat) => {
+                Some(row)
+                    if cache_reusable(row, &entry.stat)
+                        && !policy
+                            .as_ref()
+                            .is_some_and(|p| p.paths.never_compress(&entry.path)) =>
+                {
                     capture
                         .chunks
                         .insert(entry.path.clone(), row.chunks.clone());
@@ -136,7 +245,14 @@ impl Engine {
         }
 
         progress.stage(Stage::Reading);
-        let reads = self.read_files(&checkout.path, &to_read, &txn, &counters, progress)?;
+        let reads = self.read_files(
+            &checkout.path,
+            &to_read,
+            &txn,
+            &counters,
+            progress,
+            policy.as_ref(),
+        )?;
         let make_row = |path: &[u8], stat: &FileStat, chunks: &[ObjectId]| StatRow {
             checkout: checkout_key.clone(),
             path: path.to_vec(),
@@ -166,7 +282,14 @@ impl Engine {
                         .cloned()
                         .collect();
                     let reads = self
-                        .read_files(&checkout.path, &files, &txn, &counters, progress)
+                        .read_files(
+                            &checkout.path,
+                            &files,
+                            &txn,
+                            &counters,
+                            progress,
+                            policy.as_ref(),
+                        )
                         .map_err(|error| ScanError::Io(std::io::Error::other(error)))?;
                     let fresh = capture.apply_settle(changed, reads, &make_row);
                     Ok(fresh)
@@ -226,7 +349,15 @@ impl Engine {
             if self.unchanged(head.as_ref(), root, &options)?
                 && let Some(head) = head
             {
-                txn.abort()?;
+                if stat_cache.is_empty() && checkout_row.is_none() {
+                    txn.abort()?;
+                } else {
+                    txn.commit(CommitRequest {
+                        stat_cache,
+                        checkout: checkout_row,
+                        ..CommitRequest::default()
+                    })?;
+                }
                 return Ok(SnapOutcome::NoChanges {
                     head: head.snapshot,
                 });
@@ -244,8 +375,7 @@ impl Engine {
                 tool_version: tool_version(),
             };
             let bytes = snapshot.encode();
-            let id = txn.id_of(&bytes);
-            txn.put_with_id(id, ObjectKind::Snapshot, &bytes)?;
+            let id = txn.put(ObjectKind::Snapshot, &bytes)?;
             let request = CommitRequest {
                 snapshot: Some(SnapshotRow {
                     id,
@@ -279,7 +409,7 @@ impl Engine {
                     });
                 }
                 CommitOutcome::RefConflict { current } => {
-                    if attempt == 1 {
+                    if save || attempt == 1 {
                         txn.abort()?;
                         return Ok(SnapOutcome::RefMoved { current });
                     }
@@ -374,44 +504,64 @@ impl Engine {
         txn: &WriteTxn,
         counters: &Counters,
         progress: &dyn Progress,
+        policy: Option<&ChunkPolicy>,
     ) -> Result<Vec<FileRead>> {
         let params = &self.store.config().chunk;
         let crypto = self.store.crypto();
         let keys = &crypto.keys;
-        files
-            .par_iter()
-            .map(|entry| {
-                let outcome = read_stable(root, &entry.path, &entry.stat, |file, stat| {
-                    let mut ids = Vec::new();
-                    for chunk in
-                        chunk_reader(file, stat.size, params, keys.chunk_keys(), keys.id_key())
-                    {
-                        let chunk = chunk?;
-                        let len = chunk.data.len() as u64;
-                        counters.bytes_read.fetch_add(len, Ordering::Relaxed);
-                        progress.read_bytes(len);
-                        // Skipping known chunks saves compressing and sealing
-                        // them; the writer's own dedupe is the one that counts.
-                        if !self.store.has(&chunk.id)? {
-                            let stored =
-                                txn.put_with_id(chunk.id, ObjectKind::Chunk, &chunk.data)?;
-                            counters.new_chunks.fetch_add(1, Ordering::Relaxed);
-                            counters
-                                .new_bytes
-                                .fetch_add(stored as u64, Ordering::Relaxed);
-                            progress.stored_bytes(stored as u64);
-                        }
-                        ids.push(chunk.id);
+        let read = |entry: &ScanEntry| {
+            let raw = policy.is_some_and(|p| p.paths.never_compress(&entry.path));
+            let outcome = read_stable(root, &entry.path, &entry.stat, |file, stat| {
+                let mut ids = Vec::new();
+                for chunk in chunk_reader(file, stat.size, params, keys.chunk_keys(), keys.id_key())
+                {
+                    let chunk = chunk?;
+                    let len = chunk.data.len() as u64;
+                    counters.bytes_read.fetch_add(len, Ordering::Relaxed);
+                    progress.read_bytes(len);
+                    // Skipping known chunks saves compressing and sealing
+                    // them; the writer's own dedupe is the one that counts.
+                    let stored = if let Some(policy) = policy {
+                        policy.put(self, txn, &chunk, raw)?
+                    } else if self.store.has(&chunk.id)? {
+                        0
+                    } else {
+                        txn.put_with_id(chunk.id, ObjectKind::Chunk, &chunk.data)?
+                    };
+                    if stored != 0 {
+                        counters.new_chunks.fetch_add(1, Ordering::Relaxed);
+                        counters
+                            .new_bytes
+                            .fetch_add(stored as u64, Ordering::Relaxed);
+                        progress.stored_bytes(stored as u64);
                     }
-                    Ok::<_, EngineError>(ids)
-                })?;
-                counters.files_read.fetch_add(1, Ordering::Relaxed);
-                Ok(FileRead {
-                    path: entry.path.clone(),
-                    outcome,
-                })
+                    ids.push(chunk.id);
+                }
+                Ok::<_, EngineError>(ids)
+            })?;
+            counters.files_read.fetch_add(1, Ordering::Relaxed);
+            Ok(FileRead {
+                path: entry.path.clone(),
+                outcome,
             })
-            .collect()
+        };
+        let Some(policy) = policy else {
+            return files.par_iter().map(read).collect();
+        };
+        let (protected, ordinary): (Vec<_>, Vec<_>) = files
+            .iter()
+            .partition(|e| policy.paths.never_compress(&e.path));
+        let mut results = protected
+            .into_par_iter()
+            .map(read)
+            .collect::<Result<Vec<_>>>()?;
+        results.extend(
+            ordinary
+                .into_par_iter()
+                .map(read)
+                .collect::<Result<Vec<_>>>()?,
+        );
+        Ok(results)
     }
 }
 

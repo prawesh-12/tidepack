@@ -4,9 +4,11 @@
 //! hook always exits 0 and prints nothing on stdout, so it can never
 //! block or break the agent.
 
+use rustix::fs::{AtFlags, Mode, OFlags};
 use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,7 +28,27 @@ use crate::output;
 /// form (`tidepack snap --hook …` or a quoted absolute binary path
 /// ending in `tidepack`, then `snap --hook`).
 fn is_ours(command: &str) -> bool {
-    command.contains("snap --hook") && command.contains("tidepack")
+    let Some((program, agent)) = command.rsplit_once(" snap --hook ") else {
+        return false;
+    };
+    if !matches!(agent, "claude --quiet" | "codex --quiet") {
+        return false;
+    }
+    if program == "tidepack" {
+        return true;
+    }
+    let Some(quoted) = program
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    else {
+        return false;
+    };
+    let decoded = quoted.replace(r"'\''", "'");
+    Path::new(&decoded).is_absolute()
+        && Path::new(&decoded)
+            .file_name()
+            .is_some_and(|name| name == "tidepack")
+        && tidepack_transport::url::shell_quote(&decoded) == program
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +185,16 @@ pub fn run(context: &Context, command: HooksCommand) -> Result<()> {
 fn find_on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|folder| folder.join(program))
-        .find(|path| path.is_file())
+        .find(|path| {
+            path.is_file()
+                && rustix::fs::accessat(
+                    rustix::fs::CWD,
+                    path,
+                    rustix::fs::Access::EXEC_OK,
+                    rustix::fs::AtFlags::EACCESS,
+                )
+                .is_ok()
+        })
 }
 
 /// The command the agent will run, naming this binary by absolute path
@@ -175,7 +206,10 @@ fn hook_command(agent: HookAgent) -> Result<String> {
             let exe = std::env::current_exe().context("cannot find this tidepack binary")?;
             Ok(format!(
                 "{} snap --hook {} --quiet",
-                tidepack_transport::url::shell_quote(&exe.to_string_lossy()),
+                tidepack_transport::url::shell_quote(
+                    exe.to_str()
+                        .context("hook executable path is not UTF-8; place tidepack on PATH")?
+                ),
                 agent.name()
             ))
         }
@@ -278,17 +312,40 @@ fn status(context: &Context) -> Result<()> {
 /// Parse a settings file. `None` when it does not exist; an error naming
 /// the file when it is not a JSON object.
 fn read_settings(file: &Path) -> Result<Option<Value>> {
-    let text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(Hinted::error(
-                format!("cannot read {}: {error}", file.display()),
-                "fix the file first",
-            ));
-        }
+    let Some(dir) = settings_dir(file, false)? else {
+        return Ok(None);
     };
-    let value: Value = serde_json::from_str(&text).map_err(|error| {
+    let Some((bytes, _)) = settings_bytes(&dir, file)? else {
+        return Ok(None);
+    };
+    parse_settings(file, &bytes).map(Some)
+}
+
+fn settings_dir(file: &Path, create: bool) -> Result<Option<OwnedFd>> {
+    let parent = file.parent().context("missing settings directory")?;
+    let name = file.file_name().context("missing settings filename")?;
+    match tidepack_scan::beneath::parent(parent, Path::new(name), create) {
+        Ok((dir, _)) => Ok(Some(dir)),
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot open {}", parent.display())),
+    }
+}
+
+fn settings_bytes(dir: &OwnedFd, file: &Path) -> Result<Option<(Vec<u8>, u32)>> {
+    let mut opened =
+        match tidepack_scan::beneath::regular(dir, file.file_name().context("missing filename")?) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
+        };
+    let mode = opened.metadata()?.permissions().mode() & 0o777;
+    let mut bytes = Vec::new();
+    opened.read_to_end(&mut bytes)?;
+    Ok(Some((bytes, mode)))
+}
+
+fn parse_settings(file: &Path, bytes: &[u8]) -> Result<Value> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|error| {
         Hinted::error(
             format!("{} is not valid JSON: {error}", file.display()),
             "Tidepack will not overwrite it; fix the file first",
@@ -300,7 +357,15 @@ fn read_settings(file: &Path) -> Result<Option<Value>> {
             "Tidepack will not overwrite it; fix the file first",
         ));
     }
-    Ok(Some(value))
+    Ok(value)
+}
+
+fn owned_handler(handler: &Value) -> bool {
+    handler.get("type").and_then(Value::as_str) == Some("command")
+        && handler
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(is_ours)
 }
 
 fn contains_ours(value: &Value) -> bool {
@@ -315,61 +380,64 @@ fn contains_ours(value: &Value) -> bool {
         group
             .get("hooks")
             .and_then(|hooks| hooks.as_array())
-            .is_some_and(|handlers| {
-                handlers.iter().any(|handler| {
-                    handler
-                        .get("command")
-                        .and_then(|command| command.as_str())
-                        .is_some_and(is_ours)
-                })
-            })
+            .is_some_and(|handlers| handlers.iter().any(owned_handler))
     })
 }
 
-fn backup_path(file: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.tidepack-bak", file.to_string_lossy()))
-}
-
-fn backup_once(file: &Path, original: &[u8]) -> Result<()> {
-    let backup = backup_path(file);
-    if backup.exists() {
-        return Ok(());
+fn write_atomic(
+    dir: &OwnedFd,
+    file: &Path,
+    text: &str,
+    original: Option<&(Vec<u8>, u32)>,
+) -> Result<()> {
+    let name = file.file_name().context("missing settings filename")?;
+    if settings_bytes(dir, file)?.as_ref() != original {
+        anyhow::bail!("{} changed while updating hooks; retry", file.display());
     }
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&backup)
-        .with_context(|| format!("cannot write {}", backup.display()))?;
-    out.write_all(original)
-        .with_context(|| format!("cannot write {}", backup.display()))?;
-    Ok(())
-}
-
-fn write_atomic(file: &Path, text: &str) -> Result<()> {
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
+    let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if let Some((bytes, _)) = original {
+        let backup = file.with_added_extension("tidepack-bak");
+        let backup = backup.file_name().context("missing backup filename")?;
+        match rustix::fs::openat(dir, backup, flags, Mode::from_raw_mode(0o600)) {
+            Ok(fd) => {
+                let mut out = fs::File::from(fd);
+                out.write_all(bytes)?;
+                out.sync_all()?;
+            }
+            Err(rustix::io::Errno::EXIST) => (),
+            Err(e) => return Err(e.into()),
+        }
     }
-    let parent = file.parent().unwrap_or(Path::new("."));
-    let temp = parent.join(format!(".hooks-tmp-{}", std::process::id()));
-    let mode = fs::metadata(file)
-        .map(|meta| meta.permissions().mode() & 0o777)
-        .unwrap_or(0o644);
-    {
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&temp)
-            .with_context(|| format!("cannot write {}", temp.display()))?;
-        out.write_all(text.as_bytes())
-            .with_context(|| format!("cannot write {}", temp.display()))?;
-        out.sync_all()?;
+    for _ in 0..16 {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+        let temp = format!(".hooks-tmp-{}", hex::encode(random));
+        let mode = original.map_or(0o600, |(_, mode)| *mode);
+        let fd = match rustix::fs::openat(dir, &temp, flags, Mode::from_raw_mode(mode)) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let publish = || -> Result<()> {
+            let mut out = fs::File::from(fd);
+            out.write_all(text.as_bytes())?;
+            out.sync_all()?;
+            if original.is_some() {
+                rustix::fs::renameat(dir, &temp, dir, name)?;
+            } else {
+                rustix::fs::linkat(dir, &temp, dir, name, AtFlags::empty())?;
+                rustix::fs::unlinkat(dir, &temp, AtFlags::empty())?;
+            }
+            rustix::fs::fsync(dir)?;
+            Ok(())
+        };
+        let result = publish();
+        if result.is_err() {
+            let _ = rustix::fs::unlinkat(dir, &temp, AtFlags::empty());
+        }
+        return result;
     }
-    fs::rename(&temp, file).with_context(|| format!("cannot replace {}", file.display()))?;
-    Ok(())
+    anyhow::bail!("cannot reserve a settings temporary file")
 }
 
 fn pretty(value: &Value) -> String {
@@ -381,11 +449,13 @@ fn pretty(value: &Value) -> String {
 /// Add Tidepack's Stop handler unless one is already there. Returns
 /// whether the file changed.
 fn merge_install(file: &Path, command: &str) -> Result<bool> {
-    let existing = read_settings(file)?;
-    let original = existing
-        .as_ref()
-        .map(|_| fs::read(file).unwrap_or_default());
-    let mut value = existing.unwrap_or_else(|| json!({}));
+    let dir = settings_dir(file, true)?.context("missing settings directory")?;
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)?;
+    let original = settings_bytes(&dir, file)?;
+    let mut value = match &original {
+        Some((bytes, _)) => parse_settings(file, bytes)?,
+        None => json!({}),
+    };
     if contains_ours(&value) {
         return Ok(false);
     }
@@ -417,23 +487,24 @@ fn merge_install(file: &Path, command: &str) -> Result<bool> {
             "timeout": 60,
         }],
     }));
-    if let Some(original) = original {
-        backup_once(file, &original)?;
-    }
-    write_atomic(file, &pretty(&value))?;
+    write_atomic(&dir, file, &pretty(&value), original.as_ref())?;
     Ok(true)
 }
 
 /// Remove only Tidepack's handlers, cleaning up containers it created.
 /// Returns whether the file changed.
 fn merge_uninstall(file: &Path) -> Result<bool> {
-    let Some(mut value) = read_settings(file)? else {
+    let Some(dir) = settings_dir(file, false)? else {
         return Ok(false);
     };
+    rustix::fs::flock(&dir, rustix::fs::FlockOperation::LockExclusive)?;
+    let Some(original) = settings_bytes(&dir, file)? else {
+        return Ok(false);
+    };
+    let mut value = parse_settings(file, &original.0)?;
     if !contains_ours(&value) {
         return Ok(false);
     }
-    let original = fs::read(file).unwrap_or_default();
     let Value::Object(root) = &mut value else {
         return Ok(false);
     };
@@ -446,12 +517,7 @@ fn merge_uninstall(file: &Path) -> Result<bool> {
                     continue;
                 };
                 let before = handlers.len();
-                handlers.retain(|handler| {
-                    !handler
-                        .get("command")
-                        .and_then(|c| c.as_str())
-                        .is_some_and(is_ours)
-                });
+                handlers.retain(|handler| !owned_handler(handler));
                 if handlers.is_empty() && handlers.len() != before {
                     touched_empty.push(at);
                 }
@@ -468,8 +534,7 @@ fn merge_uninstall(file: &Path) -> Result<bool> {
             root.remove("hooks");
         }
     }
-    backup_once(file, &original)?;
-    write_atomic(file, &pretty(&value))?;
+    write_atomic(&dir, file, &pretty(&value), Some(&original))?;
     Ok(true)
 }
 

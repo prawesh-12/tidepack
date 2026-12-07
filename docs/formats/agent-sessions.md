@@ -59,14 +59,16 @@ Existing files at the destination are never lost:
 |---|---|
 | absent | write it |
 | identical to the (rewritten) incoming file | skip |
-| a prefix of the incoming file (the log grew elsewhere) | replace it |
-| anything else | stop, report every such path, and write nothing. With `--force`, first move the existing file to `<name>.tidepack-bak-<unix ms>`. |
+| a strict prefix of the incoming file (the log grew elsewhere) | publish the incoming file and retain the original inode under a recovery name |
+| anything else | stop, report every such path, and write nothing. With `--force`, publish the incoming file and retain the displaced inode under a recovery name. |
+
+For each replacement, Tidepack reserves a unique sibling ending in `.tidepack-bak-<unix ms>` (adding a random suffix on collision), syncs the incoming file, and atomically exchanges the two names. The recovery name then designates the original file, including its permissions and any subsequent writes through already-open handles. Its name remains discoverable after interruption. A retry of an identical import skips the file. Session export excludes recovery files. The CLI reports recovery paths. A filesystem without atomic exchange refuses the replacement and leaves the original in place. New files are published without replacing an existing name.
 
 Writes go to a temporary name beside the target and rename into place; files are never edited in place, and the snapshot's copies are never modified. All conflicts are checked before anything is written.
 
 ## Unknown formats and versions
 
-Agent formats are internal to each agent and change between versions; fixtures in `crates/tidepack-agents/tests/fixtures/agents/` pin the recorded shapes (Claude Code 2.1.332 and 2.1.337, Codex 0.172.0 and 0.174.0).
+Agent formats are internal to each agent and change between versions; fixtures in `crates/tidepack-agents/tests/fixtures/agents/` pin the recorded shapes (Claude Code 2.1.337 and Codex 0.174.0).
 
 - Agent not installed on the importing machine: files are imported anyway (the user may install it later), with a warning.
 - Version not in the fixtures but the known-format check passes: paths are rewritten, with an "untested version" warning.

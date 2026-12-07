@@ -160,6 +160,17 @@ pub fn check_pack_structure<R: Read + Seek>(reader: &mut R, size: u64) -> Result
 /// client allocate.
 pub const MAX_FOOTER_LEN: u32 = 16 * 1024 * 1024;
 
+/// Legacy local writers rotated on entry bytes alone. A 32 MiB pack of
+/// minimum-size sealed entries can have a larger footer than the wire limit.
+fn local_footer_limit() -> u64 {
+    let min_stored = 40 + crate::padme(9);
+    40 + crate::padme(4 + (PACK_TARGET / min_stored + 1) * FOOTER_ENTRY_LEN as u64)
+}
+
+fn stored_limit(kind: ObjectKind) -> u64 {
+    40 + crate::padme(9 + cap_for(kind) as u64)
+}
+
 /// Open a footer fetched from a remote: `header (8) || sealed footer`, for
 /// a pack of `size` bytes. Returns whether it is a tree pack, and its
 /// entries, checked to tile the pack exactly as a local open would.
@@ -250,7 +261,12 @@ fn decode_footer(plain: &[u8], shape: &PackShape) -> Result<Vec<PackEntry>, &'st
         if offset != next {
             return Err("footer entries are not contiguous");
         }
-        next = offset + u64::from(stored_len);
+        if u64::from(stored_len) > stored_limit(kind) {
+            return Err("object exceeds its sealed size limit");
+        }
+        next = offset
+            .checked_add(u64::from(stored_len))
+            .ok_or("entry offset overflow")?;
         entries.push(PackEntry {
             id: ObjectId::from_bytes(*id),
             kind,
@@ -285,6 +301,7 @@ impl PackWriter {
         create_private_dir(&dirs.tmp())?;
         let tmp_path = dirs.tmp().join(format!("{}.pack.tmp", hex::encode(name)));
         let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(FILE_MODE)
@@ -326,6 +343,9 @@ impl PackWriter {
                 "object kind does not belong in this pack",
             ));
         }
+        if self.footer_full() {
+            return Err(StoreError::Limit("pack footer is full".into()));
+        }
         let stored_len = u32::try_from(stored.len()).map_err(|_| StoreError::TooLarge {
             len: stored.len(),
             cap: u32::MAX as usize,
@@ -343,6 +363,11 @@ impl PackWriter {
     }
 
     /// Entry bytes written so far (not counting the header).
+    pub fn footer_full(&self) -> bool {
+        40 + crate::padme(4 + (self.entries.len() as u64 + 1) * FOOTER_ENTRY_LEN as u64)
+            > u64::from(MAX_FOOTER_LEN)
+    }
+
     pub fn data_len(&self) -> u64 {
         self.offset - HEADER_LEN
     }
@@ -357,8 +382,9 @@ impl PackWriter {
     pub fn finish_for_upload(mut self) -> Result<UploadPack> {
         self.write_footer()?;
         let out = self.out.take().ok_or(StoreError::WriterGone)?;
-        out.into_inner().map_err(|error| error.into_error())?;
+        let file = out.into_inner().map_err(|error| error.into_error())?;
         Ok(UploadPack {
+            file,
             path: std::mem::take(&mut self.tmp_path),
             pack: SealedPack {
                 id: PackId(*self.hasher.finalize().as_bytes()),
@@ -438,11 +464,19 @@ impl Drop for PackWriter {
 /// part of this store; deleted on drop.
 #[derive(Debug)]
 pub struct UploadPack {
+    file: File,
     path: PathBuf,
     pack: SealedPack,
 }
 
 impl UploadPack {
+    /// The open inode remains readable if local GC clears its temporary name.
+    pub fn read(&self) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; self.pack.size as usize];
+        self.file.read_exact_at(&mut bytes, 0)?;
+        Ok(bytes)
+    }
+
     pub fn pack(&self) -> &SealedPack {
         &self.pack
     }
@@ -464,6 +498,7 @@ pub struct PackReader {
     name: String,
     crypto: Arc<RepoCrypto>,
     is_tree_pack: bool,
+    wire_compatible: bool,
     entries: Vec<PackEntry>,
 }
 
@@ -488,6 +523,9 @@ impl PackReader {
             other => other,
         })?;
 
+        if u64::from(shape.footer_len) > local_footer_limit() {
+            return Err(corrupt("local pack footer exceeds its size limit"));
+        }
         let mut sealed = vec![0u8; shape.footer_len as usize];
         file.read_exact_at(&mut sealed, shape.footer_offset)?;
         let plain = open_footer(&crypto.keys, crypto.repo_id, shape.header, &sealed)
@@ -499,8 +537,15 @@ impl PackReader {
             name,
             crypto,
             is_tree_pack: shape.is_tree_pack,
+            wire_compatible: shape.footer_len <= MAX_FOOTER_LEN
+                && size <= crate::storage::MAX_PACK_LEN,
             entries,
         })
+    }
+
+    /// Whether this pack can be sent whole under the wire limits.
+    pub fn wire_compatible(&self) -> bool {
+        self.wire_compatible
     }
 
     pub fn entries(&self) -> &[PackEntry] {
@@ -511,8 +556,21 @@ impl PackReader {
         self.is_tree_pack
     }
 
-    /// The raw stored bytes of one entry, for sync (no check).
+    /// Read the stored bytes at an authenticated footer entry. The recipient verifies the plaintext ID.
     pub fn read_stored(&self, entry: &PackEntry) -> Result<Vec<u8>> {
+        if u64::from(entry.stored_len) > stored_limit(entry.kind)
+            || self
+                .entries
+                .binary_search_by_key(&entry.offset, |e| e.offset)
+                .ok()
+                .is_none_or(|at| self.entries[at] != *entry)
+        {
+            return Err(StoreError::corrupt(
+                Some(self.name.clone()),
+                Some(entry.id),
+                "indexed entry exceeds its bounds or differs from the authenticated footer",
+            ));
+        }
         let mut stored = vec![0u8; entry.stored_len as usize];
         self.file
             .read_exact_at(&mut stored, entry.offset)
@@ -529,8 +587,12 @@ impl PackReader {
 
     /// Read, decrypt, decompress and check one object against its id.
     pub fn read(&self, entry: &PackEntry) -> Result<Vec<u8>> {
+        Ok(self.read_with_compression(entry)?.1)
+    }
+
+    pub fn read_with_compression(&self, entry: &PackEntry) -> Result<(Compression, Vec<u8>)> {
         let stored = self.read_stored(entry)?;
-        open_verified(&self.crypto, entry.id, entry.kind, &stored)
+        verified_payload(&self.crypto, entry.id, entry.kind, &stored)
             .map_err(|reason| StoreError::corrupt(Some(self.name.clone()), Some(entry.id), reason))
     }
 }
@@ -543,6 +605,15 @@ pub fn open_verified(
     kind: ObjectKind,
     stored: &[u8],
 ) -> Result<Vec<u8>, String> {
+    Ok(verified_payload(crypto, id, kind, stored)?.1)
+}
+
+fn verified_payload(
+    crypto: &RepoCrypto,
+    id: ObjectId,
+    kind: ObjectKind,
+    stored: &[u8],
+) -> Result<(Compression, Vec<u8>), String> {
     let opened = open_object(&crypto.keys, crypto.repo_id, &id, kind, stored)
         .map_err(|error| error.to_string())?;
     let plain = match opened.compression {
@@ -556,10 +627,10 @@ pub fn open_verified(
         )
         .map_err(|error| error.to_string())?,
     };
-    if crypto.keys.id_key().id(&plain) != id {
+    if crypto.keys.id_key().id(kind, &plain) != id {
         return Err("content does not match its id".to_owned());
     }
-    Ok(plain)
+    Ok((opened.compression, plain))
 }
 
 /// Compress (only if smaller) and seal plaintext; the id must already be

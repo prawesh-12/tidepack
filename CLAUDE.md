@@ -21,7 +21,7 @@ A command-line tool, `tidepack`, that snapshots a coding agent's whole workspace
 3. Stay inside the plan file's in-scope list. Don't build anything from a later plan file early.
 4. A plan file is done only when every box in its **Done checklist** is ticked and the full test suite passes. Then tick it in Progress.
 5. Specs marked 🔒 (byte formats, SQL schema, protocol messages, exit codes, paths) are pinned. To change one: edit the spec first (the `docs/formats/` page once that part has shipped, otherwise the plan file), add a row to the change log in `00_README.md`, add an ADR if it's a new decision, then change the code. Never change a format silently.
-6. A Stop hook (`.claude/hooks/stop-check.sh`, set up in `.claude/settings.json`) won't let you finish a turn while `cargo fmt --check` or `clippy -D warnings` fails. Fix the code; don't bypass the hook. When a lint really doesn't apply, use `#[expect(lint, reason = "…")]`, never a bare `#[allow]`. Under any other harness the same gate is yours to run: before calling work done, run fmt/clippy/tests/`cargo deny` yourself and report exactly what ran — including whether slow tests (gc/sync changes) and Docker e2e (transport changes) ran; an env-gated test that early-returns is not a pass.
+6. A Stop hook (`.claude/hooks/stop-check.sh`, set up in `.claude/settings.json`) won't let you finish a turn while `cargo fmt --check` or `clippy -D warnings` fails. Fix the code; don't bypass the hook. When a lint really doesn't apply, use `#[expect(lint, reason = "…")]`, never a bare `#[allow]`. Under any other harness the same gate is yours to run: before calling work done, run fmt/clippy/tests/`cargo deny` yourself and report exactly what ran — including whether slow tests (gc/sync changes) and Docker e2e (transport changes) ran; the ordinary suite skips tests marked for slow or Docker runs.
 7. Not sure about a format or a rule? Check `docs/formats/` and `docs/adr/`, then `grep -rn "🔒" extras/implementation/`. Still unsure: ask, don't guess, and write the answer into the right file.
 
 ## Skills (in `.claude/skills/`; use them, don't skip them)
@@ -37,12 +37,12 @@ A command-line tool, `tidepack`, that snapshots a coding agent's whole workspace
 ## Commands
 ```bash
 cargo build --workspace
-cargo nextest run --workspace                         # all tests (or: cargo test --workspace)
+cargo nextest run --workspace                         # ordinary tests (or: cargo test --workspace)
 cargo nextest run -p tidepack-store pack::            # one crate / module
 cargo test -p tidepack-core -- --exact encoding::tests::empty_tree_bytes   # one test
-TIDEPACK_SLOW_TESTS=1 cargo nextest run --workspace   # + crash loops, long property tests
+.github/scripts/test-suite.sh slow                    # ordinary tests, extended properties and slow cases
 cargo nextest run -p tidepack-e2e --features failpoints crash_at_each_failpoint
-TIDEPACK_DOCKER_TESTS=1 cargo nextest run -p tidepack-e2e   # needs Docker (MinIO, sshd)
+.github/scripts/test-suite.sh docker                  # real sshd and MinIO through Toxiproxy
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo deny check

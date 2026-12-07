@@ -77,7 +77,7 @@ impl SessionAdapter for CodexAdapter {
         let cutoff = SystemTime::now()
             .checked_sub(Duration::from_secs(90 * 24 * 60 * 60))
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let mut rels: Vec<Vec<u8>> = walk_files(&root)?
+        let mut rels: Vec<Vec<u8>> = walk_files(&self.home, &root)?
             .into_iter()
             .filter(|rel| rel.ends_with(b".jsonl") && rel_string(rel).contains("rollout-"))
             .collect();
@@ -92,7 +92,7 @@ impl SessionAdapter for CodexAdapter {
             {
                 continue;
             }
-            let Some(bytes) = read_session_file(&root, &rel)? else {
+            let Some(bytes) = read_session_file(&self.home, &root, &rel)? else {
                 continue;
             };
             let Some((id, cwd)) = session_meta_cwd(&bytes) else {
@@ -128,7 +128,7 @@ impl SessionAdapter for CodexAdapter {
     fn export(&self, files: &SessionFiles) -> Result<Vec<CapturedFile>> {
         let mut out = Vec::new();
         for rel in &files.files {
-            if let Some(bytes) = read_session_file(&files.root, rel)? {
+            if let Some(bytes) = read_session_file(&self.home, &files.root, rel)? {
                 out.push(CapturedFile {
                     path: [b"codex/".as_slice(), rel].concat(),
                     bytes,
@@ -171,7 +171,7 @@ impl SessionAdapter for CodexAdapter {
         let mut placed: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rel_files.len());
         for file in &rel_files {
             let rel = &file.path[b"codex/".len()..];
-            let bytes = if known {
+            let bytes = if file.path.ends_with(b".jsonl") && codex_format_known(&file.bytes) {
                 rewrite_codex(&file.bytes, old_ws, &new_bytes)
             } else {
                 file.bytes.clone()
@@ -179,7 +179,8 @@ impl SessionAdapter for CodexAdapter {
             placed.push((rel.to_vec(), bytes));
         }
         let mut report = import_into(
-            &self.sessions_root(),
+            &self.home,
+            Path::new("sessions"),
             &placed,
             opts,
             tidepack_store::store::now_ms(),

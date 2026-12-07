@@ -47,6 +47,8 @@ pub struct DataGroups {
 
 #[derive(Debug)]
 pub struct Group {
+    /// Every entry still names the locally selected representation.
+    pub current: bool,
     /// The pack's own entries (from its footer).
     pub pack_entries: Vec<PackEntry>,
     /// The missing ones, in pack order.
@@ -73,9 +75,22 @@ pub fn group_chunks(store: &Store, chunks: &[ObjectId]) -> Result<DataGroups> {
     for (pack, mut entries) in missing {
         entries.sort_by_key(|entry| entry.offset);
         let reader = PackReader::open(&store.dirs().pack_path(&pack), store.crypto().clone())?;
+        let ids: Vec<_> = reader.entries().iter().map(|entry| entry.id).collect();
+        let current = reader.wire_compatible()
+            && store
+                .db()
+                .lookup_many(&ids)?
+                .iter()
+                .zip(reader.entries())
+                .all(|(location, entry)| {
+                    location
+                        .as_ref()
+                        .is_some_and(|loc| loc.pack_id == pack && loc.pack_offset == entry.offset)
+                });
         groups.insert(
             pack,
             Group {
+                current,
                 pack_entries: reader.entries().to_vec(),
                 missing: entries,
             },
@@ -115,7 +130,7 @@ impl Outgoing {
     pub fn read(&self) -> Result<Vec<u8>> {
         let path = match self {
             Self::Local { path, .. } => path.as_path(),
-            Self::Built(pack) => pack.path(),
+            Self::Built(pack) => return Ok(pack.read()?),
         };
         Ok(std::fs::read(path).map_err(tidepack_store::StoreError::Io)?)
     }
@@ -130,7 +145,7 @@ pub struct Packer<'s> {
     pack_target: u64,
     /// `(pack, entry)` in sending order.
     queue: std::vec::IntoIter<(PackId, PackEntry)>,
-    readers: HashMap<PackId, Arc<PackReader>>,
+    reader: Option<(PackId, Arc<PackReader>)>,
 }
 
 impl<'s> Packer<'s> {
@@ -145,7 +160,7 @@ impl<'s> Packer<'s> {
             is_tree,
             pack_target: pack_target.clamp(1, PACK_TARGET),
             queue: entries.into_iter(),
-            readers: HashMap::new(),
+            reader: None,
         }
     }
 
@@ -183,7 +198,8 @@ impl<'s> Packer<'s> {
         while let Some((pack, entry)) = self.queue.as_slice().first().copied() {
             if let Some(open) = &writer
                 && !open.is_empty()
-                && open.data_len() + u64::from(entry.stored_len) > self.pack_target
+                && (open.footer_full()
+                    || open.data_len() + u64::from(entry.stored_len) > self.pack_target)
             {
                 break;
             }
@@ -205,14 +221,16 @@ impl<'s> Packer<'s> {
     }
 
     fn reader(&mut self, pack: &PackId) -> Result<Arc<PackReader>> {
-        if let Some(reader) = self.readers.get(pack) {
+        if let Some((id, reader)) = &self.reader
+            && id == pack
+        {
             return Ok(reader.clone());
         }
         let reader = Arc::new(PackReader::open(
             &self.store.dirs().pack_path(pack),
             self.store.crypto().clone(),
         )?);
-        self.readers.insert(*pack, reader.clone());
+        self.reader = Some((*pack, reader.clone()));
         Ok(reader)
     }
 }

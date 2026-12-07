@@ -439,3 +439,26 @@ fn case_collision_refused() {
         assert_eq!(fs::read_dir(&ws).unwrap().count(), 0);
     }
 }
+
+#[test]
+fn metadata_fixup_replaces_a_file_changed_since_planning() {
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("fixup");
+    let file = write(&ws, "note", b"wanted");
+    age_files(&ws);
+    let (target, _) = snap(&engine, &ws);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    snap(&engine, &ws);
+    let checkout = checkout(&ws);
+    let plan = plan_restore(&engine, &checkout, target).unwrap();
+    assert_eq!(plan.bytes_to_write(), 0);
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, b"edited").unwrap();
+    let options = RestoreOptions {
+        durable: true,
+        ..Default::default()
+    };
+    apply_restore(&engine, &checkout, &plan, &options).unwrap();
+    assert_eq!(fs::read(file).unwrap(), b"wanted");
+}

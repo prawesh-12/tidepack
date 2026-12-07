@@ -16,10 +16,10 @@ use tokio::task::JoinSet;
 
 use crate::SyncTarget;
 use crate::error::{Result, SyncError, printable};
-use crate::index::{check_remote_ref, hidden, read_remote_ref, record_seen, refresh_index};
+use crate::index::{check_remote_ref, hidden, read_remote_ref, record_seen};
 use crate::plan::{Outgoing, PackChoice, Packer, choose, group_chunks};
 use crate::remote::{PROTOCOL, Remote};
-use crate::walk::{chain_until, is_ancestor, missing_on_remote};
+use crate::walk::{chain_until, is_ancestor};
 
 /// An upload lease lasts this long…
 pub const LEASE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -90,7 +90,7 @@ pub struct PushReport {
 }
 
 /// Start a session; with `create`, make the repository on an empty remote.
-pub(crate) async fn connect(store: &Store, remote: &dyn Remote, create: bool) -> Result<()> {
+pub async fn connect(store: &Store, remote: &dyn Remote, create: bool) -> Result<()> {
     let info = remote.hello(store.repo_id()).await?;
     if info.protocol != PROTOCOL {
         return Err(SyncError::ProtocolMismatch {
@@ -164,7 +164,6 @@ async fn push_or_side(
     local: &RefState,
     lease: &mut Leased,
 ) -> Result<PushReport> {
-    refresh_index(store, remote.as_ref(), target.remote_name).await?;
     let owned = match push_leased(store, remote, target, options, local.snapshot, lease).await? {
         Pushed::Done(report) => return Ok(report),
         Pushed::Fenced(owned) => owned,
@@ -172,7 +171,7 @@ async fn push_or_side(
     let owner_name = printable(owned.owner.as_ref().and(owned.owner_name.clone()));
     // A remote ref only ever moves forward, so a head this machine saw
     // there is still in its history: nothing needs keeping.
-    let seen = store.seen_remote_ref(target.remote_name, target.ref_name)?;
+    let seen = crate::index::seen_remote_ref(store, target.remote_name, target.ref_name)?;
     if let Some(seen) = seen
         && is_ancestor(store, local.snapshot, seen.snapshot)?
     {
@@ -221,6 +220,7 @@ async fn release_only(
     state: &RefState,
     held: u64,
     mut report: PushReport,
+    lease: &Leased,
 ) -> Result<Pushed> {
     let name = target.ref_name;
     let mut new_state = state.clone();
@@ -229,17 +229,20 @@ async fn release_only(
     new_state.owner = None;
     new_state.owner_name = None;
     new_state.lease_ms = DEFAULT_LEASE_MS;
-    let outcome = remote
-        .cas_ref(CasRequest {
-            hidden: hidden(store, name),
-            expect_version: Some(state.version),
-            machine: target.machine_id.to_owned(),
-            fence: held,
-            new_sealed: seal_ref_record(store.crypto(), &new_state)?,
-            expect_new_fence: new_state.fence,
-            owner_change: Some(OwnerChange::Release),
-            force: false,
-        })
+    let outcome = lease
+        .publish(
+            remote.as_ref(),
+            CasRequest {
+                hidden: hidden(store, name),
+                expect_version: Some(state.version),
+                machine: target.machine_id.to_owned(),
+                fence: held,
+                new_sealed: seal_ref_record(store.crypto(), &new_state)?,
+                expect_new_fence: new_state.fence,
+                owner_change: Some(OwnerChange::Release),
+                force: false,
+            },
+        )
         .await?;
     match outcome {
         CasOutcome::Ok { version, fence }
@@ -411,8 +414,7 @@ async fn push_leased(
     lease: &mut Leased,
 ) -> Result<Pushed> {
     let name = target.ref_name;
-    let held = store
-        .seen_remote_ref(target.remote_name, name)?
+    let held = crate::index::seen_remote_ref(store, target.remote_name, name)?
         .map_or(0, |seen| seen.fence);
     let remote_state = read_remote_ref(store, remote.as_ref(), target.remote_name, name).await?;
     // When this store itself is the remote (a claim made locally, as
@@ -435,6 +437,7 @@ async fn push_leased(
 
     if let Some(state) = &remote_state {
         if state.snapshot == head {
+            crate::index::refresh_index(store, remote.as_ref(), target.remote_name).await?;
             if options.release {
                 // Nothing to send, but the handoff still owes the
                 // release: fence checks first, then the same release a
@@ -448,8 +451,7 @@ async fn push_leased(
                 if state.fence > held {
                     return Ok(Pushed::Fenced(state.clone()));
                 }
-                lease.check()?;
-                return release_only(store, remote, target, state, held, report).await;
+                return release_only(store, remote, target, state, held, report, lease).await;
             }
             record_seen(store, target.remote_name, name, state)?;
             report.up_to_date = true;
@@ -489,28 +491,48 @@ async fn push_leased(
     // that keeps changing under us is an error, not an infinite loop,
     // and nothing is committed either way.
     const MAX_PUSH_ROUNDS: usize = 3;
-    let mut packs_at_plan: Vec<PackId> = store
-        .remote_packs(target.remote_name)?
-        .into_keys()
-        .collect();
-    let mut pending: Option<crate::walk::Missing> = None;
-    let mut round = 0usize;
-    loop {
-        round += 1;
-        let snapshots = chain_until(store, head, |id| {
-            Ok(Some(id) == remote_head
-                || store.remote_lookup_many(target.remote_name, &[id])?[0].is_some())
-        })?;
-        let mut roots = Vec::new();
-        for id in &snapshots {
-            let snapshot = store.get_snapshot(id)?;
-            roots.push(snapshot.root);
-            roots.extend(snapshot.sessions);
+    let chain = chain_until(store, head, |id| Ok(Some(id) == remote_head))?;
+    let mut previously_missing = std::collections::HashSet::new();
+    for round in 1..=MAX_PUSH_ROUNDS {
+        let mut listed = crate::index::list_all_packs(remote.as_ref()).await?;
+        let ids: Vec<_> = listed.keys().copied().collect();
+        let mut blocked = std::collections::HashSet::new();
+        for (id, present) in ids.iter().zip(has_packs(remote.as_ref(), &ids).await?) {
+            if !present {
+                listed.remove(id);
+                blocked.insert(*id);
+            }
         }
-        let missing = match pending.take() {
-            Some(deep) => deep,
-            None => missing_on_remote(store, target.remote_name, &roots)?,
+        let refresh =
+            crate::index::refresh_listed(store, remote.as_ref(), target.remote_name, &listed)
+                .await?;
+        let eligible: std::collections::HashSet<_> = listed.into_keys().collect();
+        let mut required: Vec<_> = eligible.iter().copied().collect();
+        let base = if round == 1 && blocked.is_empty() && refresh.removed == 0 {
+            remote_head.map(|id| store.get_snapshot(&id)).transpose()?
+        } else {
+            None
         };
+        let mut roots = Vec::new();
+        for id in &chain {
+            let snapshot = store.get_snapshot(id)?;
+            roots.push((snapshot.root, base.as_ref().map(|s| s.root)));
+            if let Some(sessions) = snapshot.sessions {
+                roots.push((sessions, base.as_ref().and_then(|s| s.sessions)));
+            }
+        }
+        let missing =
+            crate::walk::missing_from_live_base(store, target.remote_name, &roots, &eligible)?;
+        let snapshots: Vec<_> = chain
+            .iter()
+            .copied()
+            .zip(store.remote_lookup_many(target.remote_name, &chain)?)
+            .filter_map(|(id, location)| {
+                location
+                    .is_none_or(|loc| !eligible.contains(&loc.pack_id))
+                    .then_some(id)
+            })
+            .collect();
         if round == 1 {
             report.snapshots = snapshots.len();
             report.trees_visited = missing.trees_visited;
@@ -521,17 +543,44 @@ async fn push_leased(
         // Data first. Whole packs where most of a pack is missing and the
         // remote lacks it; new packs of just the missing chunks otherwise.
         let groups = group_chunks(store, &missing.chunks)?.groups;
-        let candidates: Vec<PackId> = groups
-            .iter()
-            .filter(|(_, group)| choose(&group.pack_entries, &group.missing) == PackChoice::Whole)
-            .map(|(pack, _)| *pack)
-            .collect();
+        let mut candidates = Vec::new();
+        for (pack, group) in &groups {
+            if !group.current
+                || blocked.contains(pack)
+                || previously_missing.contains(pack)
+                || choose(&group.pack_entries, &group.missing) != PackChoice::Whole
+            {
+                continue;
+            }
+            // Incidental objects in a local pack can belong to a different ref.
+            let extra: Vec<_> = group
+                .pack_entries
+                .iter()
+                .filter(|entry| {
+                    group
+                        .missing
+                        .binary_search_by_key(&entry.offset, |e| e.offset)
+                        .is_err()
+                })
+                .map(|entry| entry.id)
+                .collect();
+            if store
+                .remote_lookup_many(target.remote_name, &extra)?
+                .iter()
+                .all(|loc| {
+                    loc.as_ref()
+                        .is_some_and(|loc| eligible.contains(&loc.pack_id))
+                })
+            {
+                candidates.push(*pack);
+            }
+        }
         let remote_has = has_packs(remote.as_ref(), &candidates).await?;
         let mut whole = Vec::new();
         let mut copies = Vec::new();
         for (pack, group) in groups {
             match candidates.binary_search(&pack) {
-                Ok(at) if remote_has[at] => {}
+                Ok(at) if remote_has[at] => required.push(pack),
                 Ok(_) => whole.push(Outgoing::Local {
                     id: pack,
                     path: store.dirs().pack_path(&pack),
@@ -549,14 +598,16 @@ async fn push_leased(
                 None => Ok(packer.next_pack()?.map(Outgoing::Built)),
             }
         };
-        send(
-            remote,
-            &mut next_data,
-            options.in_flight.max(1),
-            lease,
-            &mut report,
-        )
-        .await?;
+        required.extend(
+            send(
+                remote,
+                &mut next_data,
+                options.in_flight.max(1),
+                lease,
+                &mut report,
+            )
+            .await?,
+        );
 
         // Then trees, children before parents, and the snapshots, oldest
         // first, one pack at a time: a pack is sent only after every pack
@@ -567,45 +618,29 @@ async fn push_leased(
         let mut packer = Packer::for_objects(store, true, options.pack_target, &ordered)?;
         let mut next_tree =
             || -> Result<Option<Outgoing>> { Ok(packer.next_pack()?.map(Outgoing::Built)) };
-        send(remote, &mut next_tree, 1, lease, &mut report).await?;
+        required.extend(send(remote, &mut next_tree, 1, lease, &mut report).await?);
 
         // Verify before committing (see above), and never commit on a
         // lease that may already have expired for gc.
         lease.check()?;
-        let listed = crate::index::list_all_packs(remote.as_ref()).await?;
-        let vanished = packs_at_plan
-            .iter()
-            .filter(|pack| !listed.contains_key(pack))
-            .count();
-        if vanished == 0 {
+        let present = has_packs(remote.as_ref(), &required).await?;
+        let absent: Vec<_> = required
+            .into_iter()
+            .zip(present)
+            .filter_map(|(id, present)| (!present).then_some(id))
+            .collect();
+        if absent.is_empty() {
             break;
         }
-        if round >= MAX_PUSH_ROUNDS {
+        previously_missing.extend(absent);
+        if round == MAX_PUSH_ROUNDS {
             return Err(SyncError::RemoteChangedDuringPush {
                 name: name.to_string(),
             });
         }
-        // Rebuild the mirror from what is actually there, then find
-        // the damage with a deep walk over the whole chain back to
-        // the remote's head (mirror-independent).
-        refresh_index(store, remote.as_ref(), target.remote_name).await?;
-        let full_chain = chain_until(store, head, |id| Ok(Some(id) == remote_head))?;
-        let mut deep_roots = Vec::new();
-        for id in &full_chain {
-            let snapshot = store.get_snapshot(id)?;
-            deep_roots.push(snapshot.root);
-            deep_roots.extend(snapshot.sessions);
-        }
-        pending = Some(crate::walk::missing_deep(
-            store,
-            target.remote_name,
-            &deep_roots,
-        )?);
-        packs_at_plan = listed.into_keys().collect();
     }
 
     // Finally the ref, and only on a live lease.
-    lease.check()?;
     let mut new_state = RefState {
         name: name.clone(),
         snapshot: head,
@@ -637,17 +672,20 @@ async fn push_leased(
                 lease_ms: state.lease_ms,
             })
     };
-    let outcome = remote
-        .cas_ref(CasRequest {
-            hidden: hidden(store, name),
-            expect_version: remote_state.as_ref().map(|state| state.version),
-            machine: target.machine_id.to_owned(),
-            fence: held,
-            new_sealed: seal_ref_record(store.crypto(), &new_state)?,
-            expect_new_fence: new_state.fence,
-            owner_change,
-            force: false,
-        })
+    let outcome = lease
+        .publish(
+            remote.as_ref(),
+            CasRequest {
+                hidden: hidden(store, name),
+                expect_version: remote_state.as_ref().map(|state| state.version),
+                machine: target.machine_id.to_owned(),
+                fence: held,
+                new_sealed: seal_ref_record(store.crypto(), &new_state)?,
+                expect_new_fence: new_state.fence,
+                owner_change,
+                force: false,
+            },
+        )
         .await?;
     match outcome {
         CasOutcome::Ok { version, fence }
@@ -700,6 +738,17 @@ struct LeaseHealth {
     last_ok: Instant,
 }
 
+impl LeaseHealth {
+    fn renewed(&mut self, lease: Lease, started: Instant) {
+        // Two renewals may complete out of order. Only their request starts
+        // bound how long ago the remote might have granted the new expiry.
+        if started > self.last_ok {
+            self.last_ok = started;
+            self.lease = lease;
+        }
+    }
+}
+
 fn lock_health(state: &Mutex<LeaseHealth>) -> std::sync::MutexGuard<'_, LeaseHealth> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -724,10 +773,11 @@ struct Leased {
 impl Leased {
     async fn acquire(remote: &Arc<dyn Remote>, options: PushOptions) -> Result<Self> {
         let ttl = options.lease_ttl;
+        let started = Instant::now();
         let lease = remote.acquire_upload_lease(ttl).await?;
         let state = Arc::new(Mutex::new(LeaseHealth {
             lease,
-            last_ok: Instant::now(),
+            last_ok: started,
         }));
         // Renew at TTL/6 (restic's ratio): six chances to recover from
         // a transient failure inside one TTL.
@@ -741,11 +791,10 @@ impl Leased {
             loop {
                 tick.tick().await;
                 let current = lock_health(&beat_state).lease.clone();
+                let started = Instant::now();
                 match beat_remote.renew_lease(&current, ttl).await {
                     Ok(renewed) => {
-                        let mut health = lock_health(&beat_state);
-                        health.lease = renewed;
-                        health.last_ok = Instant::now();
+                        lock_health(&beat_state).renewed(renewed, started);
                     }
                     Err(_) => {
                         // Keep beating: a later tick may recover. The
@@ -780,13 +829,17 @@ impl Leased {
             // A failed opportunistic renewal is not itself fatal — the
             // heartbeat may still succeed — but `check` fences the push
             // once no renewal has worked for over half the TTL.
+            let started = Instant::now();
             if let Ok(renewed) = remote.renew_lease(&current, self.ttl).await {
-                let mut health = lock_health(&self.state);
-                health.lease = renewed;
-                health.last_ok = Instant::now();
+                lock_health(&self.state).renewed(renewed, started);
             }
         }
         self.check()
+    }
+
+    async fn publish(&self, remote: &dyn Remote, request: CasRequest) -> Result<CasOutcome> {
+        self.check()?;
+        remote.cas_ref(request).await
     }
 
     /// Stop the heartbeat and release the lease. A release failure only
@@ -813,7 +866,8 @@ async fn send(
     in_flight: usize,
     lease: &mut Leased,
     report: &mut PushReport,
-) -> Result<()> {
+) -> Result<Vec<PackId>> {
+    let mut uploaded = Vec::new();
     let mut tasks = JoinSet::new();
     let mut drained = false;
     let mut failed: Option<SyncError> = None;
@@ -837,17 +891,18 @@ async fn send(
                 let len = bytes.len() as u64;
                 let result = remote.put_pack(pack.id(), bytes).await;
                 // The pack (and a built pack's file) lives until it landed.
-                (pack.objects(), len, result)
+                (pack.id(), pack.objects(), len, result)
             });
         }
         let Some(joined) = tasks.join_next().await else {
-            return failed.map_or(Ok(()), Err);
+            return failed.map_or(Ok(uploaded), Err);
         };
         let outcome = joined
             .map_err(|error| SyncError::Task(error.to_string()))
-            .and_then(|(objects, len, result)| result.map(|()| (objects, len)));
+            .and_then(|(id, objects, len, result)| result.map(|()| (id, objects, len)));
         match outcome {
-            Ok((objects, len)) => {
+            Ok((id, objects, len)) => {
+                uploaded.push(id);
                 report.packs_sent += 1;
                 report.objects_sent += objects;
                 report.bytes_sent += len;

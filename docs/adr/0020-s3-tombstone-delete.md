@@ -1,6 +1,6 @@
 # 0020. S3 garbage collection tombstones before it deletes
 
-- **Status:** Accepted
+- **Status:** Superseded by [0021](0021-coordinated-remote-cleanup.md)
 - **Date:** 2026-12-07
 
 ## Context

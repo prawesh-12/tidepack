@@ -104,6 +104,47 @@ impl World {
         ))
     }
 
+    /// Advance just the stored marks and tombstones on this disposable remote
+    /// so the real storage clock observes an elapsed grace period.
+    pub async fn age_remote_gc(&self) {
+        use object_store::{ObjectStoreExt, path::Path};
+        if self.transport == Transport::S3 {
+            let key = Path::from("config");
+            let bytes = self
+                .s3_store
+                .get(&key)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let mut control: serde_json::Value =
+                serde_json::from_slice(bytes.strip_prefix(b"TPCF\x02").unwrap()).unwrap();
+            for pack in control["repo"]["packs"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                for field in ["mark", "tombstone"] {
+                    if pack[field].is_number() {
+                        pack[field] = 0.into();
+                    }
+                }
+            }
+            let mut encoded = b"TPCF\x02".to_vec();
+            serde_json::to_writer(&mut encoded, &control).unwrap();
+            self.s3_store.put(&key, encoded.into()).await.unwrap();
+        } else {
+            rusqlite::Connection::open(self.remote_dirs().meta_db())
+                .unwrap()
+                .execute(
+                    "UPDATE meta SET value=CAST('0' AS BLOB) WHERE key GLOB 'gc_mark:*'",
+                    [],
+                )
+                .unwrap();
+        }
+    }
+
     pub fn identities(&self) -> Vec<Box<dyn age::Identity>> {
         vec![Box::new(self.identity.clone())]
     }
@@ -291,8 +332,8 @@ pub struct Recorder {
     /// Bytes of each `put_pack` that succeeded.
     pub landed: Mutex<Vec<Vec<u8>>>,
     race: Mutex<Option<CasRequest>>,
-    /// When set, every lease renewal is refused (heartbeat-loss tests).
-    refuse_renews: AtomicBool,
+    /// Delay after a successful renewal, or refuse every renewal when absent.
+    renewal_reply_delay: Option<Duration>,
     /// Artificial delay inside `put_pack` (heartbeat-loss tests).
     put_delay: Duration,
     /// A pack that vanishes from listings and `has_packs` after the
@@ -315,16 +356,18 @@ impl Recorder {
             fail_after,
             landed: Mutex::default(),
             race: Mutex::default(),
-            refuse_renews: AtomicBool::new(false),
+            renewal_reply_delay: Some(Duration::ZERO),
             put_delay: Duration::ZERO,
             vanish_target: Mutex::default(),
             vanish_armed: AtomicBool::new(false),
         })
     }
 
-    /// Every renewal is refused and each `put_pack` is slowed: a push
-    /// whose heartbeat dies underneath it must abort uncommitted.
-    pub fn refusing_renews(inner: Arc<dyn Remote>, put_delay: Duration) -> Arc<Self> {
+    pub fn stalled_lease(
+        inner: Arc<dyn Remote>,
+        put_delay: Duration,
+        renewal_reply_delay: Option<Duration>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             log: Mutex::default(),
@@ -332,7 +375,7 @@ impl Recorder {
             fail_after: None,
             landed: Mutex::default(),
             race: Mutex::default(),
-            refuse_renews: AtomicBool::new(true),
+            renewal_reply_delay,
             put_delay,
             vanish_target: Mutex::default(),
             vanish_armed: AtomicBool::new(false),
@@ -595,13 +638,17 @@ impl Remote for Recorder {
             },
             Vec::new(),
         );
-        if self.refuse_renews.load(Ordering::SeqCst) {
+        let Some(delay) = self.renewal_reply_delay else {
             return Err(SyncError::Remote {
                 code: tidepack_transport::proto::ErrorCode::Internal,
                 message: "renewal refused (injected)".to_owned(),
             });
+        };
+        let renewed = self.inner.renew_lease(lease, ttl).await?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
-        self.inner.renew_lease(lease, ttl).await
+        Ok(renewed)
     }
 
     async fn release_lease(&self, lease: Lease) -> Result<()> {
@@ -622,15 +669,25 @@ impl Remote for Recorder {
         self.inner.gc_marks(pack_ids).await
     }
 
+    async fn cleanup_ready(&self) -> Result<()> {
+        self.inner.cleanup_ready().await
+    }
+
     async fn gc_sweep(
         &self,
         pack_ids: &[PackId],
         grace_ms: u64,
+        expected_refs: &[u8; 32],
     ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
-        self.inner.gc_sweep(pack_ids, grace_ms).await
+        self.inner.gc_sweep(pack_ids, grace_ms, expected_refs).await
     }
 
-    async fn gc_delete_repo(&self) -> Result<()> {
-        self.inner.gc_delete_repo().await
+    async fn gc_delete_repo(
+        &self,
+        packs: &[u8; 32],
+        grace_ms: u64,
+        refs: &[u8; 32],
+    ) -> Result<tidepack_store::storage::GcSweepOutcome> {
+        self.inner.gc_delete_repo(packs, grace_ms, refs).await
     }
 }

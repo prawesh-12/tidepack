@@ -44,11 +44,18 @@ impl RemoteUrl {
                     "a file:// URL needs an absolute path (file:///abs/path)",
                 ));
             }
+            let trimmed = path.trim_end_matches('/');
             return Ok(Self::File {
-                root: PathBuf::from(path),
+                root: PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed }),
             });
         }
         if let Some(rest) = text.strip_prefix("ssh://") {
+            // Older clients serialized an explicit home root as "host~".
+            if !rest.contains('/')
+                && let Some(authority) = rest.strip_suffix('~')
+            {
+                return parse_ssh(&format!("{authority}/~")).map_err(|why| bad(&why));
+            }
             return parse_ssh(rest).map_err(|why| bad(&why));
         }
         if let Some(rest) = text.strip_prefix("s3://") {
@@ -114,6 +121,7 @@ impl fmt::Display for RemoteUrl {
                     write!(f, ":{port}")?;
                 }
                 match root.as_deref() {
+                    Some("~") => f.write_str("/~"),
                     Some(root) => match root.strip_prefix("~/") {
                         Some(rest) => write!(f, "/~/{rest}"),
                         None => f.write_str(root),
@@ -121,6 +129,7 @@ impl fmt::Display for RemoteUrl {
                     None => Ok(()),
                 }
             }
+            Self::S3 { bucket, prefix } if prefix.is_empty() => write!(f, "s3://{bucket}"),
             Self::S3 { bucket, prefix } => write!(f, "s3://{bucket}/{prefix}"),
         }
     }

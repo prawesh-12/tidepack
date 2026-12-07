@@ -1,8 +1,7 @@
 name: Fuzz
 
-# Nightly: each decoder fuzz target runs for 10 minutes against the
-# corpus committed under fuzz/corpus/. A crash fails the job and
-# blocks releases; artifacts keep the failing input.
+# Daily and manual runs exercise the six targets below for ten minutes each.
+# A crash fails this workflow. Release workflows run independently.
 
 on:
   schedule:

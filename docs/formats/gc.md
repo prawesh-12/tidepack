@@ -10,7 +10,7 @@
 | SSH / file remote | `tidepack gc --remote <name>` from any machine with the key | `serve` never holds a key (see [wire protocol](wire-protocol.md)), so the client marks; the remote supplies the clock and enforces the grace period and upload leases itself |
 | S3 remote | `tidepack gc --remote <name>` from any machine with the key | there is no server; the client does the work, using S3's timestamps as the clock |
 
-A remote has no `snapshots` table. For a remote, the client lists the snapshots the remote holds by opening the snapshot objects in its pack footers, applies the same retention rules to those rows, and marks from the kept snapshots plus every remote ref head. If this machine lacks a remote ref's head snapshot, gc pulls that ref first so the live walk can read its trees. Packs holding snapshot objects this machine still lacks (ancestors an earlier gc already made unfetchable) are treated as live, conservatively.
+The key holder opens the remote pack footers and locates the snapshots that retention considers. For a head missing locally, the planner reads and verifies remote snapshot and tree metadata in memory. It follows first parents while their closures are available and keeps packs containing unknown snapshots. Both dry-run and real cleanup leave local refs, history and the remote index untouched.
 
 ## Retention: forgetting snapshots
 
@@ -50,23 +50,47 @@ A candidate pack is deleted only if **all** of these hold, checked at sweep time
 
 1. `now - marked_ms ≥ grace` (default 24 h; `--grace` accepts values like `24h`, `7d`, `90m`, `1h30m` and refuses anything under 1 h outside tests).
 2. **A fresh mark still finds none of its objects live.**
-3. **No upload lease is active.** Any active upload lease blocks the sweep: a push in flight may already have seen a candidate pack as present and skipped uploading its objects, whether it started before or after the mark. The check runs under the store lock, so lease creation and the sweep cannot interleave; once the push ends it either committed, which makes its objects live in check 2, or died. SSH and file remotes enforce the same rule themselves under their store lock. On S3 there is no lock, so the sweep deletes in two passes behind a tombstone instead ([ADR 0020](../adr/0020-s3-two-pass-gc-tombstones.md)).
+3. **No upload lease is active.** Any active upload lease blocks the sweep: a push in flight may already have seen a candidate pack as present and skipped uploading its objects, whether it started before or after the mark. The check runs under the store lock, so lease creation and the sweep cannot interleave; once the push ends it either committed, which makes its objects live in check 2, or died. SSH and file remotes enforce the same rule themselves under their store lock. On S3 layout 2, the conditional control-record write validates leases and refs together when it records a tombstone or retires a pack. See [ADR 0021](../adr/0021-coordinated-remote-cleanup.md).
 
-Pushes hold up their side of this contract: a background heartbeat renews the upload lease independently of upload progress, a push whose renewal has failed for over half the lease TTL aborts uncommitted, and before moving a ref a push re-lists the remote's packs and re-uploads anything that vanished underneath it (bounded re-plans, then an error — never a commit a dangling reference).
+For remote cleanup the storage backend enforces `max(requested grace_ms,
+3_600_000)` using its own clock for marks and sweeps. The same floor applies
+to both S3 tombstone passes and to all marked packs during teardown. The
+local CLI test setting cannot shorten a remote pack's grace. An empty
+repository has no pack grace to wait for. The checks on leases, refs,
+inventory and repository ownership still apply.
 
-**Delete order (local).** In one writer transaction per batch of at most 1,000 `objects` rows: delete the pack's `objects` rows, then its `packs` row, then its `gc_candidates` row; COMMIT; **then** unlink the pack file. A crash between commit and unlink leaves an orphan file, which the next run removes. Never the reverse order. If any pack was deleted, the stat cache is emptied (a cached chunk list could name a deleted chunk; the next snap re-reads files once).
+A background heartbeat renews a push's upload lease. Immediately before
+publishing a ref, the push checks that its last acknowledged acquire or renewal
+request started within half the lease TTL. A delayed reply cannot restart the
+clock. Upgraded file and SSH servers and layout 2 S3 check the session's leases at publication. Older servers and layout 1 lack coordinated retirement.
+The push also verifies its required packs and retries a bounded number of times
+when it needs to repair an upload.
+
+**Delete order (local).** In one writer transaction per batch of at most 1,000 `objects` rows: delete the pack's `objects` rows, then its `packs` row, then its `gc_candidates` row; COMMIT; **then** unlink the pack file. A crash between commit and unlink leaves an orphan file, which the next run removes. Never the reverse order. The removal transaction also empties the stat cache (a cached chunk list could name a deleted chunk; the next snap re-reads files once).
 
 ### Remote sweeps take two runs
 
 A remote sweep needs care a local sweep doesn't: between the client's live computation and the sweep, a push can land that references a pack the client just found dead. So remote gc only sweeps packs an **earlier** run marked:
 
 1. The client reads existing marks (`gc_marks`), computes liveness, then marks this run's candidates (`gc_mark`).
-2. Only candidates that already had a mark before this run are swept (`gc_sweep`), and only if no remote ref head moved while liveness was being computed. If a head moved, the sweep is skipped and reported as kept for `grace`; the next run re-decides.
+2. Only candidates that already had a mark before this run are swept, and only if no remote ref head moved while liveness was being computed. If a ref changed, the sweep keeps the candidates with reason `refs changed`. The next run recomputes reachability.
 3. Packs marked by this very run wait for the next one.
 
-A push in flight during the run either holds an active upload lease (the remote keeps everything) or committed before the live computation (its objects are live in it). The grace check still applies on top of both.
+File and SSH sweeps compare the exact ref versions used for the live walk
+under the store lock before deleting any candidate. Lease acquisition and ref
+publication take that lock too. A changed ref or active writer keeps the pack.
+See the [wire contract](wire-protocol.md#coordinated-cleanup) for mixed peers.
 
-On S3 the sweep is two-pass within these runs ([ADR 0020](../adr/0020-s3-two-pass-gc-tombstones.md)): a pack that passes every check is tombstoned (`gc/tombstones/<pack>.json`, create-only) instead of deleted, `has_packs` reports tombstoned packs absent so a push that counted on one uploads its objects again, and a later sweep deletes the pack and tombstone once the tombstone has stood out the grace period. An S3 gc therefore frees space on its third run, not its second.
+Whole-repository deletion checks all observed refs and packs, all marks and
+grace periods, and active upload leases together. It detaches the repository
+before unlinking its contents. A retry can reap a detached directory. The
+storage server recognizes only repository-owned contents. It refuses teardown
+when the directory contains other files. An empty repository still requires
+writer exclusion. A successful retry after losing the final acknowledgement
+can find the repository already absent. In that case hello reports
+`exists: false` and the CLI reports that the remote has no copy. A blocked
+teardown may report one blocking reason and `repository retained` for the
+remaining packs.
 
 ## Repacking (local only)
 
@@ -75,7 +99,7 @@ Copy the live entries' **stored bytes** (no decrypt, no recompress) into new pac
 ## Orphans and leftovers
 
 - **Local and SSH stores, while holding the store lock:** any pack file under `packs/` with no `packs` row is an orphan (no writer can be mid-commit while the lock is held). Delete it. Empty `tmp/`.
-- **S3:** a pack with no `.idx`, or not in any downloaded index, reads as absent already; the pack object is removed by the sweep that deletes its `.idx` first, then the pack (an object without `.idx` already counts as absent. See [S3 bucket layout](s3-layout.md)).
+- **S3 layout 2:** a collector drains the durable retirement queue, including when its fresh walk finds no candidates. Only registered storage locations can be reclaimed. See the [S3 layout](s3-layout.md).
 - **Stat cache:** cleared whenever any pack is deleted (above).
 
 ## SQLite housekeeping
@@ -92,24 +116,28 @@ One clock decides time-based things per store: the store's own machine clock loc
 
 ## gc on S3
 
-- Mark time is S3's clock: `gc_mark` writes one `gc/marks/<random run id>.json` object per call, holding a JSON list of candidate pack ids; its `last_modified` is `marked_ms` for those packs. Only packs whose `.idx` exists are marked. A pack's mark is the earliest `last_modified` across every marks object naming it. Marks objects are kept; the earliest mark wins.
-- `gc_marks` reads those objects back without marking anything.
-- Leases: list `leases/`; a lease is active when `last_modified + ttl_ms` is after "now", where now is the `last_modified` of a probe object this run just wrote. If the probe fails, every lease reads as active and every grace period as unpassed (the safe direction). Expired lease objects (left by crashed pushes) are deleted opportunistically during this listing.
-- Sweep tombstones first (`gc/tombstones/<pack>.json`, create-only), and deletes only on a later sweep once the tombstone has stood out the grace period: `.idx` first, then the pack object, then the tombstone. A tombstoned pack counts as absent in `has_packs` from the moment its tombstone lands.
-- v1 deletes fully dead packs only; repacking on S3 is left for later.
+Version 2 of the bucket layout stores marks, tombstones, leases and sealed refs
+in one control record. GC uses S3 time and retries conditional writes after
+a competing update. The first eligible sweep sets the tombstone. From then on
+`has_packs` reports the pack absent for pushes, while its bytes remain readable.
+A later fresh sweep past the tombstone grace retires that physical location.
+A push that replaces a tombstoned pack publishes a new physical location.
+Teardown fences the entire incarnation before reclaiming its registered data.
+
+A version 1 bucket admits writers that bypass this coordination. Inspection
+and ordinary sync work there. A destructive collector reports that it needs a
+fresh coordinated prefix. See the [remotes guide](../guides/remotes.md#moving-a-layout-1-bucket-remote).
 
 ## gc on SSH and file remotes
 
-Four extra wire messages (see [wire protocol](wire-protocol.md#messages)). `gc_marks` is a read and works on a `--read-only` remote; `gc_mark`, `gc_sweep` and `gc_delete_repo` are refused there:
-
-| Request | Fields | Remote does |
-|---|---|---|
-| `gc_marks` | `pack_ids` | replies with the marks recorded so far, `[pack_id, marked_ms]` rows; marks nothing |
-| `gc_mark` | `pack_ids` | records `marked_ms = now` (its own clock) for each pack not already marked; replies with all the marks |
-| `gc_sweep` | `pack_ids`, `grace_ms` | deletes a pack only if it was marked at least `grace_ms` ago **and** no upload lease is active; replies with what it deleted and what it kept, with a reason each: `grace`, `lease`, `not marked`, `not found` |
-| `gc_delete_repo` | none | deletes the whole repository this session said hello to; used after a sweep emptied it |
-
-The client runs retention and marking with its key, reads marks, marks, and sweeps only packs an earlier run marked (above). The remote enforces grace and leases itself, so a buggy or malicious client with write access can't skip them. A stolen key with write access can still delete after the grace period; versioned buckets or backups of the storage box are the defence (see [S3 hardening](s3-layout.md#hardening-the-bucket)).
+The [wire protocol](wire-protocol.md#coordinated-cleanup) defines checked
+sweep, atomic teardown, and legacy requests. Pack deletion records a pending
+unlink in the same SQLite transaction that removes the index row. A writable
+open recovers interrupted unlinks under the store lock and checks whether the
+pack was uploaded again. Teardown reserves the sibling name
+`.retired-<repoid>` for recovery. A sibling `.retired-<repoid>.receipt` identifies the detached
+directory by device and inode during recovery. Session directory locks keep a live SQLite
+handle from crossing the retirement of its repository.
 
 ## Pulling after a gc
 
@@ -139,11 +167,11 @@ Removing a key file doesn't revoke anyone who already knew the master key. `reke
 
 1. Make a new repository: new `repo_id`, new master key, key files for the recipients the user keeps (listed and confirmed first; this machine's own key is always kept).
 2. Forget by retention, then for every kept snapshot, oldest first: read its trees and chunks with the old keys, re-chunk big files with the new chunk keys, and write everything with the new keys (no workspace files touched). Refs, owners and fences are recreated in the new repository.
-3. Switch the checkout to the new repository in one config edit. The old store stays in place until it is deleted after the grace period.
-4. For each remote: push the new repository, then print the exact command to delete the old one, `tidepack gc --remote R --delete-repo <old id>`, which respects the same grace period and leases.
+3. Push the verified repository to each remote before switching the checkout. For S3 use a disjoint sibling prefix, or `--destination NAME=s3://bucket/prefix` to select an empty accessible location. An old bucket-root repository needs a different bucket. If a destination cannot be accessed, the checkout retains its old binding.
+4. Switch the checkout's repository ID, recipient list and migrated URLs in one durable config edit. Rewritten snapshots carry the new binding. The old store stays available until cleanup. The printed cleanup command names the exact old S3 URL. Layout 2 S3 and upgraded file/SSH storage support coordinated retirement after grace. Layout 1 S3 refuses destructive cleanup. Keep the historical prefix or have its bucket administrator retire repository-owned objects independently after quiescing old clients and verifying the new backup.
 
 What it can't do: anyone who copied the old data before the rekey keeps it. `rekey` protects what is written after it.
 
 ## Names for kept packs
 
-Remote sweep reasons, as printed by `tidepack gc --remote` and carried in `--json` `kept` rows (`pack`, `reason`): `grace` (marked too recently, or marked by this run), `lease` (an upload lease is active), `tombstoned` (S3 only: tombstone written; a later sweep deletes), `not marked`, `not found`.
+Remote sweep reasons, as printed by `tidepack gc --remote` and carried in `--json` `kept` rows (`pack`, `reason`): `grace` (marked too recently, or marked by this run), `lease` (an upload lease is active), `tombstoned` (S3 only: tombstone written; a later sweep deletes), `refs changed`, `not marked`, `not found`.

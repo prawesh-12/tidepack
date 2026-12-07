@@ -205,34 +205,22 @@ pub fn scan_before_push(
     let name = ref_name;
     let local = store.db().read_ref(name, store.crypto())?;
     let Some(local) = local else {
-        // Nothing to scan; the push reports the missing ref.
-        return Ok((tidepack_scan::ScanOutcome::default(), None));
+        return Err(tidepack_transport::SyncError::NoLocalRef {
+            name: name.to_string(),
+        }
+        .into());
     };
     let scanned_head = local.snapshot;
-    let seen = store.seen_remote_ref(key, name)?;
+    let seen = tidepack_transport::index::seen_remote_ref(store, key, name)?;
     let base = seen.map(|seen| seen.snapshot);
     // The snapshots being pushed: this ref's line back to (not including)
     // the one the remote had, or to the beginning.
-    let mut chain: Vec<ObjectId> = Vec::new();
-    let mut current = Some(local.snapshot);
-    while let Some(id) = current {
-        if Some(id) == base || chain.len() >= 100_000 {
-            break;
-        }
-        chain.push(id);
-        current = store
-            .db()
-            .snapshot_row(&id)?
-            .and_then(|row| row.first_parent);
-    }
-    chain.reverse();
-    let base = base.filter(|id| {
-        store
-            .db()
-            .snapshot_row(id)
-            .map(|row| row.is_some())
-            .unwrap_or(false)
-    });
+    let chain =
+        tidepack_transport::walk::chain_until(store, local.snapshot, |id| Ok(Some(id) == base))?;
+    let base = match base {
+        Some(id) if store.db().snapshot_row(&id)?.is_some() => Some(id),
+        _ => None,
+    };
     let outcome = scan_snapshots(store, base, &chain, &allow)?;
     for finding in &outcome.allowed {
         out.warn(format!(

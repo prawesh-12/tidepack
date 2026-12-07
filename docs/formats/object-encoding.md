@@ -1,6 +1,6 @@
 # Object encoding
 
-This page fixes the bytes of every object Tidepack stores: chunks, trees and snapshots. The same object must encode to the same bytes on every machine and every version, because an object's id is the keyed hash of those bytes.
+This page fixes the bytes of every object Tidepack stores: chunks, trees and snapshots. The same object must encode to the same bytes on every machine and every version, so that peers with the same repository keys and ID version agree on its name.
 
 Status: **implemented**. The source of truth for object ids and encodings.
 
@@ -9,8 +9,11 @@ Status: **implemented**. The source of truth for object ids and encodings.
 An id is 32 bytes:
 
 ```text
-id = BLAKE3 keyed hash (id key, plaintext encoding)
+v1 = BLAKE3 keyed hash (id key, plaintext encoding)
+v2 = BLAKE3 keyed hash (id key, kind byte || plaintext encoding)
 ```
+
+The authenticated key-file version selects the algorithm for every ID in the repository, including verification. The kind byte is 1 for chunk, 2 for tree and 3 for snapshot. Writers create v2 repositories. Reads and writes to a v1 repository continue using v1.
 
 The key belongs to the repository (see [encryption](encryption.md)), so ids are a MAC. Only key holders can compute them. A chunk's plaintext is its raw bytes; a tree's and a snapshot's are the encodings below.
 

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use serde_json::Value;
-use tidepack_store::{RepoId, Store};
+use tidepack_store::RepoId;
 use tidepack_testkit::{TestEnv, read_tree};
 
 fn run(env: &TestEnv, dir: &Path, args: &[&str]) -> Output {
@@ -427,42 +427,115 @@ fn key_add_then_unlock_with_new_identity() {
     json(&env, &ws, &["key", "add", &recipient]);
     assert!(as_other(&["log"]).status.success());
 
-    let recovery = json(&env, &ws, &["key", "add", "--recovery"]);
-    let phrase = recovery["recovery_key"].as_str().unwrap().to_owned();
-    let identity: Box<dyn age::Identity> = Box::new(age::scrypt::Identity::new(phrase.into()));
-    let repo_id: RepoId = repo.parse().unwrap();
-    Store::open(&env.paths(), repo_id, &[identity]).unwrap();
+    let output = run(&env, &ws, &["key", "add", "--recovery", "--json"]);
+    assert!(output.status.success());
+    let added: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut offline = tempfile::NamedTempFile::new_in(env.root()).unwrap();
+    use std::io::Write;
+    writeln!(offline, "{}", added["recovery_key"].as_str().unwrap()).unwrap();
+
+    fs::write(ws.join("note"), b"saved locally\n").unwrap();
+    let remote = format!("file://{}", env.root().join("backup").display());
+    ok(&env, &ws, &["remote", "add", "backup", &remote]);
+    ok(&env, &ws, &["snap"]);
+    ok(&env, &ws, &["push"]);
+
+    let fresh = TestEnv::new();
+    let dest = fresh.root().join("restored");
+    let mut recovery_args = vec!["--unlock-file", offline.path().to_str().unwrap()];
+    let mut resume = recovery_args.clone();
+    resume.extend([
+        "resume",
+        &repo,
+        "--from",
+        &remote,
+        "--to",
+        dest.to_str().unwrap(),
+        "--no-sessions",
+        "--force",
+    ]);
+    ok(&fresh, fresh.root(), &resume);
+    assert_eq!(fs::read(dest.join("note")).unwrap(), b"saved locally\n");
+    assert!(!run(&fresh, &dest, &["log"]).status.success());
+    recovery_args.push("log");
+    assert!(run(&fresh, &dest, &recovery_args).status.success());
+    let replacement = ok(&fresh, &dest, &["key", "show"]);
+    ok(
+        &fresh,
+        &dest,
+        &[
+            "--unlock-file",
+            offline.path().to_str().unwrap(),
+            "key",
+            "add",
+            replacement.trim(),
+        ],
+    );
+    assert!(run(&fresh, &dest, &["log"]).status.success());
+    fs::set_permissions(offline.path(), fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = run(&fresh, &dest, &recovery_args);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("chmod 600"));
 }
 
 #[test]
 fn key_remove_warns_not_revocation() {
     let env = TestEnv::new();
     let ws = workspace(&env);
-    let added = json(&env, &ws, &["key", "add", "--passphrase"]);
-    let id = added["key_id"].as_str().unwrap();
-    assert_eq!(
-        json(&env, &ws, &["key", "list"])["keys"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-
-    let removed = run(&env, &ws, &["key", "remove", id]);
-    assert!(removed.status.success());
+    let recipient = ok(&env, &ws, &["key", "show"]);
+    json(&env, &ws, &["key", "add", recipient.trim()]);
+    let keys = json(&env, &ws, &["key", "list"]);
+    let keys = keys["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    let start = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let remove = |id| {
+            start.wait();
+            run(&env, &ws, &["key", "remove", id])
+        };
+        let first = scope.spawn(move || remove(keys[0]["id"].as_str().unwrap()));
+        let second = remove(keys[1]["id"].as_str().unwrap());
+        [first.join().unwrap(), second]
+    });
+    let removed = results
+        .iter()
+        .find(|result| result.status.success())
+        .unwrap();
     assert!(text(&removed.stderr).contains("does not revoke access"));
+    let refused = results
+        .iter()
+        .find(|result| !result.status.success())
+        .unwrap();
+    assert!(text(&refused.stderr).contains("only key"));
     let keys = json(&env, &ws, &["key", "list"]);
     let left = keys["keys"].as_array().unwrap();
     assert_eq!(left.len(), 1);
 
-    let last = run(
-        &env,
-        &ws,
-        &["key", "remove", left[0]["id"].as_str().unwrap()],
-    );
-    assert_eq!(last.status.code(), Some(1));
-    assert!(text(&last.stderr).contains("only key"));
     assert!(json(&env, &ws, &["log"])["snapshots"].is_array());
+}
+
+#[test]
+fn interrupted_first_identity_write_can_be_retried() {
+    let env = TestEnv::new();
+    // Limit file writes in this child only. The first write to the new
+    // identity fails even on filesystems without a fault-injection mount.
+    let limited = env
+        .command(Path::new("/bin/sh"))
+        .args([
+            "-c",
+            r#"ulimit -f 0 && exec "$@" "#,
+            "sh",
+            env!("CARGO_BIN_EXE_tidepack"),
+            "key",
+            "show",
+        ])
+        .output()
+        .unwrap();
+    assert!(!limited.status.success());
+    assert!(!env.paths().config_dir().join("identity.txt").exists());
+    let recipient = ok(&env, env.root(), &["key", "show"]);
+    assert!(recipient.starts_with("age1pq1"));
+    assert_eq!(ok(&env, env.root(), &["key", "show"]), recipient);
 }
 
 #[test]
@@ -840,10 +913,8 @@ fn install_preserves_other_hooks() {
     );
     // The merged file as a byte contract, with the binary path redacted.
     let shown = fs::read_to_string(&file).unwrap().replace(
-        std::env::var("CARGO_BIN_EXE_tidepack")
-            .unwrap_or_default()
-            .as_str(),
-        "tidepack",
+        ours["command"].as_str().unwrap(),
+        "'tidepack' snap --hook claude --quiet",
     );
     insta::assert_snapshot!(shown);
     // The backup holds the original bytes.
@@ -875,7 +946,7 @@ fn uninstall_restores_original() {
     let original = serde_json::json!({
         "hooks": {
             "Stop": [{
-                "hooks": [{"type": "command", "command": "echo keep-me"}]
+                "hooks": [{"type": "command", "command": "echo \"tidepack snap --hook finished\""}]
             }]
         }
     });
@@ -1195,6 +1266,7 @@ fn rekey_keeps_every_kept_snapshot() {
         .collect();
     assert_eq!(messages, ["second", "first"]);
     ok(&env, &ws, &["restore", "@-1"]);
+    assert_eq!(repo_id_of(&ws).to_string(), report["new_repository"]);
     assert_eq!(
         fs::read(ws.join("src/main.rs")).unwrap(),
         b"fn main() { v1(); }\n"

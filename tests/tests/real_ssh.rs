@@ -1,6 +1,5 @@
 //! Push over a real `ssh` into an OpenSSH server in Docker, through
-//! Toxiproxy adding latency and cutting the connection once. Runs only
-//! with `TIDEPACK_DOCKER_TESTS=1`.
+//! Toxiproxy adding latency and cutting the connection once.
 //!
 //! The server's host key is learned with `ssh-keyscan` into a known-hosts
 //! file of the test's own, the way a user checks it once by hand; host-key
@@ -97,11 +96,8 @@ fn toxiproxy_cli(lab: &Lab, args: &[&str]) {
 }
 
 #[test]
+#[ignore = "requires Docker, OpenSSH and Toxiproxy"]
 fn real_ssh_with_toxiproxy() {
-    if std::env::var_os("TIDEPACK_DOCKER_TESTS").is_none_or(|value| value != "1") {
-        eprintln!("skipped: set TIDEPACK_DOCKER_TESTS=1 to run");
-        return;
-    }
     let env = TestEnv::new();
     let keys = env.root().join("keys");
     fs::create_dir_all(&keys).unwrap();

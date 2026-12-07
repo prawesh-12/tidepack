@@ -342,7 +342,10 @@ fn engine(flags: &HashMap<String, String>) -> Result<Value> {
 fn bench_keys() -> (ChunkKeys, tidepack_core::IdKey) {
     let keys = ChunkKeys::from_parts(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef, [0x24; 32])
         .expect("fixed bench chunk keys are valid");
-    (keys, tidepack_core::IdKey::from_bytes([0x42; 32]))
+    (
+        keys,
+        tidepack_core::IdKey::from_bytes([0x42; 32], tidepack_core::IdVersion::KindV2),
+    )
 }
 
 fn chunker(flags: &HashMap<String, String>) -> Result<Value> {

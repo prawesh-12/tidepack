@@ -37,6 +37,8 @@ pub struct ScanRules {
     pub include_ignored: Vec<String>,
     /// `[exclude].paths`: globs to leave out, always.
     pub exclude_paths: Vec<String>,
+    /// File globs whose chunks must be stored raw.
+    pub never_compress: Vec<String>,
     /// Also list what ignore files left out (for `--show-excluded`).
     pub report_ignored: bool,
     /// Folders (relative paths) never walked, such as a store that lives
@@ -63,11 +65,13 @@ pub struct Matchers {
     config: GlobSet,
     config_patterns: Vec<String>,
     includes: GlobSet,
+    raw: GlobSet,
 }
 
 impl Matchers {
     pub fn new(rules: &ScanRules) -> Result<Self, ScanError> {
         Ok(Self {
+            raw: glob_set(&rules.never_compress)?,
             defaults: glob_set(DEFAULT_EXCLUDES)?,
             exceptions: glob_set(DEFAULT_EXCLUDE_EXCEPTIONS)?,
             config: glob_set(&rules.exclude_paths)?,
@@ -85,6 +89,13 @@ impl Matchers {
 
     /// Why `path` (relative, `/`-separated) is excluded, if it is.
     pub fn excluded(&self, path: &[u8]) -> Option<ExcludeReason> {
+        if path
+            .rsplit(|&b| b == b'/')
+            .next()
+            .is_some_and(session_recovery_name)
+        {
+            return Some(ExcludeReason::Default("session recovery file".into()));
+        }
         let candidate = globset::Candidate::from_bytes(path);
         if let Some(index) = self.config.matches_candidate(&candidate).first() {
             return Some(ExcludeReason::Config(self.config_patterns[*index].clone()));
@@ -97,11 +108,35 @@ impl Matchers {
         None
     }
 
+    pub fn never_compress(&self, path: &[u8]) -> bool {
+        self.raw
+            .is_match_candidate(&globset::Candidate::from_bytes(path))
+    }
+
     /// Whether `path` is a forced-include folder.
     pub fn forced(&self, path: &[u8]) -> bool {
         self.includes
             .is_match_candidate(&globset::Candidate::from_bytes(path))
     }
+}
+
+/// Recovery files created by atomic agent-session imports.
+pub fn session_recovery_name(name: &[u8]) -> bool {
+    let mark = b".tidepack-bak-";
+    let Some(at) = name.windows(mark.len()).rposition(|bytes| bytes == mark) else {
+        return false;
+    };
+    let suffix = &name[at + mark.len()..];
+    let (stamp, nonce) = suffix
+        .iter()
+        .position(|&b| b == b'-')
+        .map_or((suffix, None), |at| {
+            (&suffix[..at], Some(&suffix[at + 1..]))
+        });
+    at > 0
+        && !stamp.is_empty()
+        && stamp.iter().all(u8::is_ascii_digit)
+        && nonce.is_none_or(|n| n.len() == 16 && n.iter().all(u8::is_ascii_hexdigit))
 }
 
 /// A pattern without a `/` matches at any depth, like `.gitignore`.

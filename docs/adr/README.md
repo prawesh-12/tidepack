@@ -32,4 +32,6 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0017](0017-release-supply-chain.md) | Release supply-chain security | Accepted |
 | [0018](0018-crash-testing-failpoints-and-lazyfs.md) | Crash testing: crash points, a kill loop and LazyFS | Accepted |
 | [0019](0019-s3-ref-rules-run-in-the-client.md) | On S3, the ref rules run in the client process | Accepted |
-| [0020](0020-s3-tombstone-delete.md) | S3 garbage collection tombstones before it deletes | Accepted |
+| [0020](0020-s3-tombstone-delete.md) | S3 garbage collection tombstones before it deletes | Superseded by 0021 |
+| [0021](0021-coordinated-remote-cleanup.md) | Coordinate remote cleanup with publication | Accepted |
+| [0022](0022-version-object-ids-by-kind.md) | Include object kind in new repository IDs | Accepted |

@@ -40,7 +40,7 @@ pub fn chunk_reader<'a, R: Read>(
         size_hint,
         id_key,
         phte: Phte::new(keys, params),
-        buffer: Vec::with_capacity(params.max_len as usize),
+        buffer: Vec::new(),
         eof: false,
         done: false,
         started: false,
@@ -67,25 +67,18 @@ impl<R: Read> Iterator for ChunkIter<'_, R> {
         }
         if !self.started {
             self.started = true;
-            if self.size_hint <= self.phte.small_file_max as u64 {
-                // The file may have grown since it was stat'ed. Read one byte
-                // past the small-file limit: if it is there, the size rule says
-                // CDC, so hand what was read to the chunking loop instead of
-                // emitting one oversized chunk that no reader would accept.
-                let limit = self.phte.small_file_max as u64 + 1;
-                let mut bytes = Vec::with_capacity(self.size_hint as usize + 1);
-                if let Err(error) = (&mut self.reader).take(limit).read_to_end(&mut bytes) {
-                    self.done = true;
-                    return Some(Err(error));
-                }
-                if bytes.len() as u64 <= self.phte.small_file_max as u64 {
-                    self.done = true;
-                    if bytes.is_empty() {
-                        return None;
-                    }
-                    return Some(Ok(self.seal(bytes)));
-                }
-                self.buffer = bytes;
+            // The file can shrink or grow between stat and read. Only the bytes
+            // read decide which side of the small-file threshold it falls on.
+            let limit = self.phte.small_file_max as u64 + 1;
+            self.buffer.reserve(self.size_hint.min(limit) as usize);
+            if let Err(error) = (&mut self.reader).take(limit).read_to_end(&mut self.buffer) {
+                self.done = true;
+                return Some(Err(error));
+            }
+            if self.buffer.len() < limit as usize {
+                self.done = true;
+                let bytes = std::mem::take(&mut self.buffer);
+                return (!bytes.is_empty()).then(|| Ok(self.seal(bytes)));
             }
         }
 

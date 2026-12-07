@@ -46,11 +46,11 @@ pub fn chain_until(
         if chain.len() >= MAX_CHAIN {
             return Err(SyncError::ChainTooLong(MAX_CHAIN));
         }
+        let Some(row) = store.db().snapshot_row(&id)? else {
+            break;
+        };
         chain.push(id);
-        current = store
-            .db()
-            .snapshot_row(&id)?
-            .and_then(|row| row.first_parent);
+        current = row.first_parent;
     }
     chain.reverse();
     Ok(chain)
@@ -137,75 +137,85 @@ pub fn missing_on_remote(store: &Store, remote_name: &str, roots: &[ObjectId]) -
 /// is the verify-before-commit check for that case. It decodes every
 /// local tree, so callers use it only after a pack actually vanished.
 pub fn missing_deep(store: &Store, remote_name: &str, roots: &[ObjectId]) -> Result<Missing> {
-    let mut children: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
-    let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut all_trees: Vec<ObjectId> = Vec::new();
+    missing_from_live_base(
+        store,
+        remote_name,
+        &roots.iter().map(|id| (*id, None)).collect::<Vec<_>>(),
+        &store.remote_packs(remote_name)?.into_keys().collect(),
+    )
+}
+
+/// Only a tree reachable from the current remote head proves its closure.
+/// An unreferenced tree pack can outlive a child pack after collection.
+pub(crate) fn missing_from_live_base(
+    store: &Store,
+    remote_name: &str,
+    roots: &[(ObjectId, Option<ObjectId>)],
+    eligible: &HashSet<tidepack_store::PackId>,
+) -> Result<Missing> {
+    let mut children = HashMap::new();
     let mut chunks = Vec::new();
-    let mut seen_chunks: HashSet<ObjectId> = HashSet::new();
-    let mut missing_roots = Vec::new();
-
-    let mut frontier: Vec<ObjectId> = roots
-        .iter()
-        .copied()
-        .filter(|id| seen.insert(*id))
-        .collect();
-    let mut first_level = true;
-    while !frontier.is_empty() {
-        let mut next = Vec::new();
-        for id in &frontier {
-            all_trees.push(*id);
-            if first_level {
-                missing_roots.push(*id);
-            }
-            let tree = store.get_tree(id)?;
-            let mut dirs = Vec::new();
-            for entry in tree.entries() {
-                match entry {
-                    Entry::Dir { tree, .. } => {
-                        dirs.push(*tree);
-                        if seen.insert(*tree) {
-                            next.push(*tree);
-                        }
-                    }
-                    Entry::File { chunks: ids, .. } => {
-                        chunks.extend(ids.iter().copied().filter(|id| seen_chunks.insert(*id)));
-                    }
-                    Entry::Symlink { .. } => {}
-                }
-            }
-            children.insert(*id, dirs);
+    let mut seen_chunks = HashSet::new();
+    let mut stack = roots.to_vec();
+    while let Some((id, base)) = stack.pop() {
+        if Some(id) == base || children.contains_key(&id) {
+            continue;
         }
-        frontier = next;
-        first_level = false;
+        let tree = store.get_tree(&id)?;
+        let base = base.map(|id| store.get_tree(&id)).transpose()?;
+        let mut dirs = Vec::new();
+        for entry in tree.entries() {
+            match entry {
+                Entry::Dir { name, tree, .. } => {
+                    let prior = base.as_ref().and_then(|base| {
+                        let at = base
+                            .entries()
+                            .binary_search_by(|e| e.name().cmp(name))
+                            .ok()?;
+                        match base.entries()[at] {
+                            Entry::Dir { tree, .. } => Some(tree),
+                            _ => None,
+                        }
+                    });
+                    dirs.push(*tree);
+                    stack.push((*tree, prior));
+                }
+                Entry::File { chunks: ids, .. } => {
+                    chunks.extend(ids.iter().copied().filter(|id| seen_chunks.insert(*id)))
+                }
+                Entry::Symlink { .. } => {}
+            }
+        }
+        children.insert(id, dirs);
     }
-
+    let all_trees: Vec<_> = children.keys().copied().collect();
     let present_trees = store.remote_lookup_many(remote_name, &all_trees)?;
     let missing_trees: HashSet<ObjectId> = all_trees
         .iter()
         .zip(present_trees)
-        .filter_map(|(id, location)| location.is_none().then_some(*id))
+        .filter_map(|(id, location)| {
+            location
+                .is_none_or(|loc| !eligible.contains(&loc.pack_id))
+                .then_some(*id)
+        })
         .collect();
     let present_chunks = store.remote_lookup_many(remote_name, &chunks)?;
     let chunks = chunks
         .into_iter()
         .zip(present_chunks)
-        .filter_map(|(id, location)| location.is_none().then_some(id))
+        .filter_map(|(id, location)| {
+            location
+                .is_none_or(|loc| !eligible.contains(&loc.pack_id))
+                .then_some(id)
+        })
         .collect();
-    // children_first walks `children` (every tree here) from the roots
-    // and emits those present in the map; restrict it to missing trees
-    // by pruning present ones from the map first.
-    let mut visit: HashMap<ObjectId, Vec<ObjectId>> = children
-        .into_iter()
-        .filter(|(id, _)| missing_trees.contains(id))
-        .collect();
-    for kids in visit.values_mut() {
-        kids.retain(|kid| missing_trees.contains(kid));
-    }
-    let trees_visited = visit.len();
+    let roots: Vec<_> = roots.iter().map(|(id, _)| *id).collect();
+    let mut trees = children_first(&roots, &children);
+    trees.retain(|id| missing_trees.contains(id));
     Ok(Missing {
-        trees: children_first(&missing_roots, &visit),
+        trees,
         chunks,
-        trees_visited,
+        trees_visited: children.len(),
     })
 }
 

@@ -2,7 +2,7 @@
 # Power-loss test: Tidepack's store lives on LazyFS, and at random moments
 # a snap is killed and every write not yet fsynced is dropped, as if the
 # power went. Afterwards `verify` must pass and every snapshot `snap`
-# confirmed must still be there, intact. See README.md.
+# confirmed must still resolve. Restore the latest acknowledgement after each cut.
 set -euo pipefail
 
 : "${LAZYFS_DIR:?set LAZYFS_DIR to a LazyFS checkout with lazyfs/build/lazyfs built (see README.md)}"
@@ -101,34 +101,71 @@ fail() {
     exit 1
 }
 
+# The receipt can reach stdout just before the writer is killed. A zero exit
+# must have a complete receipt; SIGKILL may leave one or none.
+receipt() {
+    jq -ers 'select(length == 1) | .[0].snapshot | strings | select(test("^[0-9a-f]{64}$"))' "$work/snap.json"
+}
+
+remember() {
+    confirmed+=("$1")
+    rm -rf "$work/expected"
+    cp -a "$ws" "$work/expected"
+}
+
+check_restore() {
+    local id=${confirmed[-1]}
+    local probe
+    probe=$(mktemp -d "$work/restore.XXXXXX")
+    # restore auto-snapshots its workspace before writing. Work on a copy
+    # so the test itself never adds refs or objects to the crash workload.
+    cp -a "$TIDEPACK_HOME" "$probe/home"
+    mkdir "$probe/ws"
+    cp "$ws/.tidepack.toml" "$probe/ws/"
+    TIDEPACK_HOME="$probe/home" "$tidepack" -C "$probe/ws" restore "$id" > "$probe/restore.log" 2>&1 ||
+        fail "restore $id failed (see $probe/restore.log)"
+    diff -qr "$work/expected" "$probe/ws" || fail "restoring $id changed the file set or contents"
+    rm -rf "$probe"
+}
+
 mount_fs
 cd "$ws"
 head -c 200000 /dev/urandom > seed.bin
 "$tidepack" init > /dev/null
 started=$(date +%s%N)
-first=$("$tidepack" snap --json | sed -n 's/.*"snapshot":"\([0-9a-f]*\)".*/\1/p')
+"$tidepack" snap --json > "$work/snap.json"
 # Cut the power somewhere within about one snap's time (in microseconds).
 window=$((($(date +%s%N) - started) / 1000 + 1))
+first=$(receipt) || fail "first snap returned success without a snapshot id"
+confirmed=()
+remember "$first"
 power_cut
 unmount_fs
 mount_fs
-"$tidepack" show "$first" > /dev/null 2>&1 || fail "the first snapshot did not survive"
+"$tidepack" verify || fail "verify failed after the first cut"
+check_restore
 
-confirmed=("$first")
 lost=0
 for round in $(seq 1 "$rounds"); do
     for _ in $(seq $((RANDOM % 5 + 1))); do
         head -c $((RANDOM * 8)) /dev/urandom > "$ws/file-$((RANDOM % 20))"
     done
-    "$tidepack" snap --json > "$work/snap.json" 2> /dev/null &
+    "$tidepack" snap --json > "$work/snap.json" 2> "$work/snap.err" &
     snap_pid=$!
     delay=$(((RANDOM * 32768 + RANDOM) % window))
     sleep "$(printf '%d.%06d' $((delay / 1000000)) $((delay % 1000000)))"
     # The process dies first, then everything it didn't fsync is gone.
     kill -9 "$snap_pid" 2> /dev/null || true
-    id=
-    if wait "$snap_pid" 2> /dev/null; then
-        id=$(sed -n 's/.*"snapshot":"\([0-9a-f]*\)".*/\1/p' "$work/snap.json")
+    status=0
+    wait "$snap_pid" 2> /dev/null || status=$?
+    case "$status" in
+        0|137) ;;
+        *) fail "snap exited $status: $(cat "$work/snap.err")" ;;
+    esac
+    if id=$(receipt); then
+        remember "$id"
+    elif [ "$status" -eq 0 ]; then
+        fail "snap returned success without a snapshot id"
     else
         lost=$((lost + 1))
     fi
@@ -140,20 +177,13 @@ for round in $(seq 1 "$rounds"); do
     if [ $((round % 10)) -eq 0 ]; then mode=(--read-data); fi
     "$tidepack" verify "${mode[@]}" --json > "$work/verify.json" 2> "$work/verify.err" ||
         fail "verify: $(cat "$work/verify.json" "$work/verify.err")"
-    if [ -n "$id" ]; then
-        confirmed+=("$id")
-        changes=$("$tidepack" diff "$id" --json) || fail "diff against confirmed $id failed"
-        case "$changes" in
-            *'"changes":[]'*) ;;
-            *) fail "confirmed snapshot $id doesn't hold the folder it was taken of: $changes" ;;
-        esac
-    fi
+    check_restore
     for old in "${confirmed[@]}"; do
         "$tidepack" show "$old" > /dev/null 2>&1 || fail "confirmed snapshot $old is gone"
     done
 done
 
-echo "ok: $rounds power cuts, ${#confirmed[@]} confirmed snapshots all intact, $lost snaps cut short"
+echo "ok: $rounds power cuts, ${#confirmed[@]} acknowledgements, latest tree restored after each cut, $lost snaps cut before acknowledgement"
 trap - EXIT
 unmount_fs
 rm -rf "$work"

@@ -91,9 +91,13 @@ impl Remote for LocalRemote {
         let dirs = self.dirs(repo_id);
         let session = self.session.clone();
         let exists = blocking(move || {
+            let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(side) = &session.side {
+                side.ensure_no_session_leases()?;
+            }
             let side = StorageSide::open(dirs, repo_id)?;
             let exists = side.is_some();
-            *session.lock().unwrap_or_else(PoisonError::into_inner) = Session {
+            *session = Session {
                 repo_id: Some(repo_id),
                 side,
             };
@@ -201,10 +205,26 @@ impl Remote for LocalRemote {
         self.with(move |side| side.release_lease(&lease.id)).await
     }
 
+    async fn close(&self) -> Result<()> {
+        let session = self.session.clone();
+        blocking(move || {
+            let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut side) = session.side.take() {
+                side.release_session_leases()?;
+            }
+            session.repo_id = None;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn cleanup_ready(&self) -> Result<()> {
+        self.with(|_| Ok(())).await
+    }
+
     async fn gc_mark(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
         let ids = pack_ids.to_vec();
-        let now = tidepack_store::store::now_ms();
-        self.with(move |side| side.gc_mark(&ids, now)).await
+        self.with(move |side| side.gc_mark(&ids)).await
     }
 
     async fn gc_marks(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
@@ -216,14 +236,22 @@ impl Remote for LocalRemote {
         &self,
         pack_ids: &[PackId],
         grace_ms: u64,
+        expected_refs: &[u8; 32],
     ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
         let ids = pack_ids.to_vec();
-        let now = tidepack_store::store::now_ms();
-        self.with(move |side| side.gc_sweep(&ids, grace_ms, now))
+        let refs = *expected_refs;
+        self.with(move |side| side.gc_sweep(&ids, grace_ms, &refs))
             .await
     }
 
-    async fn gc_delete_repo(&self) -> Result<()> {
+    async fn gc_delete_repo(
+        &self,
+        expected_packs: &[u8; 32],
+        grace_ms: u64,
+        expected_refs: &[u8; 32],
+    ) -> Result<tidepack_store::storage::GcSweepOutcome> {
+        let packs = *expected_packs;
+        let refs = *expected_refs;
         // The session's side is dropped with the repository; the next
         // call reopens (and finds nothing).
         let session = self.session.clone();
@@ -231,12 +259,10 @@ impl Remote for LocalRemote {
             let mut session = session
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let side = session.side.as_mut().ok_or_else(|| {
+            let side = session.side.take().ok_or_else(|| {
                 tidepack_store::StoreError::NoStore("no repository open on this remote".to_owned())
             })?;
-            side.drop_repo()?;
-            session.side = None;
-            Ok(())
+            side.drop_repo(&packs, grace_ms, &refs)
         })
         .await
     }

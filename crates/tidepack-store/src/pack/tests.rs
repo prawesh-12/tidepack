@@ -10,7 +10,11 @@ use crate::keys::{MasterKey, RepoId, RepoKeys};
 fn crypto() -> Arc<RepoCrypto> {
     Arc::new(RepoCrypto {
         repo_id: RepoId::from_bytes([0x22; 16]),
-        keys: RepoKeys::derive(&MasterKey::from_bytes([0x11; 32])).unwrap(),
+        keys: RepoKeys::derive(&MasterKey::from_bytes(
+            [0x11; 32],
+            tidepack_core::IdVersion::KindV2,
+        ))
+        .unwrap(),
     })
 }
 
@@ -19,10 +23,6 @@ fn store() -> (TempDir, StoreDirs) {
     let dirs = StoreDirs::at(temp.path().join("store"));
     dirs.create_all().unwrap();
     (temp, dirs)
-}
-
-fn id_of(crypto: &RepoCrypto, bytes: &[u8]) -> ObjectId {
-    crypto.keys.id_key().id(bytes)
 }
 
 /// Write one pack holding `objects` and return it with its path.
@@ -34,7 +34,7 @@ fn write_pack(
 ) -> (SealedPack, PathBuf) {
     let mut writer = PackWriter::create(dirs, is_tree_pack, crypto.clone()).unwrap();
     for (kind, plain) in objects {
-        let id = id_of(crypto, plain);
+        let id = crypto.keys.id_key().id(*kind, plain);
         let stored = seal_plain(crypto, id, *kind, plain).unwrap();
         writer.append(id, *kind, &stored).unwrap();
     }
@@ -52,6 +52,27 @@ fn chunks(count: usize) -> Vec<(ObjectKind, Vec<u8>)> {
             )
         })
         .collect()
+}
+
+#[test]
+fn indexed_read_requires_the_authenticated_location() {
+    let (_temp, dirs) = store();
+    let crypto = crypto();
+    let (_, path) = write_pack(&dirs, &crypto, false, &chunks(2));
+    let reader = PackReader::open(&path, crypto).unwrap();
+    let entry = reader.entries()[0];
+    assert_eq!(
+        reader.read_stored(&entry).unwrap().len(),
+        entry.stored_len as usize
+    );
+    let wrong = PackEntry {
+        stored_len: entry.stored_len + 1,
+        ..entry
+    };
+    assert!(matches!(
+        reader.read_stored(&wrong),
+        Err(StoreError::Corrupt { .. })
+    ));
 }
 
 #[test]
@@ -102,7 +123,7 @@ fn seal_failure_unlinks_tmp_on_drop() {
     let crypto = crypto();
     let mut writer = PackWriter::create(&dirs, false, crypto.clone()).unwrap();
     let plain = b"chunk number 0";
-    let id = id_of(&crypto, plain);
+    let id = crypto.keys.id_key().for_chunk(plain);
     let stored = seal_plain(&crypto, id, ObjectKind::Chunk, plain).unwrap();
     writer.append(id, ObjectKind::Chunk, &stored).unwrap();
     assert_eq!(fs::read_dir(dirs.tmp()).unwrap().count(), 1, "temp exists");

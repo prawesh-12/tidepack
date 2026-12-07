@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-05
+- **Revised:** 2026-12-07, before the first release. The power-loss test now restores the last acknowledged tree after each cut. The earlier check compared only newly completed snapshots against the live folder.
 
 ## Context
 Tidepack promises that a snapshot, once `snap` returns, survives a crash or power loss, and that a crash never leaves a half-written snapshot ([ADR 0006](0006-single-writer-single-commit-point.md)). Unit tests can't show this: what matters is the order of `write`, `fsync`, `rename` and the SQLite commit, and what the disk still holds when the power goes. Studies of real applications ([Pillai et al., OSDI '14](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai)) find that crash bugs hide exactly there.
@@ -20,7 +21,7 @@ Two different failures need two different tests. Killing a process (`kill -9`) c
 ## Decision
 - **Crash points**: a `failpoint(name)` call at each point of the write order, compiled only with the `failpoints` cargo feature. It aborts the process when `TIDEPACK_FAILPOINT` is `name`, or `name:N` for the N-th hit. The names are pinned in [formats/verify.md](../formats/verify.md).
 - **Kill tests** (`tidepack-e2e`, `--features failpoints`): one deterministic crash at every point, a crash during restore, and a loop of random crash points and `kill -9` at random moments within a snap's measured duration. After each crash, `verify` must pass and restoring `main` must give the last confirmed tree, or the new one only if the crash came after `COMMIT`.
-- **Power-loss test** (`tests/lazyfs/run.sh`): the store lives on LazyFS. At random moments a snap is killed and LazyFS drops every unsynced write. Then `verify` must pass and every snapshot `snap` confirmed must still be there and match its folder.
+- **Power-loss test** (`tests/lazyfs/run.sh`): the store lives on LazyFS. At random moments a snap is killed and LazyFS drops every unsynced write. After remount, `verify` must pass. Each acknowledged ID must still resolve, and restoring the latest one into a fresh checkout must reproduce the saved file set and contents.
 - `verify --rebuild-index` rebuilds `meta.db` from the packs, since the index is only a cache ([ADR 0002](0002-packs-for-bytes-sqlite-for-metadata.md)).
 
 ## Consequences

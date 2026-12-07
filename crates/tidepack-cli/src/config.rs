@@ -136,6 +136,7 @@ impl WorkspaceConfig {
         ScanRules {
             include_ignored: self.include.ignored.clone(),
             exclude_paths: self.exclude.paths.clone(),
+            never_compress: self.compression.never.clone(),
             ..ScanRules::default()
         }
     }
@@ -229,7 +230,12 @@ pub fn remove_remote(file: &Path, name: &str) -> Result<()> {
 
 /// Point the workspace at a new repository id (rekey), keeping the
 /// rest of the file as it was.
-pub fn set_workspace_id(file: &Path, id: RepoId) -> Result<()> {
+pub fn set_workspace_binding(
+    file: &Path,
+    id: RepoId,
+    remotes: &BTreeMap<String, (String, String)>,
+    recipients: &[String],
+) -> Result<()> {
     edit(file, |document| {
         let workspace = document
             .entry("workspace")
@@ -241,6 +247,19 @@ pub fn set_workspace_id(file: &Path, id: RepoId) -> Result<()> {
             .as_table_mut()
             .ok_or_else(|| anyhow::anyhow!("[workspace] in {CONFIG_FILE} is not a table"))?;
         workspace.insert("id", toml_edit::value(id.to_string()));
+        for (name, (old, new)) in remotes {
+            let url = document
+                .get_mut("remotes")
+                .and_then(|r| r.get_mut(name))
+                .and_then(|r| r.get_mut("url"))
+                .ok_or_else(|| anyhow::anyhow!("remote {name} changed during rekey"))?;
+            anyhow::ensure!(
+                url.as_str() == Some(old.as_str()),
+                "remote {name} changed during rekey"
+            );
+            *url = toml_edit::value(new);
+        }
+        tidepack_engine::binding::set_recipients(document, recipients)?;
         Ok(())
     })
 }
@@ -275,6 +294,7 @@ fn edit(file: &Path, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<
     }
     fs::set_permissions(&temp, permissions)?;
     fs::rename(&temp, file).with_context(|| format!("cannot replace {}", file.display()))?;
+    tidepack_store::dirs::fsync_dir(folder)?;
     Ok(())
 }
 
@@ -335,12 +355,7 @@ pub struct MachineFile {
 pub fn machine(config_dir: &Path) -> Result<MachineFile> {
     let path = config_dir.join(MACHINE_FILE);
     match fs::read_to_string(&path) {
-        Ok(text) => toml::from_str(&text).map_err(|error| {
-            Hinted::error(
-                format!("invalid {}: {}", path.display(), error.message()),
-                "fix the file; `id` must stay as it is",
-            )
-        }),
+        Ok(text) => parse_machine(&path, &text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut id = [0u8; 16];
             getrandom::fill(&mut id).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
@@ -374,6 +389,30 @@ pub fn machine(config_dir: &Path) -> Result<MachineFile> {
         }
         Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
     }
+}
+
+pub fn read_machine(config_dir: &Path) -> Result<MachineFile> {
+    let path = config_dir.join(MACHINE_FILE);
+    parse_machine(
+        &path,
+        &fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?,
+    )
+}
+
+fn parse_machine(path: &Path, text: &str) -> Result<MachineFile> {
+    let machine: MachineFile = toml::from_str(text).map_err(|error| {
+        Hinted::error(
+            format!("invalid {}: {}", path.display(), error.message()),
+            "fix the machine configuration",
+        )
+    })?;
+    if machine.name.len() > usize::from(u16::MAX) || machine.id.len() > usize::from(u16::MAX) {
+        return Err(Hinted::error(
+            "machine name or ID exceeds 65535 bytes",
+            "shorten the field in machine.toml",
+        ));
+    }
+    Ok(machine)
 }
 
 fn hostname() -> String {

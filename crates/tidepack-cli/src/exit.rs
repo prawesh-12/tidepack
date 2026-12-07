@@ -231,7 +231,8 @@ pub fn hint(error: &anyhow::Error) -> Option<String> {
         };
         if let Some(KeyError::NoMatchingIdentity { .. }) = key {
             return Some(
-                "this machine's key can't open the store. On a machine that can, run \
+                "this machine's key can't open the store. Use `--unlock-file FILE` with an enrolled \
+                 recovery key or passphrase. On a machine that can open the store, run \
                  `tidepack key add <recipient>` with this machine's `tidepack key show`"
                     .to_owned(),
             );

@@ -25,6 +25,9 @@ pub struct Global {
     /// Run as if started in DIR
     #[arg(short = 'C', value_name = "DIR", global = true)]
     pub dir: Option<PathBuf>,
+    /// Open the store with an enrolled recovery key or passphrase from a private file
+    #[arg(long, global = true, value_name = "FILE")]
+    pub unlock_file: Option<PathBuf>,
     /// Print exactly one JSON object on stdout
     #[arg(long, global = true)]
     pub json: bool,
@@ -118,12 +121,19 @@ pub struct GcArgs {
     #[arg(long = "no-repack")]
     pub no_repack: bool,
     /// Delete this old repository from the named remote, respecting grace and leases
-    #[arg(long = "delete-repo", value_name = "ID")]
+    #[arg(long = "delete-repo", value_name = "ID", conflicts_with = "dry_run")]
     pub delete_repo: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct RekeyArgs {
+    /// Convert a legacy store locally. Copy all retained snapshots, verify,
+    /// and switch this checkout. Existing backups stay in the old repository.
+    #[arg(long, conflicts_with = "keep")]
+    pub upgrade_ids: bool,
+    /// New S3 destination for a named remote, e.g. archive=s3://new-bucket/shop
+    #[arg(long, value_name = "NAME=URL")]
+    pub destination: Vec<String>,
     /// Keep only this recipient (repeatable); default keeps this
     /// machine's key and the config's [encryption] recipients
     #[arg(long, value_name = "RECIPIENT")]

@@ -490,12 +490,11 @@ impl MetaDb {
         Ok(out)
     }
 
-    /// The remote keys (`remote_refs.remote`) this machine has synced
-    /// with, sorted. These are URLs in normal form.
+    /// Remote names with recorded refs or cached packs, in sorted order.
     pub fn seen_remotes(&self) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT DISTINCT remote FROM remote_refs ORDER BY remote")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT remote FROM remote_refs UNION SELECT remote FROM remote_packs ORDER BY remote",
+        )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<_>>()
             .map_err(StoreError::from)

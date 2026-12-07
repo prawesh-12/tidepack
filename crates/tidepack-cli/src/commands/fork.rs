@@ -49,14 +49,13 @@ pub fn run(context: &Context, args: ForkArgs) -> Result<()> {
     let target = match &args.to {
         Some(dir) => context.start_dir()?.join(dir),
         None => {
-            let folder = workspace
+            let mut folder = workspace
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "workspace".to_owned());
-            workspace
-                .parent()
-                .unwrap_or(workspace)
-                .join(format!("{folder}-{}", args.name))
+                .unwrap_or("workspace".as_ref())
+                .to_owned();
+            folder.push("-");
+            folder.push(&args.name);
+            workspace.parent().unwrap_or(workspace).join(folder)
         }
     };
     let stats = fork(

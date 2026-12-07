@@ -5,9 +5,9 @@
 ## What it does
 
 1. Mounts LazyFS and points `TIDEPACK_HOME` into it. The workspace, the identity file and every agent home stay in a temporary folder outside it; nothing touches your real homes.
-2. Takes a first snapshot and times it.
+2. Times the first snapshot and keeps its acknowledged ID and expected files outside the mount.
 3. Each round: changes a few files, starts `tidepack snap`, and at a random moment within about one snap's time kills it (`kill -9`) and tells LazyFS to drop every unsynced write (`lazyfs::clear-cache`). It then unmounts and mounts again.
-4. Checks that `tidepack verify` passes (with `--read-data` every tenth round), that every snapshot `snap` confirmed is still there, and that the newest confirmed one still matches the folder it was taken of (`tidepack diff <id>` is empty).
+4. After each cut and remount, runs `tidepack verify` (with `--read-data` every tenth round). Restores the last ID acknowledged on stdout into a fresh checkout containing only its workspace configuration, then compares the file set and bytes with the saved tree. Restore runs against a copy of the recovered store so its automatic snapshot cannot change the workload. Earlier acknowledged IDs must still resolve with `show`.
 
 If a confirmed snapshot is lost, a missing `fsync` is the bug. The script stops and keeps its folder for inspection.
 
@@ -40,9 +40,9 @@ Without `sudo`, the FUSE headers can come from the distribution's package withou
 
 LazyFS prints `Aborted` when it shuts down after each unmount. That is LazyFS itself, after its cache was already cleared, and doesn't affect the result.
 
-CI runs it nightly with 200 rounds (`power-loss` job).
+CI schedules it for Saturdays at 03:17 UTC with 200 rounds (`power-loss` job).
 
-## Results
+## Results before the fresh-checkout restore check
 
 | Date | Where | Rounds | Result |
 |---|---|---|---|

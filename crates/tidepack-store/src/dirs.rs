@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tidepack_core::Paths;
 
+use crate::error::{Result, StoreError};
 use crate::keys::RepoId;
 use crate::pack::PackId;
 
@@ -30,6 +31,24 @@ impl StoreDirs {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    // Hold the directory inode for the life of this store. A competing teardown
+    // must obtain its exclusive lock before detaching the directory.
+    pub(crate) fn pin(&self) -> Result<File> {
+        use rustix::fs::{Mode, OFlags, open};
+        let file = File::from(open(
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        file.lock_shared()?;
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(&self.root)?;
+        if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+            return Err(StoreError::NoStore(self.root.display().to_string()));
+        }
+        Ok(file)
     }
 
     pub fn meta_db(&self) -> PathBuf {

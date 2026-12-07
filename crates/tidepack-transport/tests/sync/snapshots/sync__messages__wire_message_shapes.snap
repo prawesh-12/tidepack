@@ -21,6 +21,9 @@ expression: "lines.join(\"\\n\")"
 {"t":"lease_acquire","ttl_ms":3600000}
 {"t":"lease_renew","lease_id":"efefefefefefefefefefefefefefefef","ttl_ms":3600000}
 {"t":"lease_release","lease_id":"efefefefefefefefefefefefefefefef"}
+{"t":"cleanup_ready"}
+{"t":"gc_sweep_checked","pack_ids":["abababababababababababababababababababababababababababababababab"],"grace_ms":1000,"refs":"1212121212121212121212121212121212121212121212121212121212121212"}
+{"t":"gc_delete_checked","packs":"3434343434343434343434343434343434343434343434343434343434343434","grace_ms":1000,"refs":"1212121212121212121212121212121212121212121212121212121212121212"}
 {"t":"bye"}
 {"t":"hello_ok","protocol":1,"tool_version":"tidepack 0.1.0","exists":true,"machine_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"}
 {"t":"hello_ok","protocol":1,"tool_version":"tidepack 0.1.0","exists":false}

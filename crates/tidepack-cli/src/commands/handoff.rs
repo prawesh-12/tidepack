@@ -14,9 +14,7 @@ use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use tidepack_agents::{AgentKind, CapturedFile, ImportOpts, Manifest, adapters};
 use tidepack_core::{Entry, ObjectId, RefName, Snapshot};
-use tidepack_engine::{
-    Checkout, Engine, Machine, NoProgress, SnapMethod, SnapOptions, SnapOutcome,
-};
+use tidepack_engine::{Checkout, Engine, Machine, SnapMethod, SnapOptions, SnapOutcome};
 use tidepack_restore::{RestoreOptions, apply_restore, plan_restore};
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{
@@ -123,9 +121,13 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
 
     let name = workspace_display_name(opened);
     let snapshot_id = report.snapshot.unwrap_or(head);
+    let word = shell_word(&name);
     let resume_hint = match &session.url {
-        RemoteUrl::S3 { .. } => format!("tidepack resume {name} --from {key}"),
-        _ => format!("tidepack resume {name}"),
+        RemoteUrl::S3 { .. } => format!("tidepack resume --from {} -- {word}", shell_word(&key)),
+        _ => format!(
+            "tidepack resume {}{word}",
+            if name.starts_with('-') { "-- " } else { "" }
+        ),
     };
     let out = &context.out;
     out.line(format!(
@@ -273,12 +275,18 @@ fn identity_guidance(
     repo_id: RepoId,
     error: impl std::fmt::Display,
 ) -> anyhow::Error {
+    if context.global.unlock_file.is_some() {
+        return Hinted::error(
+            format!("the supplied unlock file cannot open repository {repo_id}: {error}"),
+            "use the enrolled recovery key or passphrase for this repository",
+        );
+    }
     Hinted::error(
         format!(
             "this machine's identity ({}) cannot open the store for repository {repo_id}: {error}",
             identity_path(context).display()
         ),
-        "copy the identity file from a machine that can open it, unlock with the recovery \
+        "copy the identity file from a machine that can open it, use `--unlock-file FILE` with the recovery \
          key, or run `tidepack key add --passphrase` on a machine that can open the store first",
     )
 }
@@ -286,9 +294,9 @@ fn identity_guidance(
 fn open_store_hinted(
     context: &Context,
     repo_id: RepoId,
-    identity: &age::pq::Identity,
+    identities: &[Box<dyn age::Identity>],
 ) -> Result<Store> {
-    Store::open(&context.paths, repo_id, &[Box::new(identity.clone())])
+    Store::open(&context.paths, repo_id, identities)
         .map_err(|error| identity_guidance(context, repo_id, error))
 }
 
@@ -301,7 +309,7 @@ struct FoundStore {
 /// plus the ids of those it cannot.
 fn scan_local_stores(
     context: &Context,
-    identity: &age::pq::Identity,
+    identities: &[Box<dyn age::Identity>],
 ) -> (Vec<FoundStore>, Vec<RepoId>) {
     let mut found = Vec::new();
     let mut unopenable = Vec::new();
@@ -320,7 +328,7 @@ fn scan_local_stores(
         let Ok(repo_id) = name.parse::<RepoId>() else {
             continue;
         };
-        match Store::open(&context.paths, repo_id, &[Box::new(identity.clone())]) {
+        match Store::open(&context.paths, repo_id, identities) {
             Ok(store) => found.push(FoundStore {
                 repo_id,
                 name: store.config().workspace_name.clone(),
@@ -350,10 +358,10 @@ fn list_choices(found: &[FoundStore], unopenable: &[RepoId]) -> String {
 
 fn find_local_store(
     context: &Context,
-    identity: &age::pq::Identity,
+    identities: &[Box<dyn age::Identity>],
     query: Option<&str>,
 ) -> Result<FoundStore> {
-    let (found, unopenable) = scan_local_stores(context, identity);
+    let (found, unopenable) = scan_local_stores(context, identities);
     let matches: Vec<&FoundStore> = found
         .iter()
         .filter(|store| match query {
@@ -439,7 +447,7 @@ fn discover_repo_id(
     context: &Context,
     url: &RemoteUrl,
     query: Option<&str>,
-    identity: &age::pq::Identity,
+    identities: &[Box<dyn age::Identity>],
     runtime: &tokio::runtime::Runtime,
 ) -> Result<RepoId> {
     match url {
@@ -469,8 +477,7 @@ fn discover_repo_id(
             candidates.sort_by_key(|id| id.to_string());
             if let Some(q) = query {
                 for id in &candidates {
-                    if let Ok(store) =
-                        Store::open(&context.paths, *id, &[Box::new(identity.clone())])
+                    if let Ok(store) = Store::open(&context.paths, *id, identities)
                         && (store.config().workspace_name == q || id.to_string().starts_with(q))
                     {
                         return Ok(*id);
@@ -516,7 +523,7 @@ fn open_or_create_store(
     context: &Context,
     url: &RemoteUrl,
     repo_id: RepoId,
-    identity: &age::pq::Identity,
+    identities: &[Box<dyn age::Identity>],
     runtime: &tokio::runtime::Runtime,
 ) -> Result<Store> {
     let dirs = StoreDirs::new(&context.paths, repo_id);
@@ -538,34 +545,11 @@ fn open_or_create_store(
                 let _ = remote.close().await;
                 result
             });
-            if let Ok(key_files) = fetched {
-                let _ = fs::create_dir_all(dirs.keys());
+            if let Ok(key_files) = fetched
+                && let Some(storage) = StorageSide::open(dirs.clone(), repo_id)?
+            {
                 for key_file in key_files {
-                    let dest = dirs.keys().join(&key_file.name);
-                    if dest.exists() {
-                        continue;
-                    }
-                    // Temp file + rename, like the storage side: a
-                    // failed or partial write must never leave a
-                    // truncated key file at `dest`, which the exists
-                    // check above would then skip forever.
-                    use std::io::Write;
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let temp = dirs.keys().join(format!(".{}.tmp", key_file.name));
-                    let written = (|| -> std::io::Result<()> {
-                        let mut file = fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(0o600)
-                            .open(&temp)?;
-                        file.write_all(&key_file.bytes)?;
-                        file.sync_all()?;
-                        drop(file);
-                        fs::rename(&temp, &dest)
-                    })();
-                    if written.is_err() {
-                        let _ = fs::remove_file(&temp);
-                    }
+                    storage.put_key_file(&key_file)?;
                 }
             }
         }
@@ -596,7 +580,7 @@ fn open_or_create_store(
             )
         })?;
     }
-    open_store_hinted(context, repo_id, identity)
+    open_store_hinted(context, repo_id, identities)
 }
 
 /// With no `--from`: a source remote is any remote this workspace's
@@ -751,7 +735,7 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         })?,
         None => RefName::parse("main")?,
     };
-    let identity = context.identity()?;
+    let identities = context.unlock_identities()?;
     let source: Option<(RemoteUrl, Option<String>)>;
     let store: Store;
     let repo_id: RepoId;
@@ -766,15 +750,15 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
             context,
             &url,
             args.workspace.as_deref(),
-            &identity,
+            &identities,
             &runtime,
         )?;
-        store = open_or_create_store(context, &url, repo_id, &identity, &runtime)?;
+        store = open_or_create_store(context, &url, repo_id, &identities, &runtime)?;
         source = Some((url, None));
     } else {
-        let found = find_local_store(context, &identity, args.workspace.as_deref())?;
+        let found = find_local_store(context, &identities, args.workspace.as_deref())?;
         repo_id = found.repo_id;
-        store = open_store_hinted(context, repo_id, &identity)?;
+        store = open_store_hinted(context, repo_id, &identities)?;
         source = discover_source_url(context, &store, repo_id, &ref_name, &runtime);
     }
     let machine_file = config::machine(context.paths.config_dir())?;
@@ -784,6 +768,40 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
     };
     let store = Arc::new(store);
     let engine = Engine::new(store.clone(), machine.clone());
+
+    let checkout_rows = store.db().list_checkouts()?;
+    let existing_checkout = checkout_rows
+        .iter()
+        .find(|row| row.ref_name == ref_name)
+        .or_else(|| checkout_rows.first())
+        .map(|row| PathBuf::from(OsStr::from_bytes(&row.path)));
+    let to_abs = args
+        .to
+        .as_ref()
+        .map(|to| context.start_dir().map(|dir| dir.join(to)))
+        .transpose()?;
+    let mut selected = store
+        .db()
+        .read_ref(&ref_name, store.crypto())?
+        .map(|r| r.snapshot);
+    let specified = to_abs.as_ref().or(existing_checkout.as_ref());
+    let mut saved_ref = None;
+    if let Some(folder) = specified {
+        let row = checkout_rows
+            .iter()
+            .find(|row| row.path == folder.as_os_str().as_encoded_bytes());
+        validate_target_folder(folder, row.is_some())?;
+        if let Some(row) = row
+            && folder.is_dir()
+        {
+            saved_ref = save_resume_checkout(context, &engine, folder, &row.ref_name)?;
+            if let Some(name) = &saved_ref {
+                context
+                    .out
+                    .warn(format!("saved previous checkout on {name}"));
+            }
+        }
+    }
 
     if let Some((url, remote_bin)) = &source {
         let remote = connect_remote(url, Some(store.crypto().clone()), remote_bin.clone())?;
@@ -799,7 +817,7 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
             let _ = remote.close().await;
             result
         })?;
-        let _ = pulled;
+        selected = Some(pulled.snapshot);
     }
 
     if let Some((url, remote_bin)) = &source {
@@ -825,9 +843,16 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
             let _ = remote.close().await;
             result
         })?;
-        let _ = claimed;
+        anyhow::ensure!(
+            Some(claimed.state.snapshot) == selected,
+            "remote ref changed between pull and claim; run resume again"
+        );
     } else {
-        claim_local(&store, &ref_name, &machine, args.force)?;
+        let claimed = claim_local(&store, &ref_name, &machine, args.force)?;
+        anyhow::ensure!(
+            Some(claimed) == selected,
+            "local ref changed during resume; run resume again"
+        );
     }
 
     let state = store
@@ -839,21 +864,12 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
                 "push it from a machine that has it first",
             )
         })?;
+    anyhow::ensure!(
+        Some(state.snapshot) == selected,
+        "local ref changed after claim; run resume again"
+    );
     let snapshot = store.get_snapshot(&state.snapshot)?;
-    let checkout_rows = store.db().list_checkouts()?;
-    let existing_checkout = checkout_rows
-        .iter()
-        .find(|row| row.ref_name == ref_name)
-        .or_else(|| checkout_rows.first())
-        .map(|row| PathBuf::from(OsStr::from_bytes(&row.path)));
     let snapshot_ws = PathBuf::from(OsStr::from_bytes(&snapshot.workspace_path));
-    let to_abs = args.to.as_ref().map(|to| {
-        if to.is_absolute() {
-            to.clone()
-        } else {
-            context.start_dir().unwrap_or_default().join(to)
-        }
-    });
     let folder = choose_folder(
         to_abs,
         existing_checkout.clone(),
@@ -874,37 +890,7 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         ref_name: ref_name.clone(),
         rules,
     };
-    if is_checkout {
-        let agents_section = config::discover(&folder)
-            .map(|found| found.config.agents)
-            .unwrap_or_default();
-        let sessions = snapshots::capture_sessions_tree(
-            context,
-            &store,
-            &folder,
-            &agents_section,
-            None,
-            tidepack_store::WriteOptions::default().lock_timeout,
-        )?;
-        match engine.snap(
-            &checkout,
-            SnapOptions {
-                message: format!("auto: before resume to {}", output::short(&state.snapshot)),
-                method: SnapMethod::Manual,
-                sessions,
-                allow_empty: false,
-            },
-            &NoProgress,
-        )? {
-            SnapOutcome::Created { .. } | SnapOutcome::NoChanges { .. } => {}
-            SnapOutcome::RefMoved { .. } => {
-                return Err(Hinted::conflict(
-                    "the folder kept changing while it was saved before the resume; nothing was restored",
-                    "run `tidepack resume` again",
-                ));
-            }
-        }
-    } else if !folder.exists() {
+    if !folder.exists() {
         fs::create_dir_all(&folder)?;
     }
     let plan = plan_restore(&engine, &checkout, snapshot.root)?;
@@ -917,20 +903,32 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
             durable: false,
         },
     )?;
-    if !is_checkout {
-        let outcome = store.begin_write()?.commit(CommitRequest {
-            checkout: Some(CheckoutRow {
-                path: folder.as_os_str().as_encoded_bytes().to_vec(),
-                ref_name: ref_name.clone(),
-                created_at: tidepack_store::store::now_ms(),
-            }),
-            ..CommitRequest::default()
-        })?;
-        if matches!(outcome, CommitOutcome::RefConflict { .. }) {
-            return Err(Hinted::conflict(
-                "the store moved while recording the resumed folder",
-                "run `tidepack resume` again",
-            ));
+    let row_before = checkout_rows
+        .iter()
+        .find(|row| row.path == folder.as_os_str().as_encoded_bytes());
+    {
+        let txn = store.begin_write()?;
+        anyhow::ensure!(
+            store.db().read_ref(&ref_name, store.crypto())?.as_ref() == Some(&state),
+            "the resumed ref changed during restore; run resume again"
+        );
+        let key = folder.as_os_str().as_encoded_bytes();
+        anyhow::ensure!(
+            store.db().checkout(key)?.as_ref() == row_before,
+            "the destination checkout changed during resume; retry"
+        );
+        if row_before.is_some_and(|r| r.ref_name == ref_name) {
+            txn.abort()?;
+        } else {
+            txn.commit(CommitRequest {
+                checkout: Some(CheckoutRow {
+                    path: key.to_vec(),
+                    ref_name: ref_name.clone(),
+                    created_at: row_before
+                        .map_or_else(tidepack_store::store::now_ms, |r| r.created_at),
+                }),
+                ..CommitRequest::default()
+            })?;
         }
     }
 
@@ -947,6 +945,7 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
     let name = snapshot_workspace_name(&snapshot);
     let json = json!({
         "workspace": name,
+        "saved_ref":saved_ref.as_ref().map(RefName::as_str),
         "repository": repo_id.to_string(),
         "ref": ref_name.as_str(),
         "snapshot": state.snapshot.to_string(),
@@ -971,6 +970,51 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         warnings,
         json,
     })
+}
+
+fn save_resume_checkout(
+    context: &Context,
+    engine: &Engine,
+    folder: &Path,
+    prior: &RefName,
+) -> Result<Option<RefName>> {
+    let found = config::discover(folder)?;
+    anyhow::ensure!(
+        found.root == folder && found.config.repo_id()? == engine.store().repo_id(),
+        "destination belongs to a different workspace"
+    );
+    let sessions = snapshots::capture_sessions_tree(
+        context,
+        engine.store(),
+        folder,
+        &found.config.agents,
+        None,
+        tidepack_store::WriteOptions::default().lock_timeout,
+    )?;
+    let checkout = Checkout {
+        path: folder.to_owned(),
+        ref_name: prior.clone(),
+        rules: found.config.scan_rules(),
+    };
+    match engine.save_checkout(
+        &checkout,
+        SnapOptions {
+            message: "auto: before resume".into(),
+            method: SnapMethod::Manual,
+            sessions,
+            allow_empty: false,
+        },
+    )? {
+        SnapOutcome::NoChanges { .. } => Ok(None),
+        SnapOutcome::Created {
+            side_ref: Some(side),
+            ..
+        } => Ok(Some(side.name)),
+        _ => Err(Hinted::conflict(
+            "destination changed while saving the checkout",
+            "run resume again",
+        )),
+    }
 }
 
 fn snapshot_workspace_name(snapshot: &Snapshot) -> String {

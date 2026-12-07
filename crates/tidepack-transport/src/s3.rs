@@ -1,16 +1,20 @@
 //! `S3Remote`: a bucket as untrusted storage, with no server process.
-//! Packs and their `.idx` files are create-only, refs move by conditional
-//! writes, and a pack counts as present only when its `.idx` exists. The
-//! bucket layout is pinned in `docs/formats/s3-layout.md`.
+//! Layout 2 publishes immutable payloads through a conditional control
+//! record. Layout 1 retains its original per-ref and index objects.
+//! The bucket layout is pinned in `docs/formats/s3-layout.md`.
 //!
 //! There is no server here to enforce the ref rules, so they run in this
 //! process, which holds the repository keys on behalf of the client: the
 //! sealed records it opens are the client's own, and the bucket still only
 //! ever sees sealed bytes.
 
-use std::collections::HashMap;
+mod control;
+
+use control::{Change, Control, Token};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 use std::net::IpAddr;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -36,6 +40,7 @@ use crate::url::RemoteUrl;
 /// The config object's magic: `TPCF || version || repo id || sealed config`.
 const CONFIG_MAGIC: &[u8; 4] = b"TPCF";
 const CONFIG_VERSION: u8 = 1;
+const LEGACY_CONFIG_LIMIT: usize = 21 + tidepack_store::storage::MAX_SMALL_BLOB;
 /// Range reads merge runs whose gap is under this many bytes.
 pub(crate) const MERGE_GAP: u64 = 1024 * 1024;
 /// A merged run is never longer than this.
@@ -145,19 +150,18 @@ fn lease_key(prefix: &str, id: &str) -> String {
     join_key(prefix, &format!("leases/{}.json", id))
 }
 
-/// A gc tombstone for one pack: written by the sweep's first pass,
-/// removed with the pack by a later one. A push that finds a tombstone
-/// for a pack treats the pack as absent (see `has_packs`), so the
-/// listing-to-delete window cannot be turned into a dangling
-/// reference: any push that might have counted the pack present
-/// re-checks tombstones before committing.
+/// A tombstone left by layout 1. A new pusher must continue treating
+/// the pack as unavailable on that layout.
 fn tombstone_key(prefix: &str, pack: &PackId) -> String {
     join_key(prefix, &format!("gc/tombstones/{pack}.json"))
 }
 
 fn parse_config(bytes: &[u8]) -> Result<(RepoId, Vec<u8>)> {
     let bad = || SyncError::corrupt("the bucket's config object is bad");
-    if bytes.len() < 4 + 1 + 16 || &bytes[..4] != CONFIG_MAGIC || bytes[4] != CONFIG_VERSION {
+    if !(21..=LEGACY_CONFIG_LIMIT).contains(&bytes.len())
+        || &bytes[..4] != CONFIG_MAGIC
+        || bytes[4] != CONFIG_VERSION
+    {
         return Err(bad());
     }
     let mut repo = [0u8; 16];
@@ -165,8 +169,74 @@ fn parse_config(bytes: &[u8]) -> Result<(RepoId, Vec<u8>)> {
     Ok((RepoId::from_bytes(repo), bytes[21..].to_vec()))
 }
 
+// Check the actual GET stream before extending our buffer. A preceding HEAD
+// may describe a different object by the time the body arrives.
+async fn read_bounded(
+    store: &dyn ObjectStore,
+    path: &ObjPath,
+    range: Option<Range<u64>>,
+    max_size: u64,
+) -> Result<Option<(Vec<u8>, ObjectMeta)>> {
+    let options = GetOptions::new().with_range(range.clone());
+    let result = match store.get_opts(path, options).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(store_failed(&error)),
+    };
+    let expected = range.unwrap_or(0..result.meta.size);
+    if result.meta.size > max_size
+        || result.range != expected
+        || expected.end > result.meta.size
+        || expected.start > expected.end
+    {
+        return Err(corrupt(
+            "S3 response exceeds its limit or has the wrong range",
+        ));
+    }
+    let length = usize::try_from(expected.end - expected.start)
+        .map_err(|_| corrupt("S3 response length is too large"))?;
+    let meta = result.meta.clone();
+    let mut stream = result.into_stream();
+    let mut body = Vec::with_capacity(length);
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| store_failed(&e))?;
+        if chunk.len() > length - body.len() {
+            return Err(corrupt("S3 response body exceeds the requested length"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if body.len() != length {
+        return Err(corrupt("S3 response body was truncated"));
+    }
+    Ok(Some((body, meta)))
+}
+
+async fn pack_range(store: &dyn ObjectStore, path: &ObjPath, range: Range<u64>) -> Result<Vec<u8>> {
+    read_bounded(store, path, Some(range), MAX_PACK_LEN)
+        .await?
+        .map(|(bytes, _)| bytes)
+        .ok_or_else(|| not_found("a pack"))
+}
+
 fn last_modified_ms(meta: &ObjectMeta) -> u64 {
     u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyLease {
+    holder: String,
+    ttl_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    valid_before_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    Missing(Option<Token>),
+    Legacy,
+    Managed(Token),
 }
 
 /// One S3-compatible bucket and prefix, as a remote.
@@ -174,8 +244,10 @@ pub struct S3Remote {
     store: Arc<dyn ObjectStore>,
     prefix: String,
     crypto: Option<Arc<RepoCrypto>>,
-    session: Mutex<Option<RepoId>>,
-    pack_cache: Mutex<HashMap<PackId, PackInfo>>,
+    session: Mutex<Option<(RepoId, Layout)>>,
+    acquired: Mutex<BTreeSet<String>>,
+    ordered_index: bool,
+    pack_cursor: Mutex<Option<control::PackCursor>>,
 }
 
 impl std::fmt::Debug for S3Remote {
@@ -198,7 +270,9 @@ impl S3Remote {
             prefix: prefix.into().trim_end_matches('/').to_owned(),
             crypto,
             session: Mutex::new(None),
-            pack_cache: Mutex::new(HashMap::new()),
+            acquired: Mutex::new(BTreeSet::new()),
+            ordered_index: false,
+            pack_cursor: Mutex::new(None),
         }
     }
 
@@ -223,7 +297,11 @@ impl S3Remote {
                 .build()
                 .map_err(|_| SyncError::BadUrl("the bucket settings are not usable".to_owned()))?,
         );
-        Ok(Self::from_store(store, prefix.clone(), crypto))
+        let mut remote = Self::from_store(store, prefix.clone(), crypto);
+        // S3 general-purpose buckets return lexical key order and support
+        // StartAfter. Directory buckets use an unordered listing.
+        remote.ordered_index = !bucket.ends_with("--x-s3");
+        Ok(remote)
     }
 
     /// The object store under this remote.
@@ -241,20 +319,53 @@ impl S3Remote {
     /// (a `resume --from s3://…` on a fresh machine) learns which
     /// repository the bucket holds, before any hello.
     pub async fn repo_id_at_prefix(&self) -> Result<Option<RepoId>> {
-        match self
-            .get_object_capped(
-                &config_key(&self.prefix),
-                tidepack_store::storage::MAX_SMALL_BLOB as u64,
-            )
-            .await?
-        {
+        match self.config_object().await? {
+            Some((bytes, meta)) if bytes.starts_with(control::MAGIC) => {
+                Control::decode(&bytes, &meta)?
+                    .repo
+                    .map(|r| parse_repo_id(&r.id))
+                    .transpose()
+            }
             Some((bytes, _)) => Ok(Some(parse_config(&bytes)?.0)),
             None => Ok(None),
         }
     }
 
-    fn said_hello(&self) -> Result<RepoId> {
+    /// Preflight a new rekey destination, including partial uploads without config.
+    pub async fn require_empty_destination(&self) -> Result<()> {
+        let prefix = ObjPath::from(self.prefix.as_str());
+        let mut objects = self.store.list(Some(&prefix));
+        if objects
+            .next()
+            .await
+            .transpose()
+            .map_err(|e| store_failed(&e))?
+            .is_some()
+        {
+            return Err(corrupt("rekey destination is not empty"));
+        }
+        Ok(())
+    }
+
+    async fn config_object(&self) -> Result<Option<(Vec<u8>, ObjectMeta)>> {
+        self.get_object_capped(&config_key(&self.prefix), control::LIMIT)
+            .await
+    }
+
+    fn session(&self) -> Result<(RepoId, Layout)> {
         lock(&self.session).ok_or_else(|| SyncError::corrupt("say hello to the bucket first"))
+    }
+
+    fn said_hello(&self) -> Result<RepoId> {
+        self.session().map(|(id, _)| id)
+    }
+
+    fn managed(&self) -> Result<Option<Token>> {
+        match self.session()?.1 {
+            Layout::Missing(_) => Err(SyncError::NoRemoteRepo),
+            Layout::Legacy => Ok(None),
+            Layout::Managed(id) => Ok(Some(id)),
+        }
     }
 
     fn keys(&self) -> Result<&Arc<RepoCrypto>> {
@@ -266,41 +377,12 @@ impl S3Remote {
         })
     }
 
-    async fn get_object(&self, key: &str) -> Result<Option<(Vec<u8>, ObjectMeta)>> {
-        let path = ObjPath::from(key);
-        match self.store.get(&path).await {
-            Ok(result) => {
-                let meta = result.meta.clone();
-                let bytes = result
-                    .bytes()
-                    .await
-                    .map_err(|error| store_failed(&error))?
-                    .to_vec();
-                Ok(Some((bytes, meta)))
-            }
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(error) => Err(store_failed(&error)),
-        }
-    }
-
-    /// `get_object` with the size checked from HEAD before any bytes
-    /// are loaded: a hostile or corrupted bucket must not be able to
-    /// force an unbounded allocation. `max` is in bytes.
     async fn get_object_capped(
         &self,
         key: &str,
         max: u64,
     ) -> Result<Option<(Vec<u8>, ObjectMeta)>> {
-        let Some(meta) = self.head_object(key).await? else {
-            return Ok(None);
-        };
-        if meta.size > max {
-            return Err(SyncError::corrupt(format!(
-                "object {key} is {} bytes, over the {max} byte limit",
-                meta.size
-            )));
-        }
-        self.get_object(key).await
+        read_bounded(self.store.as_ref(), &ObjPath::from(key), None, max).await
     }
 
     async fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
@@ -369,48 +451,41 @@ impl S3Remote {
         Ok(out)
     }
 
-    /// What the server's clock says now, by writing and reading a probe
-    /// lease object. Falls back to `fallback_ms` when the probe fails, which
-    /// keeps a lease looking live longer (the safe direction).
-    /// Start times of the upload leases active at `probe_now`
-    /// (server clock): a lease object's last-modified time is its
-    /// creation time.
-    async fn active_lease_starts(&self, probe_now: u64) -> Result<Vec<u64>> {
-        let mut starts = Vec::new();
-        let mut expired: Vec<String> = Vec::new();
-        for meta in self.list_prefix("leases/").await? {
-            let name = meta.location.filename().unwrap_or_default();
-            if !name.ends_with(".json") || name.starts_with(".probe-") {
-                continue;
-            }
-            let created = last_modified_ms(&meta);
-            let ttl_ms = match self
-                .get_object_capped(
-                    meta.location.as_ref(),
-                    tidepack_store::storage::MAX_SMALL_BLOB as u64,
-                )
-                .await?
-            {
-                Some((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
-                    .and_then(|value| value.get("ttl_ms").and_then(|v| v.as_u64()))
-                    .unwrap_or(0),
-                None => 0,
-            };
-            if created.saturating_add(ttl_ms) > probe_now {
-                starts.push(created);
-            } else if let Some(id) = name.strip_suffix(".json") {
-                // Expired leases of crashed pushes are otherwise never
-                // cleaned up, and every sweep re-reads every lease
-                // object. Delete best-effort; a failure only leaves
-                // the object for the next sweep.
-                expired.push(id.to_owned());
-            }
+    async fn write_legacy_lease(
+        &self,
+        id: String,
+        body: LegacyLease,
+        mode: PutMode,
+    ) -> Result<Lease> {
+        let path = ObjPath::from(lease_key(&self.prefix, &id));
+        let payload = serde_json::to_vec(&body).map_err(|_| corrupt("cannot encode S3 lease"))?;
+        let written = self
+            .store
+            .put_opts(&path, payload.into(), mode.into())
+            .await
+            .map_err(lease_failed)?;
+        if written.e_tag.is_none() && written.version.is_none() {
+            return Err(corrupt("S3 lease write has no version"));
         }
-        for id in expired {
-            let _ = self.delete_object(&lease_key(&self.prefix, &id)).await;
+        let options = GetOptions::new()
+            .with_head(true)
+            .with_if_match(written.e_tag)
+            .with_version(written.version);
+        let at = last_modified_ms(
+            &self
+                .store
+                .get_opts(&path, options)
+                .await
+                .map_err(lease_failed)?
+                .meta,
+        );
+        if body.valid_before_ms.is_some_and(|deadline| at >= deadline) {
+            return Err(SyncError::LeaseLost);
         }
-        Ok(starts)
+        Ok(Lease {
+            id,
+            expires_ms: at.saturating_add(body.ttl_ms),
+        })
     }
 
     async fn server_now_ms(&self, fallback_ms: u64) -> u64 {
@@ -442,6 +517,16 @@ impl S3Remote {
         else {
             return Ok(None);
         };
+        let (row, state) = self.open_row(*hidden, bytes, last_modified_ms(&meta))?;
+        Ok(Some((row, state, meta)))
+    }
+
+    fn open_row(
+        &self,
+        hidden: HiddenRef,
+        bytes: Vec<u8>,
+        at: u64,
+    ) -> Result<(RemoteRef, RefState)> {
         if bytes.len() > tidepack_store::storage::MAX_SMALL_BLOB {
             return Err(SyncError::corrupt("a ref object in the bucket is too long"));
         }
@@ -457,32 +542,91 @@ impl S3Remote {
         let lease_expires_ms = state
             .owner
             .as_ref()
-            .map(|_| last_modified_ms(&meta).saturating_add(state.lease_ms));
+            .map(|_| at.saturating_add(state.lease_ms));
         let row = RemoteRef {
-            hidden: *hidden,
+            hidden,
             version: state.version,
             fence: state.fence,
             owner: state.owner.clone(),
             lease_expires_ms,
             sealed: bytes,
         };
-        Ok(Some((row, state, meta)))
+        Ok((row, state))
+    }
+
+    fn cas_decision(
+        &self,
+        request: &CasRequest,
+        current: Option<(&RemoteRef, &RefState)>,
+        now: u64,
+    ) -> Result<CasOutcome> {
+        let conflict = || {
+            Ok(CasOutcome::Conflict {
+                current: current.map(|(r, _)| r.clone()),
+            })
+        };
+        // The rules, in the same order the storage side applies them. The
+        // conditional write below is what makes checking them here safe:
+        // the write lands only if nobody changed the ref since the read.
+        let cur_version = current.map(|(_, state)| state.version);
+        if cur_version != request.expect_version {
+            return conflict();
+        }
+        if let Some((row, state)) = current
+            && request.fence < state.fence
+        {
+            return Ok(CasOutcome::Fenced {
+                current: row.clone(),
+            });
+        }
+        let version = cur_version.map_or(1, |v| v + 1);
+        let cur_fence = current.map_or(0, |(_, s)| s.fence);
+        let cur_owner = current.and_then(|(_, s)| s.owner.clone());
+        let (fence, owner) = match request.owner_change {
+            None => (cur_fence, cur_owner.clone()),
+            Some(OwnerChange::Release) => (cur_fence + 1, None),
+            Some(OwnerChange::Claim { .. }) => (cur_fence + 1, Some(request.machine.clone())),
+            Some(OwnerChange::Renew { .. }) => {
+                if cur_owner.as_deref() != Some(request.machine.as_str()) {
+                    return conflict();
+                }
+                (cur_fence, cur_owner.clone())
+            }
+        };
+        if matches!(request.owner_change, Some(OwnerChange::Claim { .. }))
+            && let Some((row, state)) = current
+            && let Some(owner_id) = &state.owner
+            && owner_id != &request.machine
+            && !request.force
+        {
+            let expires = row.lease_expires_ms.unwrap_or(u64::MAX);
+            if expires > now {
+                return conflict();
+            }
+        }
+        if fence != request.expect_new_fence {
+            return conflict();
+        }
+        // The sealed record must carry the numbers this write would store.
+        let sealed_state =
+            open_ref_record_body(self.keys()?, &request.hidden.0, &request.new_sealed)
+                .map_err(|_| corrupt("the sealed ref record does not open"))?;
+        if sealed_state.version != version
+            || sealed_state.fence != fence
+            || sealed_state.owner != owner
+        {
+            return conflict();
+        }
+        Ok(CasOutcome::Ok { version, fence })
     }
 
     async fn pack_info(&self, id: &PackId) -> Result<Option<PackInfo>> {
-        if let Some(info) = lock(&self.pack_cache).get(id) {
-            return Ok(Some(*info));
-        }
-        let key = pack_key(&self.prefix, id);
-        let Some(meta) = self.head_object(&key).await? else {
+        let path = ObjPath::from(pack_key(&self.prefix, id));
+        let Some((header, meta)) =
+            read_bounded(self.store.as_ref(), &path, Some(0..8), MAX_PACK_LEN).await?
+        else {
             return Ok(None);
         };
-        let path = ObjPath::from(key);
-        let header = self
-            .store
-            .get_range(&path, 0..8)
-            .await
-            .map_err(|error| store_failed(&error))?;
         if header.len() != 8 {
             return Err(SyncError::corrupt("a pack in the bucket is too short"));
         }
@@ -491,7 +635,6 @@ impl S3Remote {
             size: meta.size,
             is_tree: header[5] & 2 != 0,
         };
-        lock(&self.pack_cache).insert(*id, info);
         Ok(Some(info))
     }
 }
@@ -499,25 +642,35 @@ impl S3Remote {
 #[async_trait::async_trait]
 impl Remote for S3Remote {
     async fn hello(&self, repo_id: RepoId) -> Result<RemoteInfo> {
-        *lock(&self.session) = Some(repo_id);
-        let key = config_key(&self.prefix);
-        let exists = match self.head_object(&key).await? {
-            None => false,
-            Some(_) => {
-                let (bytes, _) = self
-                    .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
-                    .await?
-                    .ok_or_else(|| corrupt("the config object vanished"))?;
-                let (found, _) = parse_config(&bytes)?;
-                if found != repo_id {
-                    return Err(remote(
-                        ErrorCode::RepoMismatch,
-                        "the bucket holds a different repository under this prefix",
-                    ));
+        if !lock(&self.acquired).is_empty() {
+            return Err(remote(
+                ErrorCode::Busy,
+                "finish the upload lease before starting another S3 session",
+            ));
+        }
+        let (found, layout) = match self.config_object().await? {
+            None => (None, Layout::Missing(None)),
+            Some((bytes, meta)) if bytes.starts_with(control::MAGIC) => {
+                let control = Control::decode(&bytes, &meta)?;
+                match control.repo {
+                    Some(repo) => (
+                        Some(parse_repo_id(&repo.id)?),
+                        Layout::Managed(repo.incarnation),
+                    ),
+                    None => (None, Layout::Missing(Some(control.revision))),
                 }
-                true
             }
+            Some((bytes, _)) => (Some(parse_config(&bytes)?.0), Layout::Legacy),
         };
+        if found.is_some_and(|id| id != repo_id) {
+            return Err(remote(
+                ErrorCode::RepoMismatch,
+                "the bucket holds a different repository under this prefix",
+            ));
+        }
+        let exists = found.is_some();
+        *lock(&self.pack_cursor) = None;
+        *lock(&self.session) = Some((repo_id, layout));
         Ok(RemoteInfo {
             protocol: PROTOCOL,
             tool_version: tidepack_store::tool_version(),
@@ -553,33 +706,41 @@ impl Remote for S3Remote {
                 .check()
                 .map_err(|error| corrupt(error.to_string()))?;
         }
-        let mut config = Vec::with_capacity(21 + sealed_config.len());
-        config.extend_from_slice(CONFIG_MAGIC);
-        config.push(CONFIG_VERSION);
-        config.extend_from_slice(repo_id.as_bytes());
-        config.extend_from_slice(&sealed_config);
-        if !self.put_create(&config_key(&self.prefix), &config).await? {
-            return Err(corrupt("the bucket already holds a repository here"));
-        }
-        for key_file in &key_files {
-            let key = join_key(&self.prefix, &format!("keys/{}", key_file.name));
-            self.put_create(&key, &key_file.bytes).await?;
-        }
-        Ok(())
+        self.init_v2(repo_id, sealed_config, key_files).await
     }
 
     async fn sealed_config(&self) -> Result<Vec<u8>> {
-        self.said_hello()?;
+        if let Some(gen_id) = self.managed()? {
+            let sealed = self.read_repo(gen_id).await?.sealed;
+            if sealed.len() > tidepack_store::storage::MAX_SMALL_BLOB {
+                return Err(corrupt("sealed S3 config exceeds 64 KiB"));
+            }
+            return Ok(sealed);
+        }
+
         let key = config_key(&self.prefix);
         let (bytes, _) = self
-            .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
+            .get_object_capped(&key, LEGACY_CONFIG_LIMIT as u64)
             .await?
             .ok_or_else(|| not_found("the repository config"))?;
         Ok(parse_config(&bytes)?.1)
     }
 
     async fn key_files(&self) -> Result<Vec<KeyFile>> {
-        self.said_hello()?;
+        if let Some(gen_id) = self.managed()? {
+            return self
+                .read_repo(gen_id)
+                .await?
+                .keys
+                .into_iter()
+                .map(|(name, bytes)| {
+                    let file = KeyFile { name, bytes };
+                    file.check()?;
+                    Ok(file)
+                })
+                .collect();
+        }
+
         let mut files = Vec::new();
         for meta in self.list_prefix("keys/").await? {
             let name = meta.location.filename().unwrap_or_default().to_owned();
@@ -604,46 +765,95 @@ impl Remote for S3Remote {
         key_file
             .check()
             .map_err(|error| corrupt(error.to_string()))?;
+        if let Some(gen_id) = self.managed()? {
+            return self
+                .edit(gen_id, Change::Write, |r, _| {
+                    r.keys
+                        .entry(key_file.name.clone())
+                        .or_insert_with(|| key_file.bytes.clone());
+                    Ok(())
+                })
+                .await;
+        }
         let key = join_key(&self.prefix, &format!("keys/{}", key_file.name));
         self.put_create(&key, &key_file.bytes).await?;
         Ok(())
     }
 
     async fn list_packs(&self, after: Option<PackId>) -> Result<PackPage> {
-        self.said_hello()?;
-        let mut ids: Vec<PackId> = Vec::new();
-        for meta in self.list_prefix("index/").await? {
-            let name = meta.location.filename().unwrap_or_default();
-            let Some(hex) = name.strip_suffix(".idx") else {
+        if let Some(generation) = self.managed()? {
+            return self.managed_page(generation, after).await;
+        }
+        let prefix = ObjPath::from(join_key(&self.prefix, "index"));
+        let mut listing = match after {
+            Some(id) => self
+                .store
+                .list_with_offset(Some(&prefix), &ObjPath::from(idx_key(&self.prefix, &id))),
+            None => self.store.list(Some(&prefix)),
+        };
+        let mut page = BTreeMap::new();
+        while let Some(item) = listing.next().await {
+            let meta = item.map_err(|e| store_failed(&e))?;
+            let Some(id) = meta
+                .location
+                .filename()
+                .and_then(|n| n.strip_suffix(".idx"))
+                .and_then(|s| s.parse::<PackId>().ok())
+            else {
                 continue;
             };
-            if let Ok(id) = PackId::from_str(hex) {
-                ids.push(id);
+            if meta.location.as_ref() != idx_key(&self.prefix, &id)
+                || after.is_some_and(|a| id <= a)
+            {
+                continue;
+            }
+            if page.len() > LIST_PAGE
+                && page
+                    .last_key_value()
+                    .is_some_and(|(largest, _)| id >= *largest)
+            {
+                continue;
+            }
+            if let Some(info) = self.pack_info(&id).await? {
+                page.insert(id, info);
+                if page.len() > LIST_PAGE {
+                    if self.ordered_index {
+                        break;
+                    }
+                    if page.len() > LIST_PAGE + 1 {
+                        page.pop_last();
+                    }
+                }
             }
         }
-        ids.sort();
-        ids.dedup();
-        let after_bytes = after.map(|id| id.0);
-        let mut page_ids: Vec<PackId> = ids
-            .into_iter()
-            .filter(|id| after_bytes.is_none_or(|after| id.0 > after))
-            .take(LIST_PAGE + 1)
-            .collect();
-        let more = page_ids.len() > LIST_PAGE;
-        page_ids.truncate(LIST_PAGE);
-        let mut packs = Vec::with_capacity(page_ids.len());
-        for id in &page_ids {
-            if let Some(info) = self.pack_info(id).await? {
-                packs.push(info);
-            }
+        let more = page.len() > LIST_PAGE;
+        if more {
+            page.pop_last();
         }
-        Ok(PackPage { packs, more })
+        Ok(PackPage {
+            packs: page.into_values().collect(),
+            more,
+        })
     }
 
     async fn has_packs(&self, ids: &[PackId]) -> Result<Vec<bool>> {
         self.said_hello()?;
         if ids.len() > MAX_IDS {
             return Err(remote(ErrorCode::Limit, "too many pack ids in one request"));
+        }
+        if let Some(gen_id) = self.managed()? {
+            let repo = self.read_repo(gen_id).await?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                let present = match repo.packs.get(&id.to_string()) {
+                    Some(pack) if pack.tombstone.is_none() => {
+                        self.pack_present(gen_id, pack).await?
+                    }
+                    _ => false,
+                };
+                out.push(present);
+            }
+            return Ok(out);
         }
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -676,6 +886,18 @@ impl Remote for S3Remote {
         }
         let shape = check_pack_structure(&mut Cursor::new(&bytes), bytes.len() as u64)
             .map_err(|error| remote(ErrorCode::CorruptUpload, error.to_string()))?;
+        if let Some(gen_id) = self.managed()? {
+            return self
+                .put_managed_pack(
+                    gen_id,
+                    pack_id,
+                    bytes,
+                    shape.is_tree_pack,
+                    shape.footer_offset,
+                    shape.footer_len.into(),
+                )
+                .await;
+        }
         let pkey = pack_key(&self.prefix, &pack_id);
         if !self.put_create(&pkey, &bytes).await? {
             let meta = self
@@ -711,14 +933,6 @@ impl Remote for S3Remote {
                 ));
             }
         }
-        lock(&self.pack_cache).insert(
-            pack_id,
-            PackInfo {
-                id: pack_id,
-                size: bytes.len() as u64,
-                is_tree: shape.is_tree_pack,
-            },
-        );
         Ok(())
     }
 
@@ -727,13 +941,52 @@ impl Remote for S3Remote {
         if ids.len() > MAX_IDS {
             return Err(remote(ErrorCode::Limit, "too many pack ids in one request"));
         }
+        let mut remaining = crate::frame::MAX_BODY;
+        let over_limit = || {
+            remote(
+                ErrorCode::Limit,
+                "those footers are over 64 MiB; ask for fewer",
+            )
+        };
+        if let Some(gen_id) = self.managed()? {
+            let repo = self.read_repo(gen_id).await?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                let pack = repo.pack(id)?;
+                if pack.footer_len > 16 * 1024 * 1024
+                    || pack
+                        .footer_offset
+                        .checked_add(pack.footer_len)
+                        .is_none_or(|end| end > pack.size)
+                {
+                    return Err(corrupt("invalid footer extent in S3 directory"));
+                }
+                remaining = remaining
+                    .checked_sub(36 + 8 + pack.footer_len)
+                    .ok_or_else(over_limit)?;
+                let path = ObjPath::from(self.data_key(gen_id, pack.location));
+                let mut bytes = pack_range(self.store.as_ref(), &path, 0..8).await?;
+                bytes.extend(
+                    pack_range(
+                        self.store.as_ref(),
+                        &path,
+                        pack.footer_offset..pack.footer_offset + pack.footer_len,
+                    )
+                    .await?,
+                );
+                out.push((*id, bytes));
+            }
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
+            remaining = remaining.checked_sub(36).ok_or_else(over_limit)?;
             let key = idx_key(&self.prefix, id);
             let (bytes, _) = self
-                .get_object_capped(&key, 16 * 1024 * 1024 + 8)
+                .get_object_capped(&key, remaining.min(16 * 1024 * 1024 + 8))
                 .await?
                 .ok_or_else(|| not_found("a pack index"))?;
+            remaining -= bytes.len() as u64;
             out.push((*id, bytes));
         }
         Ok(out)
@@ -751,7 +1004,10 @@ impl Remote for S3Remote {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let key = pack_key(&self.prefix, &pack);
+        let key = match self.managed()? {
+            Some(id) => self.data_key(id, self.read_repo(id).await?.pack(&pack)?.location),
+            None => pack_key(&self.prefix, &pack),
+        };
         let meta = self
             .head_object(&key)
             .await?
@@ -774,7 +1030,7 @@ impl Remote for S3Remote {
                     ));
                 }
                 let (bytes, _) = self
-                    .get_object(&key)
+                    .get_object_capped(&key, MAX_PACK_LEN)
                     .await?
                     .ok_or_else(|| not_found("a pack"))?;
                 if bytes.len() as u64 != meta.size {
@@ -797,17 +1053,7 @@ impl Remote for S3Remote {
                         let index = chunk_at * 8 + run_at;
                         let (start, end) = (run.start, run.end);
                         tasks.spawn(async move {
-                            let bytes = match store
-                                .get_opts(&path, GetOptions::default().with_range(Some(start..end)))
-                                .await
-                            {
-                                Ok(result) => result
-                                    .bytes()
-                                    .await
-                                    .map(|bytes| bytes.to_vec())
-                                    .map_err(|error| store_failed(&error)),
-                                Err(error) => Err(store_failed(&error)),
-                            };
+                            let bytes = pack_range(store.as_ref(), &path, start..end).await;
                             (index, bytes)
                         });
                     }
@@ -841,12 +1087,24 @@ impl Remote for S3Remote {
     }
 
     async fn read_ref(&self, hidden: &HiddenRef) -> Result<Option<RemoteRef>> {
-        self.said_hello()?;
+        if let Some(gen_id) = self.managed()? {
+            return self
+                .read_repo(gen_id)
+                .await?
+                .refs
+                .remove(&hidden.to_string())
+                .map(|r| self.open_row(*hidden, r.sealed, r.at).map(|(row, _)| row))
+                .transpose();
+        }
+
         Ok(self.read_ref_object(hidden).await?.map(|(row, _, _)| row))
     }
 
     async fn list_refs(&self) -> Result<Vec<RemoteRef>> {
-        self.said_hello()?;
+        if let Some(gen_id) = self.managed()? {
+            return self.open_managed_refs(&self.read_repo(gen_id).await?);
+        }
+
         let mut rows = Vec::new();
         for meta in self.list_prefix("refs/").await? {
             let name = meta.location.filename().unwrap_or_default();
@@ -883,65 +1141,20 @@ impl Remote for S3Remote {
                 "an ownership lease lasts 1 ms to 90 days",
             ));
         }
+        if let Some(gen_id) = self.managed()? {
+            return self.managed_cas(gen_id, &request).await;
+        }
         let key = ref_key(&self.prefix, &request.hidden);
         let current = self.read_ref_object(&request.hidden).await?;
-        let conflict = |current: &Option<(RemoteRef, RefState, ObjectMeta)>| {
-            Ok(CasOutcome::Conflict {
-                current: current.as_ref().map(|(row, _, _)| row.clone()),
-            })
+        let now = if matches!(request.owner_change, Some(OwnerChange::Claim { .. })) {
+            self.server_now_ms(0).await
+        } else {
+            0
         };
-        // The rules, in the same order the storage side applies them. The
-        // conditional write below is what makes checking them here safe:
-        // the write lands only if nobody changed the ref since the read.
-        let cur_version = current.as_ref().map(|(_, state, _)| state.version);
-        if cur_version != request.expect_version {
-            return conflict(&current);
-        }
-        if let Some((row, state, _)) = &current
-            && request.fence < state.fence
-        {
-            return Ok(CasOutcome::Fenced {
-                current: row.clone(),
-            });
-        }
-        let version = cur_version.map_or(1, |v| v + 1);
-        let cur_fence = current.as_ref().map_or(0, |(_, s, _)| s.fence);
-        let cur_owner = current.as_ref().and_then(|(_, s, _)| s.owner.clone());
-        let (fence, owner) = match request.owner_change {
-            None => (cur_fence, cur_owner.clone()),
-            Some(OwnerChange::Release) => (cur_fence + 1, None),
-            Some(OwnerChange::Claim { .. }) => (cur_fence + 1, Some(request.machine.clone())),
-            Some(OwnerChange::Renew { .. }) => {
-                if cur_owner.as_deref() != Some(request.machine.as_str()) {
-                    return conflict(&current);
-                }
-                (cur_fence, cur_owner.clone())
-            }
-        };
-        if matches!(request.owner_change, Some(OwnerChange::Claim { .. }))
-            && let Some((_, state, meta)) = &current
-            && let Some(owner_id) = &state.owner
-            && owner_id != &request.machine
-            && !request.force
-        {
-            let expires = last_modified_ms(meta).saturating_add(state.lease_ms);
-            let now = self.server_now_ms(last_modified_ms(meta)).await;
-            if expires > now {
-                return conflict(&current);
-            }
-        }
-        if fence != request.expect_new_fence {
-            return conflict(&current);
-        }
-        // The sealed record must carry the numbers this write would store.
-        let sealed_state =
-            open_ref_record_body(self.keys()?, &request.hidden.0, &request.new_sealed)
-                .map_err(|_| corrupt("the sealed ref record does not open"))?;
-        if sealed_state.version != version
-            || sealed_state.fence != fence
-            || sealed_state.owner != owner
-        {
-            return conflict(&current);
+        let decision =
+            self.cas_decision(&request, current.as_ref().map(|(r, s, _)| (r, s)), now)?;
+        if !matches!(decision, CasOutcome::Ok { .. }) {
+            return Ok(decision);
         }
         let path = ObjPath::from(key.as_str());
         let payload = PutPayload::from(request.new_sealed.clone());
@@ -966,12 +1179,14 @@ impl Remote for S3Remote {
             }
         };
         match written {
-            Ok(_) => Ok(CasOutcome::Ok { version, fence }),
+            Ok(_) => Ok(decision),
             Err(object_store::Error::AlreadyExists { .. })
             | Err(object_store::Error::Precondition { .. }) => {
                 // Someone else wrote in between; report their ref.
                 let now = self.read_ref_object(&request.hidden).await?;
-                conflict(&now)
+                Ok(CasOutcome::Conflict {
+                    current: now.map(|(r, _, _)| r),
+                })
             }
             Err(error) => Err(store_failed(&error)),
         }
@@ -981,60 +1196,107 @@ impl Remote for S3Remote {
         self.said_hello()?;
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         lease_ttl_check(ttl_ms)?;
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|error| corrupt(format!("no randomness: {error}")))?;
-        let id = hex::encode(random);
-        let holder = hex::encode(random);
-        let body = format!("{{\"holder\":\"{holder}\",\"ttl_ms\":{ttl_ms}}}");
-        let key = lease_key(&self.prefix, &id);
-        let meta = self.put_overwrite(&key, body.as_bytes()).await?;
-        Ok(Lease {
-            id,
-            expires_ms: last_modified_ms(&meta).saturating_add(ttl_ms),
-        })
+        if let Some(gen_id) = self.managed()? {
+            let lease = self.managed_lease(gen_id, None, ttl_ms).await?;
+            lock(&self.acquired).insert(lease.id.clone());
+            return Ok(lease);
+        }
+        let id = hex::encode(control::token()?);
+        let body = LegacyLease {
+            holder: id.clone(),
+            ttl_ms,
+            valid_before_ms: None,
+            revision: None,
+        };
+        self.write_legacy_lease(id, body, PutMode::Create).await
     }
 
     async fn renew_lease(&self, lease: &Lease, ttl: Duration) -> Result<Lease> {
         self.said_hello()?;
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         lease_ttl_check(ttl_ms)?;
+        if let Some(gen_id) = self.managed()? {
+            return self.managed_lease(gen_id, Some(lease), ttl_ms).await;
+        }
         let key = lease_key(&self.prefix, &lease.id);
-        let holder = match self
+        let (bytes, meta) = self
             .get_object_capped(&key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
             .await?
+            .ok_or(SyncError::LeaseLost)?;
+        let record: LegacyLease =
+            serde_json::from_slice(&bytes).map_err(|_| corrupt("invalid S3 lease record"))?;
+        lease_ttl_check(record.ttl_ms)?;
+        let at = last_modified_ms(&meta);
+        let deadline = at.saturating_add(record.ttl_ms);
+        let now = self.server_now_ms(0).await;
+        if now == 0
+            || now >= deadline
+            || record
+                .valid_before_ms
+                .is_some_and(|previous| at >= previous)
         {
-            Some((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("holder")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| lease.id.clone()),
-            None => {
-                return Err(remote(
-                    ErrorCode::NotFound,
-                    format!("upload lease {} is gone", lease.id),
-                ));
-            }
+            return Err(SyncError::LeaseLost);
+        }
+        let updated = LegacyLease {
+            holder: record.holder,
+            ttl_ms,
+            valid_before_ms: Some(deadline),
+            revision: Some(hex::encode(control::token()?)),
         };
-        let body = format!("{{\"holder\":\"{holder}\",\"ttl_ms\":{ttl_ms}}}");
-        let meta = self.put_overwrite(&key, body.as_bytes()).await?;
-        Ok(Lease {
-            id: lease.id.clone(),
-            expires_ms: last_modified_ms(&meta).saturating_add(ttl_ms),
-        })
+        self.write_legacy_lease(
+            lease.id.clone(),
+            updated,
+            PutMode::Update(control::update_version(&meta)?),
+        )
+        .await
     }
 
     async fn release_lease(&self, lease: Lease) -> Result<()> {
-        self.said_hello()?;
+        if let Some(gen_id) = self.managed()? {
+            let result = self.managed_release(gen_id, &lease).await;
+            lock(&self.acquired).remove(&lease.id);
+            return result;
+        }
+
         self.delete_object(&lease_key(&self.prefix, &lease.id))
             .await
     }
 
+    async fn cleanup_ready(&self) -> Result<()> {
+        self.managed()?.ok_or_else(legacy_cleanup)?;
+        Ok(())
+    }
+
+    async fn teardown_inventory(&self) -> Result<BTreeMap<PackId, PackInfo>> {
+        let generation = self.managed()?.ok_or_else(legacy_cleanup)?;
+        let mut inventory = BTreeMap::new();
+        for (name, pack) in self.read_repo(generation).await?.packs {
+            let id = PackId::from_str(&name)?;
+            let size = self
+                .head_object(&self.data_key(generation, pack.location))
+                .await?
+                .map_or(0, |m| m.size);
+            inventory.insert(
+                id,
+                PackInfo {
+                    id,
+                    size,
+                    is_tree: pack.tree,
+                },
+            );
+        }
+        Ok(inventory)
+    }
+
+    async fn cleanup_refs(&self) -> Result<[u8; 32]> {
+        self.managed_refs_digest(self.managed()?.ok_or_else(legacy_cleanup)?)
+            .await
+    }
+
     async fn gc_marks(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
-        self.said_hello()?;
+        if let Some(generation) = self.managed()? {
+            return self.managed_marks(generation, pack_ids).await;
+        }
         let mut marks: HashMap<PackId, u64> = HashMap::new();
         for meta in self.list_prefix("gc/marks/").await? {
             let Some((bytes, _)) = self
@@ -1059,165 +1321,62 @@ impl Remote for S3Remote {
             .collect())
     }
 
-    async fn gc_mark(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
-        self.said_hello()?;
-        if pack_ids.len() > MAX_IDS {
+    async fn gc_mark(&self, ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        if ids.len() > MAX_IDS {
             return Err(remote(ErrorCode::Limit, "too many pack ids in one request"));
         }
-        // Only packs present (index exists) are marked, in one marks
-        // object whose last-modified time is their mark time.
-        let mut present: Vec<PackId> = Vec::new();
-        for pack in pack_ids {
-            if self
-                .head_object(&idx_key(&self.prefix, pack))
-                .await?
-                .is_some()
-            {
-                present.push(*pack);
-            }
-        }
-        if present.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|error| corrupt(format!("no randomness: {error}")))?;
-        let run_id = hex::encode(random);
-        let body: Vec<String> = present.iter().map(|pack| pack.to_string()).collect();
-        let text = serde_json::to_string(&body).unwrap_or_default();
-        let key = join_key(&self.prefix, &format!("gc/marks/{run_id}.json"));
-        let meta = self.put_overwrite(&key, text.as_bytes()).await?;
-        let marked = last_modified_ms(&meta);
-        Ok(present.into_iter().map(|pack| (pack, marked)).collect())
+        self.managed_mark(self.managed()?.ok_or_else(legacy_cleanup)?, ids)
+            .await
     }
 
     async fn gc_sweep(
         &self,
-        pack_ids: &[PackId],
+        ids: &[PackId],
         grace_ms: u64,
-    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
-        self.said_hello()?;
-        if pack_ids.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        // Earliest mark per pack across every marks object.
-        let mut marks: HashMap<PackId, u64> = HashMap::new();
-        for meta in self.list_prefix("gc/marks/").await? {
-            let Some((bytes, _)) = self
-                .get_object_capped(meta.location.as_ref(), 16 * 1024 * 1024)
-                .await?
-            else {
-                continue;
-            };
-            if let Ok(list) = serde_json::from_slice::<Vec<String>>(&bytes) {
-                let at = last_modified_ms(&meta);
-                for text in list {
-                    if let Ok(pack) = PackId::from_str(&text) {
-                        let entry = marks.entry(pack).or_insert(at);
-                        *entry = (*entry).min(at);
-                    }
-                }
-            }
-        }
-        // Active leases by the server's clock: their objects'
-        // last-modified time is their creation time. A failed probe
-        // falls back to 0, which keeps every lease and every grace
-        // period closed (the safe direction).
-        let probe_now = self.server_now_ms(0).await;
-        let mut lease_starts = self.active_lease_starts(probe_now).await?;
-        let mut deleted: Vec<PackId> = Vec::new();
-        let mut kept: Vec<(PackId, String)> = Vec::new();
-        for pack in pack_ids {
-            if self
-                .head_object(&idx_key(&self.prefix, pack))
-                .await?
-                .is_none()
-            {
-                kept.push((*pack, "not found".to_owned()));
-                continue;
-            }
-            let Some(marked) = marks.get(pack).copied() else {
-                kept.push((*pack, "not marked".to_owned()));
-                continue;
-            };
-            if probe_now.saturating_sub(marked) < grace_ms {
-                kept.push((*pack, "grace".to_owned()));
-                continue;
-            }
-            if !lease_starts.is_empty() {
-                kept.push((*pack, "lease".to_owned()));
-                continue;
-            }
-            // S3 has no lock to make this atomic: re-list leases
-            // immediately before tombstoning, so a push that acquired a
-            // lease after the sweep began (and may have skipped
-            // uploading this pack as present) still blocks the sweep.
-            // The tombstone pass below covers pushes that started
-            // after this listing; the grace period covers a lease that
-            // is still not visible.
-            lease_starts = self.active_lease_starts(probe_now).await?;
-            if !lease_starts.is_empty() {
-                kept.push((*pack, "lease".to_owned()));
-                continue;
-            }
-            // Two-pass delete (S3 has no lock to atomically exclude a
-            // push): the first sweep only writes a tombstone. From
-            // that moment `has_packs` reports the pack absent, so a
-            // push that counted it present uploads its objects again
-            // instead of committing a reference to a dying pack. A
-            // later sweep deletes only once the tombstone has stood
-            // for the grace period, with leases rechecked above.
-            let tomb_key = tombstone_key(&self.prefix, pack);
-            match self
-                .get_object_capped(&tomb_key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
-                .await?
-            {
-                None => {
-                    let body = format!("{{\"at_ms\":{probe_now}}}");
-                    self.put_create(&tomb_key, body.as_bytes()).await?;
-                    kept.push((*pack, "tombstoned".to_owned()));
-                    continue;
-                }
-                Some((bytes, _)) => {
-                    let at_ms = serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .ok()
-                        .and_then(|value| value.get("at_ms").and_then(|v| v.as_u64()))
-                        .unwrap_or(0);
-                    if probe_now.saturating_sub(at_ms) < grace_ms {
-                        kept.push((*pack, "tombstoned".to_owned()));
-                        continue;
-                    }
-                }
-            }
-            // Index first: a pack without its index already counts as
-            // absent, so a crash here leaves only an orphan to clean.
-            self.delete_object(&idx_key(&self.prefix, pack)).await?;
-            self.delete_object(&pack_key(&self.prefix, pack)).await?;
-            self.delete_object(&tomb_key).await?;
-            lock(&self.pack_cache).remove(pack);
-            deleted.push(*pack);
-        }
-        Ok((deleted, kept))
+        expected_refs: &[u8; 32],
+    ) -> Result<tidepack_store::storage::GcSweepOutcome> {
+        self.managed_sweep(
+            self.managed()?.ok_or_else(legacy_cleanup)?,
+            ids,
+            grace_ms,
+            expected_refs,
+        )
+        .await
     }
 
-    async fn gc_delete_repo(&self) -> Result<()> {
-        self.said_hello()?;
-        let metas = if self.prefix.is_empty() {
-            let mut stream = self.store.list(None);
-            let mut out = Vec::new();
-            while let Some(item) = stream.next().await {
-                out.push(item.map_err(|error| store_failed(&error))?);
-            }
-            out
-        } else {
-            self.list_prefix("").await?
-        };
-        for meta in metas {
-            self.delete_object(meta.location.as_ref()).await?;
-        }
-        lock(&self.pack_cache).clear();
-        *lock(&self.session) = None;
-        Ok(())
+    async fn gc_delete_repo(
+        &self,
+        expected_packs: &[u8; 32],
+        grace_ms: u64,
+        expected_refs: &[u8; 32],
+    ) -> Result<tidepack_store::storage::GcSweepOutcome> {
+        self.managed_drop(
+            self.managed()?.ok_or_else(legacy_cleanup)?,
+            expected_packs,
+            grace_ms,
+            expected_refs,
+        )
+        .await
     }
+}
+
+fn parse_repo_id(value: &str) -> Result<RepoId> {
+    RepoId::from_str(value).map_err(|_| corrupt("invalid S3 repository id"))
+}
+
+fn lease_failed(e: object_store::Error) -> SyncError {
+    match e {
+        object_store::Error::AlreadyExists { .. }
+        | object_store::Error::NotFound { .. }
+        | object_store::Error::Precondition { .. } => SyncError::LeaseLost,
+        _ => store_failed(&e),
+    }
+}
+
+fn legacy_cleanup() -> SyncError {
+    corrupt(
+        "S3 layout 1 cannot fence legacy writers during cleanup; push to a fresh prefix with layout 2",
+    )
 }
 
 fn lease_ttl_check(ttl_ms: u64) -> Result<()> {
@@ -1379,6 +1538,14 @@ mod tests {
     async fn s3_lease_acquire_renew_release() {
         let remote = S3Remote::from_store(in_memory(), "p", None);
         remote.hello(RepoId::from_bytes([7; 16])).await.unwrap();
+        remote
+            .init_repo(
+                RepoId::from_bytes([7; 16]),
+                vec![1],
+                vec![KeyFile::from_bytes(vec![4; 12])],
+            )
+            .await
+            .unwrap();
         let lease = remote
             .acquire_upload_lease(Duration::from_secs(600))
             .await

@@ -6,6 +6,8 @@
 //! are copied, never edited in place, and an agent's own databases are
 //! never written.
 
+mod import;
+use import::import_into;
 pub mod claude;
 pub mod codex;
 mod rewrite;
@@ -206,6 +208,7 @@ impl Manifest {
             }
             for id in ids {
                 if id.is_empty()
+                    || id.starts_with('-')
                     || id.len() > 128
                     || !id
                         .chars()
@@ -322,25 +325,33 @@ pub(crate) fn detect(kind: AgentKind, home: &Path, program: &str) -> Option<Agen
 /// Read `root/relative` stably (the agent may still be appending),
 /// trimmed to the last complete line. `None` when the file vanished or
 /// kept changing through every attempt.
-pub(crate) fn read_session_file(root: &Path, relative: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_session_file(
+    home: &Path,
+    root: &Path,
+    relative: &[u8],
+) -> Result<Option<Vec<u8>>> {
     let path = root.join(os_str(relative));
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() => metadata,
-        Ok(_) => return Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(AgentsError::Io {
-                path: path.display().to_string(),
-                source: error,
-            });
-        }
+    let rel = path
+        .strip_prefix(home)
+        .map_err(|_| io_at(&path)(std::io::Error::other("session outside agent home")))?;
+    let source = tidepack_scan::beneath::parent(home, rel, false)
+        .and_then(|(dir, name)| tidepack_scan::beneath::regular(&dir, name));
+    let file = match source {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_at(&path)(e)),
     };
-    let walked = tidepack_scan::FileStat::from_metadata(&metadata);
-    let outcome = tidepack_scan::read_stable(root, relative, &walked, |file, _| {
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    })
+    let walked = tidepack_scan::FileStat::from_metadata(&file.metadata().map_err(io_at(&path))?);
+    let outcome = tidepack_scan::read_stable(
+        home,
+        rel.as_os_str().as_encoded_bytes(),
+        &walked,
+        |file, _| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok::<_, std::io::Error>(bytes)
+        },
+    )
     .map_err(|source| AgentsError::Io {
         path: path.display().to_string(),
         source,
@@ -374,139 +385,60 @@ pub(crate) fn rel_string(bytes: &[u8]) -> String {
 
 /// Every file under `root`, recursively, as sorted relative paths.
 /// Symlinks are not followed.
-pub(crate) fn walk_files(root: &Path) -> Result<Vec<Vec<u8>>> {
-    fn walk(dir: &Path, prefix: &[u8], out: &mut Vec<Vec<u8>>) -> Result<()> {
-        let entries = fs::read_dir(dir).map_err(|source| AgentsError::Io {
-            path: dir.display().to_string(),
-            source,
-        })?;
-        let mut found: Vec<_> =
-            entries
-                .collect::<Result<_, _>>()
-                .map_err(|source| AgentsError::Io {
-                    path: dir.display().to_string(),
-                    source,
-                })?;
-        found.sort_by_key(|entry| entry.file_name());
-        for entry in found {
-            let name = entry.file_name();
-            use std::os::unix::ffi::OsStrExt;
-            let name = name.as_os_str().as_bytes();
-            let rel = if prefix.is_empty() {
-                name.to_vec()
+pub(crate) fn child_names(home: &Path, dir: &Path) -> Result<Vec<(Vec<u8>, rustix::fs::FileType)>> {
+    use rustix::fs::{AtFlags, Dir, FileType, statat};
+    let rel = dir
+        .strip_prefix(home)
+        .map_err(|_| io_at(dir)(std::io::Error::other("directory outside agent home")))?;
+    let fd = match tidepack_scan::beneath::directory(home, rel, false) {
+        Ok(fd) => fd,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(io_at(dir)(e)),
+    };
+    let mut children = Vec::new();
+    for item in Dir::read_from(&fd).map_err(|e| io_at(dir)(e.into()))? {
+        let item = item.map_err(|e| io_at(dir)(e.into()))?;
+        let name = item.file_name().to_bytes();
+        if matches!(name, b"." | b"..") || tidepack_scan::rules::session_recovery_name(name) {
+            continue;
+        }
+        let stat = match statat(&fd, item.file_name(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(io_at(dir)(e.into())),
+        };
+        children.push((name.to_vec(), FileType::from_raw_mode(stat.st_mode)));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(children)
+}
+
+pub(crate) fn walk_files(home: &Path, root: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut pending = vec![Vec::new()];
+    let mut out = Vec::new();
+    while let Some(prefix) = pending.pop() {
+        for (name, kind) in child_names(home, &root.join(os_str(&prefix)))? {
+            let path = if prefix.is_empty() {
+                name
             } else {
-                [prefix, b"/", name].concat()
+                [prefix.as_slice(), b"/", &name].concat()
             };
-            let path = entry.path();
-            let kind = entry.file_type().map_err(|source| AgentsError::Io {
-                path: path.display().to_string(),
-                source,
-            })?;
-            if kind.is_dir() {
-                walk(&path, &rel, out)?;
-            } else if kind.is_file() {
-                out.push(rel);
+            match kind {
+                rustix::fs::FileType::Directory => pending.push(path),
+                rustix::fs::FileType::RegularFile => out.push(path),
+                _ => (),
             }
         }
-        Ok(())
-    }
-    let mut out = Vec::new();
-    if root.is_dir() {
-        walk(root, b"", &mut out)?;
     }
     out.sort();
     Ok(out)
-}
-
-/// Place `files` (relative path, bytes) under `target_root`, writing
-/// each through a temp file plus rename. Conflicts are checked for every
-/// file before anything is written.
-pub(crate) fn import_into(
-    target_root: &Path,
-    files: &[(Vec<u8>, Vec<u8>)],
-    opts: &ImportOpts,
-    now_ms: u64,
-) -> Result<ImportReport> {
-    let mut report = ImportReport::default();
-    let mut conflicts: Vec<Vec<u8>> = Vec::new();
-    for (rel, bytes) in files {
-        let target = target_root.join(os_str(rel));
-        match fs::read(&target) {
-            Ok(existing) if existing == *bytes => report.skipped.push(rel.clone()),
-            Ok(existing) if bytes.starts_with(&existing) => {}
-            Ok(_) => conflicts.push(rel.clone()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_at(&target)(error)),
-        }
-    }
-    if !conflicts.is_empty() && !opts.force {
-        return Err(AgentsError::Conflict { paths: conflicts });
-    }
-    let conflict_set: std::collections::HashSet<&[u8]> =
-        conflicts.iter().map(Vec::as_slice).collect();
-    for (rel, bytes) in files {
-        if report.skipped.contains(rel) {
-            continue;
-        }
-        let target = target_root.join(os_str(rel));
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(io_at(parent))?;
-        }
-        if conflict_set.contains(rel.as_slice()) {
-            let backup = backup_path(&target, now_ms);
-            fs::rename(&target, &backup).map_err(io_at(&target))?;
-            report.backed_up.push(rel.clone());
-        }
-        write_temp_rename(&target, bytes)?;
-        report.written.push(rel.clone());
-    }
-    Ok(report)
-}
-
-fn backup_path(target: &Path, now_ms: u64) -> PathBuf {
-    let mut name = target
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(format!(".tidepack-bak-{now_ms}"));
-    target.with_file_name(name)
-}
-
-/// Write `bytes` beside `target` under a temp name, then rename over it.
-fn write_temp_rename(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target.parent().unwrap_or(Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    for _ in 0..16 {
-        let mut random = [0u8; 4];
-        getrandom::fill(&mut random).map_err(|error| AgentsError::Io {
-            path: target.display().to_string(),
-            source: std::io::Error::other(error.to_string()),
-        })?;
-        let temp = parent.join(format!(".{name}.tidepack-import-{}", hex::encode(random)));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                file.write_all(bytes).map_err(io_at(&temp))?;
-                file.sync_all().map_err(io_at(&temp))?;
-                drop(file);
-                fs::rename(&temp, target).map_err(io_at(target))?;
-                return Ok(());
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(io_at(&temp)(error)),
-        }
-    }
-    Err(AgentsError::Io {
-        path: target.display().to_string(),
-        source: std::io::Error::other("could not find a free temp name"),
-    })
 }
 
 /// Whether `files` under this agent prefix look like a known format.
@@ -801,8 +733,7 @@ fn put_tree(store: &Store, txn: &WriteTxn, files: &[CapturedFile]) -> Result<Obj
             .build()
             .map_err(|error| AgentsError::BadManifest(error.to_string()))?
             .encode();
-        let id = txn.id_of(&bytes);
-        txn.put_with_id(id, ObjectKind::Tree, &bytes)?;
+        let id = txn.put(ObjectKind::Tree, &bytes)?;
         Ok(id)
     }
     build(txn, &ready, &[])

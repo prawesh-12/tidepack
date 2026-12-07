@@ -535,31 +535,87 @@ fn spawn_cli(
 /// hook-style snapper, and gc (local and remote, grace waived for the
 /// test) all looping with random sleeps and random kills. Afterwards
 /// verify passes and every snapshot of every ref reads back complete.
-/// Runs with `TIDEPACK_SLOW_TESTS=1`; duration from
-/// `TIDEPACK_GC_TORTURE_SECS` (default 45).
+/// Set `TIDEPACK_GC_TORTURE_SECS` to change the duration (default 45).
 #[test]
+#[ignore = "slow GC, push and snapshot stress test"]
 fn gc_push_snap_torture() {
-    if std::env::var_os("TIDEPACK_SLOW_TESTS").is_none_or(|value| value != "1") {
-        eprintln!("skipped: set TIDEPACK_SLOW_TESTS=1 to run");
-        return;
-    }
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::sync::Mutex;
+    use tidepack_core::{ObjectId, ObjectKind, RefName};
+    use tidepack_store::{CommitRequest, Store};
+
     let secs: u64 = std::env::var("TIDEPACK_GC_TORTURE_SECS")
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(45);
     let laptop = TestEnv::new();
     let desk = TestEnv::new();
+    let reader = TestEnv::new();
     set_machine_name(&laptop, "laptop");
     set_machine_name(&desk, "desk");
     let ws = laptop.workspace("shop-api");
     write(&ws, "a.txt", b"seed\n");
-    ok(&laptop, &ws, &["init"], None);
+    let repo_id: RepoId = json(&laptop, &ws, &["init"], None)["repository"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Retain every acknowledged head in this run. A deliberately unpublished
+    // upload below gives remote GC a real pack to reclaim independently.
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(ws.join(".tidepack.toml"))
+        .unwrap();
+    writeln!(
+        config,
+        "\n[retention]\nkeep_last = {}\nkeep_daily = 0\nkeep_hourly = 0",
+        u32::MAX
+    )
+    .unwrap();
+    let key = ok(&reader, reader.root(), &["key", "show"], None);
+    ok(&laptop, &ws, &["key", "add", key.trim()], None);
     let desk_key = ok(&desk, desk.root(), &["key", "show"], None);
     ok(&laptop, &ws, &["key", "add", desk_key.trim()], None);
     let url = format!("file://{}", laptop.root().join("remote").display());
     ok(&laptop, &ws, &["remote", "add", "store", &url], None);
     ok(&laptop, &ws, &["snap", "-m", "seed"], None);
-    ok(&laptop, &ws, &["push"], None);
+    let seed: ObjectId = json(&laptop, &ws, &["push"], None)["snapshot"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let identity = tidepack_store::load_or_create_identity(laptop.paths().config_dir()).unwrap();
+    let store = Store::open(&laptop.paths(), repo_id, &[Box::new(identity)]).unwrap();
+    let remote_dirs = StoreDirs::at(laptop.root().join("remote").join(repo_id.to_string()));
+    let orphan = {
+        let txn = store.begin_write().unwrap();
+        let chunk = txn
+            .put(ObjectKind::Chunk, b"unpublished upload fixture")
+            .unwrap();
+        txn.commit(CommitRequest::default()).unwrap();
+        let pack = store.db().lookup(&chunk).unwrap().unwrap().pack_id;
+        let mut file = fs::File::open(store.dirs().pack_path(&pack)).unwrap();
+        let mut remote = StorageSide::open(remote_dirs.clone(), repo_id)
+            .unwrap()
+            .unwrap();
+        remote.put_pack(pack, &mut file).unwrap();
+        pack
+    };
+    let first = json(&laptop, &ws, &["gc", "--remote", "store"], None);
+    assert!(first["marked"].as_u64().unwrap() >= 1);
+    let aged = rusqlite::Connection::open(remote_dirs.meta_db())
+        .unwrap()
+        .execute(
+            "UPDATE meta SET value=CAST('0' AS BLOB) WHERE key=?1",
+            [format!("gc_mark:{orphan}")],
+        )
+        .unwrap();
+    assert_eq!(aged, 1);
+    assert!(remote_dirs.pack_path(&orphan).is_file());
+    let main_ref = RefName::parse("main").unwrap();
+    let expected = Mutex::new(BTreeMap::from([(seed, None::<String>)]));
+    let acknowledged = Mutex::new(BTreeSet::from([seed]));
 
     // The desk machine gets the same repository and workspace.
     let desk_ws = desk.workspace("shop-api");
@@ -576,12 +632,16 @@ fn gc_push_snap_torture() {
             let stop = stop.clone();
             let env = &laptop;
             let ws = &ws;
+            let expected = &expected;
+            let store = &store;
+            let main_ref = &main_ref;
             scope.spawn(move || {
                 let mut rng = Rng(0xA11CE);
                 let mut n = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     n += 1;
-                    fs::write(ws.join("work.txt"), format!("turn {n}\n")).unwrap();
+                    let content = format!("turn {n}\n");
+                    fs::write(ws.join("work.txt"), &content).unwrap();
                     let mut child = env
                         .command(&tidepack_binary())
                         .current_dir(ws)
@@ -592,14 +652,24 @@ fn gc_push_snap_torture() {
                         .spawn()
                         .unwrap();
                     {
-                        use std::io::Write;
                         let payload = format!(
                             "{{\"cwd\":\"{}\",\"session_id\":\"sid-torture\"}}",
                             ws.to_string_lossy()
                         );
                         let _ = child.stdin.take().unwrap().write_all(payload.as_bytes());
                     }
-                    let _ = child.wait();
+                    assert!(child.wait().unwrap().success());
+                    let head = store
+                        .db()
+                        .read_ref(main_ref, store.crypto())
+                        .unwrap()
+                        .unwrap()
+                        .snapshot;
+                    expected
+                        .lock()
+                        .unwrap()
+                        .entry(head)
+                        .or_insert(Some(content));
                     std::thread::sleep(std::time::Duration::from_millis(30 + rng.below(120)));
                 }
             });
@@ -607,20 +677,33 @@ fn gc_push_snap_torture() {
         // One pusher per machine, with random kills.
         for (env, folder, seed) in [(&laptop, &ws, 0xB0B1u64), (&desk, &desk_ws, 0xC0FFEE)] {
             let stop = stop.clone();
+            let acknowledged = &acknowledged;
             scope.spawn(move || {
                 let mut rng = Rng(seed);
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let mut child = spawn_cli(env, folder, &["push", "store"], &[]);
+                    let mut child = env
+                        .command(&tidepack_binary())
+                        .current_dir(folder)
+                        .args(["push", "store", "--json"])
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap();
                     if rng.below(4) == 0 {
                         std::thread::sleep(std::time::Duration::from_millis(10 + rng.below(60)));
                         let _ = child.kill();
                     }
-                    let _ = child.wait();
+                    let result = child.wait_with_output().unwrap();
+                    if result.status.success() {
+                        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+                        let snapshot = report["snapshot"].as_str().unwrap().parse().unwrap();
+                        acknowledged.lock().unwrap().insert(snapshot);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(20 + rng.below(150)));
                 }
             });
         }
-        // Gc, locally and remotely, grace waived for the test.
+        // GC races the pushes. The remote still enforces its normal grace.
         {
             let stop = stop.clone();
             let env = &laptop;
@@ -628,12 +711,7 @@ fn gc_push_snap_torture() {
             scope.spawn(move || {
                 let mut rng = Rng(0x6C0D);
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    let mut child = spawn_cli(
-                        env,
-                        ws,
-                        &["gc", "--remote", "store"],
-                        &[("TIDEPACK_GC_TEST_GRACE_MS", "0")],
-                    );
+                    let mut child = spawn_cli(env, ws, &["gc", "--remote", "store"], &[]);
                     if rng.below(5) == 0 {
                         std::thread::sleep(std::time::Duration::from_millis(10 + rng.below(50)));
                         let _ = child.kill();
@@ -656,25 +734,10 @@ fn gc_push_snap_torture() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 
-    // Settle: one clean remote gc, then verify and read everything back.
-    let settled = {
-        let mut last = None;
-        for _ in 0..2 {
-            let mut cmd = laptop.cmd();
-            last = Some(
-                cmd.current_dir(&ws)
-                    .args(["gc", "--remote", "store"])
-                    .env("TIDEPACK_GC_TEST_GRACE_MS", "0")
-                    .output()
-                    .unwrap(),
-            );
-        }
-        last.unwrap()
-    };
+    ok(&laptop, &ws, &["gc", "--remote", "store"], None);
     assert!(
-        settled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&settled.stderr)
+        !remote_dirs.pack_path(&orphan).exists(),
+        "aged unpublished pack was never reclaimed"
     );
     let verify = run(&laptop, &ws, &["verify", "--read-data"], None);
     assert!(
@@ -685,21 +748,6 @@ fn gc_push_snap_torture() {
 
     // Every snapshot row in the laptop store reads back completely:
     // snapshot object, both trees, and every chunk they name.
-    let identity = tidepack_store::load_or_create_identity(laptop.paths().config_dir()).unwrap();
-    let repo_id: tidepack_store::RepoId = {
-        let text = fs::read_to_string(ws.join(".tidepack.toml")).unwrap();
-        text.lines()
-            .find_map(|line| {
-                line.trim()
-                    .strip_prefix("id = ")
-                    .and_then(|rest| rest.split('"').nth(1))
-            })
-            .unwrap()
-            .parse()
-            .unwrap()
-    };
-    let store =
-        tidepack_store::Store::open(&laptop.paths(), repo_id, &[Box::new(identity)]).unwrap();
     let rows = store.db().snapshot_rows_all().unwrap();
     assert!(rows.len() > 2, "torture made only {} snapshots", rows.len());
     for row in &rows {
@@ -725,13 +773,45 @@ fn gc_push_snap_torture() {
             }
         }
     }
-    // And a fresh pull of main still lands.
-    let pulled = run(&desk, &desk_ws, &["pull", "store"], None);
+    // Only repository metadata and keys are installed on the reader. All
+    // object bytes must cross the real file transport after collection.
+    let reader_ws = reader.workspace("shop-api");
+    fs::copy(ws.join(".tidepack.toml"), reader_ws.join(".tidepack.toml")).unwrap();
+    empty_store_like(&laptop, &reader);
+    assert!(pack_files(reader.paths().home()).is_empty());
+    let refs = json(&reader, &reader_ws, &["refs", "store"], None);
+    for remote_ref in refs["refs"].as_array().unwrap() {
+        let name = remote_ref["name"].as_str().unwrap();
+        let pulled = json(&reader, &reader_ws, &["pull", "store", "--ref", name], None);
+        assert_eq!(pulled["snapshot"], remote_ref["snapshot"]);
+    }
+    let expected = expected.into_inner().unwrap();
+    let acknowledged = acknowledged.into_inner().unwrap();
     assert!(
-        pulled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&pulled.stderr)
+        acknowledged.len() > 2,
+        "too few distinct successful pushes: {acknowledged:?}"
     );
+    for id in acknowledged {
+        ok(
+            &reader,
+            &reader_ws,
+            &["restore", &id.to_string(), "--force"],
+            None,
+        );
+        assert_eq!(
+            fs::read(reader_ws.join("a.txt")).unwrap(),
+            b"seed\n",
+            "{id}"
+        );
+        match &expected[&id] {
+            Some(content) => assert_eq!(
+                fs::read(reader_ws.join("work.txt")).unwrap(),
+                content.as_bytes(),
+                "{id}"
+            ),
+            None => assert!(!reader_ws.join("work.txt").exists(), "{id}"),
+        }
+    }
 }
 
 /// The two-machine story through the CLI: the devbox takes the workspace

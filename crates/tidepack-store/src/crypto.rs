@@ -297,7 +297,11 @@ mod tests {
     use tidepack_core::ObjectId;
 
     fn keys() -> RepoKeys {
-        RepoKeys::derive(&MasterKey::from_bytes([0x11; 32])).unwrap()
+        RepoKeys::derive(&MasterKey::from_bytes(
+            [0x11; 32],
+            tidepack_core::IdVersion::KindV2,
+        ))
+        .unwrap()
     }
 
     fn repo() -> RepoId {

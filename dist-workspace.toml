@@ -16,8 +16,8 @@ targets = [
   "aarch64-unknown-linux-gnu",
   "aarch64-apple-darwin",
 ]
-# Supply chain: Sigstore-signed build provenance on every artifact, an
-# embedded dependency list in each binary, and a CycloneDX SBOM.
+# Attest the platform archives, embed dependencies in each executable,
+# and publish the CLI CycloneDX SBOM as a separate release asset.
 github-attestations = true
 cargo-auditable = true
 cargo-cyclonedx = true

@@ -52,7 +52,42 @@ Give each machine only the prefix it needs. A policy limited to the prefix is en
 }
 ```
 
-A machine that should only push can be denied `s3:DeleteObject`. Harden the bucket with **versioning** and **Object Lock** (governance mode, retention at least the 24 h gc grace period) so stolen credentials can't erase history permanently; `tidepack doctor --remote store` prints the two `aws s3api` commands that check those settings. The [S3 bucket layout](../formats/s3-layout.md) documents the full layout: packs, `.idx` index objects, sealed refs, leases.
+A machine that should only push can be denied `s3:DeleteObject`. Harden the bucket with **versioning** and **Object Lock** (governance mode, retention at least the 24 h gc grace period) so stolen credentials can't erase history permanently; `tidepack doctor --remote store` prints the two `aws s3api` commands that check those settings. The [S3 bucket layout](../formats/s3-layout.md) describes both the original index-object layout and the coordinated layout for new repositories.
+
+### Moving a layout 1 bucket remote
+
+Existing prefixes continue to support push, pull, ownership changes, resume
+and GC dry-runs. Current clients require layout 2 for destructive GC and
+repository deletion. Older clients can still write layout 1 directly. If a first layout 1 push
+stopped after creating the config but before uploading the key files,
+retry `tidepack push SOURCE` from the original initialized checkout.
+This restores the wrapped keys and publishes the ref in layout 1. A
+recipient with only that incomplete remote cannot reconstruct the missing
+keys. In layout 2 the initial config includes all wrapped keys atomically.
+A source push can publish a ref after an interrupted initialization.
+
+1. Choose an empty destination prefix outside the prefix accessible to any
+   legacy cleanup process. Use a separate bucket if the old repository is at
+   the bucket root. Restrict legacy credentials to the source.
+2. Stop writers on the source for the final copy. From a checkout with the
+   keys, list the source refs with `tidepack refs SOURCE --json`. Pull each
+   ref and check that its local snapshot ID matches the source head.
+3. Add the destination with `tidepack remote add DEST s3://bucket/prefix`.
+   From an upgraded client run `tidepack push DEST --ref REF` for each ref.
+   The first successful initializer chooses the layout. Keep legacy clients
+   away from the destination even during initialization.
+4. Check all destination head IDs against the source. Pull and restore from
+   the destination in a fresh checkout with the keys before switching writers.
+   The destination has its own ref versions, leases and rollback history.
+   Retain the source for history outside the copied refs.
+5. Layout 1 has no online retirement protocol. To retire the source, the
+   storage administrator must independently exclude and drain **all** source
+   writers and cleanup processes, including already-issued requests. Retain
+   the source if that exclusion or exact object ownership is uncertain.
+
+On file and SSH remotes, upgrade all serving executables that can reach the
+same store. Exit old server processes before allowing concurrent cleanup,
+including processes started from another path to the same directory.
 
 ## Push and pull
 

@@ -96,22 +96,30 @@ impl VerifyReport {
 /// Every `.pack` file under `packs/`, by id.
 pub(crate) fn pack_files(packs: &Path) -> Result<BTreeMap<String, PathBuf>> {
     let mut found = BTreeMap::new();
-    let Ok(folders) = fs::read_dir(packs) else {
-        return Ok(found);
-    };
+    let folders = fs::read_dir(packs)?;
     for folder in folders {
-        let folder = folder?.path();
-        if !folder.is_dir() {
+        let folder = folder?;
+        if !folder.file_type()?.is_dir() {
             continue;
         }
-        for file in fs::read_dir(&folder)? {
-            let path = file?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "pack")
-                && let Some(stem) = path.file_stem()
+        let shard = folder.file_name();
+        for entry in fs::read_dir(folder.path())? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_some_and(|ext| ext == "pack")
+                && name.len() == 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && shard == std::ffi::OsStr::new(&name[..2])
             {
-                found.insert(stem.to_string_lossy().into_owned(), path);
+                found.insert(name.to_owned(), path);
             }
         }
     }
@@ -168,9 +176,14 @@ pub fn verify(store: &Store, options: VerifyOptions) -> Result<VerifyReport> {
     for (name, path) in &on_disk {
         report.packs += 1;
         if !indexed.contains(name) {
-            report
-                .problems
-                .push(Problem::OrphanPack { pack: name.clone() });
+            let problem = match store.db().meta_get(&format!("quarantined_pack:{name}"))? {
+                Some(reason) => Problem::CorruptPack {
+                    pack: name.clone(),
+                    reason: String::from_utf8_lossy(&reason).into_owned(),
+                },
+                None => Problem::OrphanPack { pack: name.clone() },
+            };
+            report.problems.push(problem);
             continue;
         }
         let reader = match PackReader::open(path, crypto.clone()) {

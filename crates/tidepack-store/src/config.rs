@@ -9,7 +9,6 @@ use crate::error::{Result, StoreError};
 
 pub const CONFIG_RECORD_TYPE: u8 = 2;
 const CONFIG_CONTEXT: &[u8] = b"config";
-const CONFIG_VERSION: u8 = 1;
 const ALGORITHM_PHTE_V1: &str = "phte-v1";
 
 /// Settings fixed at `init` and stored with the repository.
@@ -40,7 +39,7 @@ impl RepoConfig {
     pub fn seal(&self, crypto: &RepoCrypto) -> Result<Vec<u8>> {
         let ChunkAlgorithm::PhteV1 = self.chunk.algorithm;
         let body = ConfigBody {
-            v: CONFIG_VERSION,
+            v: crypto.keys.id_key().version() as u8,
             workspace_name: self.workspace_name.clone(),
             chunk: ChunkBody {
                 algorithm: ALGORITHM_PHTE_V1.to_owned(),
@@ -75,7 +74,10 @@ impl RepoConfig {
         .map_err(|_| bad("does not open"))?;
         let body: ConfigBody =
             serde_json::from_slice(&json).map_err(|_| bad("is not valid JSON"))?;
-        if body.v != CONFIG_VERSION || body.chunk.algorithm != ALGORITHM_PHTE_V1 {
+        if body.v != crypto.keys.id_key().version() as u8 {
+            return Err(bad("version does not match key file"));
+        }
+        if body.chunk.algorithm != ALGORITHM_PHTE_V1 {
             return Err(bad("has an unknown version or chunking algorithm"));
         }
         let chunk = ChunkParams {

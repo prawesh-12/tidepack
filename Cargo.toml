@@ -14,7 +14,7 @@ repository = "https://github.com/prawesh-12/tidepack"
 [workspace.dependencies]
 tidepack-core = { version = "0.1.0", path = "crates/tidepack-core" }
 tidepack-chunk = { version = "0.1.0", path = "crates/tidepack-chunk" }
-tidepack-testkit = { version = "0.1.0", path = "crates/tidepack-testkit" }
+tidepack-testkit = { path = "crates/tidepack-testkit" }
 tidepack-store = { version = "0.1.0", path = "crates/tidepack-store" }
 tidepack-scan = { version = "0.1.0", path = "crates/tidepack-scan" }
 tidepack-engine = { version = "0.1.0", path = "crates/tidepack-engine" }

@@ -220,11 +220,24 @@ pub fn scan(root: &Path, rules: &ScanRules) -> Result<ScanResult, ScanError> {
             true
         })
         .build();
+    let mut repositories = Vec::new();
+    if root.ancestors().any(git_worktree) {
+        repositories.push(root.to_path_buf());
+    }
     for result in walk {
-        if let Err(error) = result {
-            warn_unreadable(&ctx, &error);
+        match result {
+            Err(error) => warn_unreadable(&ctx, &error),
+            Ok(entry)
+                if entry.depth() > 0
+                    && entry.file_type().is_some_and(|ty| ty.is_dir())
+                    && git_worktree(entry.path()) =>
+            {
+                repositories.push(entry.into_path())
+            }
+            Ok(_) => {}
         }
     }
+    collect_tracked(&ctx, &repositories, &mut found)?;
 
     // ... then take each one whole, with every ignore rule off.
     let forced_roots = std::mem::take(&mut ctx.notes().forced_roots);
@@ -257,6 +270,111 @@ pub fn scan(root: &Path, rules: &ScanRules) -> Result<ScanResult, ScanError> {
         excluded,
         started_at_ns,
     })
+}
+
+fn git_worktree(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    if git.is_dir() {
+        return git.join("index").exists();
+    }
+    if !git.is_file() {
+        return false;
+    }
+    fs::read(git)
+        .ok()
+        .and_then(|bytes| {
+            bytes.strip_prefix(b"gitdir: ").map(|path| {
+                let path = path.strip_suffix(b"\n").unwrap_or(path);
+                dir.join(std::ffi::OsStr::from_bytes(
+                    path.strip_suffix(b"\r").unwrap_or(path),
+                ))
+                .join("index")
+            })
+        })
+        .is_some_and(|index| index.exists())
+}
+
+/// Git ignore files apply only to untracked paths. Revisit the missing index
+/// entries through the normal filesystem filters, including .tidepackignore.
+fn collect_tracked(
+    ctx: &Context,
+    repositories: &[PathBuf],
+    found: &mut BTreeMap<Vec<u8>, ScanEntry>,
+) -> Result<(), ScanError> {
+    let mut tracked = HashSet::new();
+    for dir in repositories {
+        let output = std::process::Command::new("git")
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "--cached",
+                "-z",
+                "--",
+                ".",
+            ])
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .output()?;
+        if !output.status.success() {
+            return Err(ScanError::Root {
+                path: dir.display().to_string(),
+                source: std::io::Error::other("git ls-files could not read the workspace index"),
+            });
+        }
+        for name in output
+            .stdout
+            .split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+        {
+            let path = dir.join(std::ffi::OsStr::from_bytes(name));
+            if !found.contains_key(ctx.relative(&path)) {
+                tracked.insert(path);
+            }
+        }
+    }
+    if tracked.is_empty() {
+        return Ok(());
+    }
+    let mut ancestors = HashSet::new();
+    for path in &tracked {
+        ancestors.extend(
+            path.ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(ctx.root.as_path()))
+                .map(Path::to_path_buf),
+        );
+    }
+    let inner = ctx.clone();
+    let tracked = Arc::new(tracked);
+    let wanted = tracked.clone();
+    let walk = WalkBuilder::new(ctx.root.as_path())
+        .standard_filters(false)
+        .add_custom_ignore_filename(".tidepackignore")
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            (ancestors.contains(entry.path()) || tracked.contains(entry.path()))
+                && inner.keep(entry)
+        })
+        .build();
+    for result in walk {
+        match result {
+            Ok(entry) if wanted.contains(entry.path()) => {
+                let relative = ctx.relative(entry.path());
+                if let Some(scanned) = scan_entry(ctx, entry.path(), relative) {
+                    add_parents(ctx, entry.path(), found);
+                    found.insert(relative.to_vec(), scanned);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => warn_unreadable(ctx, &error),
+        }
+    }
+    Ok(())
 }
 
 fn warning_path(warning: &ScanWarning) -> &[u8] {
