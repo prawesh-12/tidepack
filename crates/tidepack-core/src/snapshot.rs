@@ -44,6 +44,8 @@ pub struct Snapshot {
 }
 
 impl Encode for Snapshot {
+    const KIND: crate::ObjectKind = crate::ObjectKind::Snapshot;
+
     fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new();
         writer.put_raw(SNAPSHOT_MAGIC);

@@ -60,12 +60,12 @@ fn binary() -> &'static Path {
     })
 }
 
-/// The snap path's crash points: all but the restore one.
+/// The crash points on the pack and snapshot commit paths.
 fn snap_points() -> Vec<&'static str> {
     FAILPOINTS
         .iter()
         .copied()
-        .filter(|name| *name != RESTORE_POINT)
+        .filter(|name| name.starts_with("pack.") || name.starts_with("commit."))
         .collect()
 }
 

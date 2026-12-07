@@ -20,6 +20,10 @@ pub enum StoreError {
     NotFound(ObjectId),
     #[error("another tidepack process{} is writing to this store", holder(.holder_pid))]
     StoreBusy { holder_pid: Option<u32> },
+    #[error("cleanup declined: {0}")]
+    CleanupConflict(&'static str),
+    #[error("cleanup declined: unrecognized repository entry {}; move it elsewhere before deleting this repository", .0.display())]
+    CleanupPath(std::path::PathBuf),
     #[error("this store was made by a newer Tidepack (schema {found}); upgrade to write to it")]
     ReadOnly { found: i64 },
     #[error("no store at {0}; run `tidepack init` first")]
@@ -47,6 +51,8 @@ pub enum StoreError {
     },
     #[error("upload lease {0} is not held (expired or released)")]
     LeaseGone(String),
+    #[error("release this connection's upload leases before starting another session")]
+    OutstandingUploadLeases,
     /// A symlink or a non-folder where the store expects a folder or file.
     #[error("refusing {0}: it is a symlink or not what the store expects there")]
     UnsafePath(String),

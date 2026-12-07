@@ -1,5 +1,5 @@
 //! S3-specific behaviour on top of the shared sync suite: the config
-//! object, `.idx` closure, the data-before-trees barrier, exact range
+//! object, legacy `.idx` closure, the data-before-trees barrier, exact range
 //! replies, and what a bucket can read.
 
 use std::fs;
@@ -56,6 +56,28 @@ async fn init_then_hello() {
         )
         .await
         .unwrap();
+    // The layout-1 client's config envelope rejects version 2, including
+    // when an old initializer has already passed an empty hello.
+    let path = ObjPath::from("config");
+    let installed = remote
+        .object_store()
+        .get(&path)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&installed[..5], b"TPCF\x02");
+    let mut old = b"TPCF\x01".to_vec();
+    old.extend_from_slice(world.repo_id().as_bytes());
+    old.extend_from_slice(&sealed_config(&world));
+    assert!(matches!(
+        remote
+            .object_store()
+            .put_opts(&path, old.into(), object_store::PutMode::Create.into())
+            .await,
+        Err(object_store::Error::AlreadyExists { .. })
+    ));
     // A fresh session sees the repository.
     let again = world.s3();
     let info = again.hello(world.repo_id()).await.unwrap();
@@ -70,20 +92,40 @@ async fn init_then_hello() {
 /// A pack object with no `.idx` beside it does not count as present: a
 /// pusher that stopped between the two writes sent nothing usable.
 #[tokio::test]
-async fn idx_written_after_pack() {
+async fn legacy_idx_closure_and_cleanup_boundary() {
     let world = world();
     let (id, bytes) = some_pack(&world);
     let remote = world.s3();
-    remote.hello(world.repo_id()).await.unwrap();
-    let store = world.a.store();
+    // A layout-1 initializer won the create-only config while a current
+    // initializer was between hello and init. The losing initializer must
+    // not overwrite config or attach keys to the winner.
+    assert!(!remote.hello(world.repo_id()).await.unwrap().exists);
+    let mut config = b"TPCF\x01".to_vec();
+    config.extend_from_slice(world.repo_id().as_bytes());
+    config.extend_from_slice(&sealed_config(&world));
+    let config_key = ObjPath::from("config");
     remote
-        .init_repo(
-            world.repo_id(),
-            sealed_config(&world),
-            KeyFile::read_all(store.dirs()).unwrap(),
+        .object_store()
+        .put_opts(
+            &config_key,
+            config.clone().into(),
+            object_store::PutMode::Create.into(),
         )
         .await
         .unwrap();
+    assert!(
+        remote
+            .init_repo(
+                world.repo_id(),
+                sealed_config(&world),
+                KeyFile::read_all(world.a.store().dirs()).unwrap()
+            )
+            .await
+            .is_err()
+    );
+    assert!(remote.hello(world.repo_id()).await.unwrap().exists);
+    assert_eq!(remote.sealed_config().await.unwrap(), sealed_config(&world));
+    assert!(remote.key_files().await.unwrap().is_empty());
     let text = id.to_string();
     let pack_path = ObjPath::from(format!("packs/{}/{}.pack", &text[..2], text));
     remote
@@ -99,10 +141,66 @@ async fn idx_written_after_pack() {
     let page: PackPage = remote.list_packs(None).await.unwrap();
     assert_eq!(page.packs.len(), 1);
     assert_eq!(page.packs[0].id, id);
+    // A direct writer can put a ref after any prefix or lease listing. A
+    // marker in the same prefix has no bearing on this conditional create.
+    let lease = remote
+        .acquire_upload_lease(Duration::from_secs(60))
+        .await
+        .unwrap();
+    remote
+        .renew_lease(&lease, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(remote.gc_marks(&[id]).await.unwrap().is_empty());
+    assert!(remote.cleanup_ready().await.is_err());
+    let opaque = blake3::hash(b"synthetic-ref");
+    let key = ObjPath::from(format!("refs/{}.ref", opaque.to_hex()));
+    remote
+        .object_store()
+        .put_opts(
+            &key,
+            b"legacy write".as_slice().into(),
+            object_store::PutMode::Create.into(),
+        )
+        .await
+        .unwrap();
+    assert!(remote.gc_sweep(&[id], 0, &[0; 32]).await.is_err());
+    assert!(remote.gc_delete_repo(&[0; 32], 0, &[0; 32]).await.is_err());
+    assert_eq!(remote.has_packs(&[id]).await.unwrap(), [true]);
+    assert_eq!(
+        &remote
+            .object_store()
+            .get(&key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()[..],
+        b"legacy write"
+    );
+    assert_eq!(
+        &remote
+            .object_store()
+            .get(&config_key)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()[..],
+        &config
+    );
+    remote.release_lease(lease).await.unwrap();
+    // A tombstone from a historical GC remains visible to legacy pushes.
+    let tomb = ObjPath::from(format!("gc/tombstones/{id}.json"));
+    remote
+        .object_store()
+        .put(&tomb, b"{}".as_slice().into())
+        .await
+        .unwrap();
+    assert_eq!(remote.has_packs(&[id]).await.unwrap(), [false]);
 }
 
-/// Wraps an S3 remote and checks, at the moment the first tree pack is
-/// put, that every data pack seen so far already has its `.idx`.
+/// Check that data packs are already published when a tree upload starts.
 struct BarrierCheck {
     inner: Arc<S3Remote>,
     data_packs: Mutex<Vec<PackId>>,
@@ -205,9 +303,9 @@ impl Remote for BarrierCheck {
     }
 }
 
-/// No tree pack goes up before every data pack's index is in the bucket.
+/// No tree pack goes up before every data pack can be read.
 #[tokio::test]
-async fn tree_upload_waits_for_data_idx() {
+async fn tree_upload_waits_for_published_data() {
     let world = world();
     write(&world.ws, "a.txt", b"hello");
     write(&world.ws, "dir/b.txt", b"world");
@@ -232,7 +330,7 @@ async fn tree_upload_waits_for_data_idx() {
     );
     assert!(
         barrier.violations.lock().unwrap().is_empty(),
-        "a tree pack went up before a data pack's index: {:?}",
+        "a tree pack went up before a data pack was published: {:?}",
         barrier.violations.lock().unwrap()
     );
 }
@@ -334,8 +432,8 @@ async fn bucket_is_unreadable_without_key() {
         haystacks.push((key, bytes));
     }
     assert!(
-        haystacks.len() > 6,
-        "the bucket stored packs, keys and refs"
+        haystacks.len() > 2,
+        "the bucket stored a control record and pack payloads"
     );
     for (where_, bytes) in &haystacks {
         for needle in &needles {
@@ -346,6 +444,48 @@ async fn bucket_is_unreadable_without_key() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn teardown_retires_a_registered_pack_whose_payload_is_missing() {
+    let world = world();
+    let (id, bytes) = some_pack(&world);
+    let remote = world.s3();
+    let store = world.a.store();
+    remote.hello(world.repo_id()).await.unwrap();
+    remote
+        .init_repo(
+            world.repo_id(),
+            sealed_config(&world),
+            KeyFile::read_all(store.dirs()).unwrap(),
+        )
+        .await
+        .unwrap();
+    remote.put_pack(id, bytes).await.unwrap();
+    let raw = remote.object_store();
+    let payload = raw
+        .list(Some(&ObjPath::from("tidepack-v2")))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    raw.delete(&payload.location).await.unwrap();
+    assert_eq!(remote.has_packs(&[id]).await.unwrap(), [false]);
+    assert!(remote.list_packs(None).await.unwrap().packs.is_empty());
+    assert_eq!(remote.teardown_inventory().await.unwrap()[&id].size, 0);
+
+    let first = tidepack_transport::delete_remote_repo(store, remote.as_ref(), world.repo_id(), 0)
+        .await
+        .unwrap();
+    assert_eq!(first.kept, [(id, "grace".to_owned())]);
+    world.age_remote_gc().await;
+    let second = tidepack_transport::delete_remote_repo(store, remote.as_ref(), world.repo_id(), 0)
+        .await
+        .unwrap();
+    assert!(second.repo_deleted);
+    assert_eq!(second.deleted, [id]);
+    assert_eq!(second.bytes_freed, 0);
+    assert!(!remote.hello(world.repo_id()).await.unwrap().exists);
 }
 
 /// S3 gc respects both the grace period (by the bucket's clock) and
@@ -372,22 +512,50 @@ async fn s3_gc_respects_leases_and_grace() {
         .unwrap();
     let marks = remote.gc_mark(&[id]).await.unwrap();
     assert_eq!(marks.len(), 1);
-    let (deleted, kept) = remote.gc_sweep(&[id], 24 * 3600 * 1000).await.unwrap();
+    let refs = tidepack_store::storage::ref_set_digest(&remote.list_refs().await.unwrap());
+    let (deleted, kept) = remote
+        .gc_sweep(&[id], 24 * 3600 * 1000, &refs)
+        .await
+        .unwrap();
     assert!(deleted.is_empty());
     assert_eq!(kept, vec![(id, "grace".to_owned())]);
-    let (deleted, kept) = remote.gc_sweep(&[id], 0).await.unwrap();
+    // The backend clamps a direct zero-grace request even when the caller
+    // skips every CLI check. Both deletion paths preserve the new mark.
+    assert_eq!(
+        remote.gc_sweep(&[id], 0, &refs).await.unwrap().1,
+        [(id, "grace".to_owned())]
+    );
+    let opaque = remote.cleanup_refs().await.unwrap();
+    assert_eq!(
+        remote
+            .gc_delete_repo(&tidepack_store::storage::pack_set_digest(&[id]), 0, &opaque)
+            .await
+            .unwrap()
+            .1,
+        [(id, "grace".to_owned())]
+    );
+    world.age_remote_gc().await;
+    let (deleted, kept) = remote.gc_sweep(&[id], 0, &refs).await.unwrap();
     assert!(deleted.is_empty());
     assert_eq!(kept, vec![(id, "lease".to_owned())]);
     remote.release_lease(lease).await.unwrap();
     // First sweep tombstones: the pack counts as absent for pushes,
     // but nothing is deleted yet.
-    let (deleted, kept) = remote.gc_sweep(&[id], 0).await.unwrap();
+    let (deleted, kept) = remote.gc_sweep(&[id], 0, &refs).await.unwrap();
     assert!(deleted.is_empty());
     assert_eq!(kept, vec![(id, "tombstoned".to_owned())]);
     assert_eq!(remote.has_packs(&[id]).await.unwrap(), vec![false]);
+    assert_eq!(
+        remote.gc_sweep(&[id], 0, &refs).await.unwrap().1,
+        [(id, "tombstoned".to_owned())]
+    );
+    world.age_remote_gc().await;
     // A later sweep, grace past the tombstone, deletes for real.
-    let (deleted, kept) = remote.gc_sweep(&[id], 0).await.unwrap();
+    let (deleted, kept) = remote.gc_sweep(&[id], 0, &refs).await.unwrap();
     assert_eq!(deleted, vec![id]);
     assert!(kept.is_empty());
     assert_eq!(remote.has_packs(&[id]).await.unwrap(), vec![false]);
 }
+
+#[path = "s3_interleavings.rs"]
+mod interleavings;

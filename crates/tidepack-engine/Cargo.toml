@@ -10,6 +10,7 @@ description = "Snapshot building for Tidepack: scan, chunk, seal and store in pa
 readme = "README.md"
 
 [dependencies]
+toml_edit = { workspace = true }
 tidepack-core = { workspace = true }
 tidepack-chunk = { workspace = true }
 tidepack-store = { workspace = true }

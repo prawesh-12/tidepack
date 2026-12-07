@@ -4,6 +4,7 @@
 //! trees bottom-up, and commit the snapshot and its ref in one transaction.
 //! Also reads trees back for diff and restore.
 
+pub mod binding;
 mod snap;
 mod trees;
 
@@ -165,15 +166,19 @@ impl Engine {
 
     /// The checkout's scan rules, plus the store's own folder when it lives
     /// inside the workspace: a store must never snapshot or restore itself.
-    pub fn scan_rules(&self, checkout: &Checkout) -> ScanRules {
+    pub fn scan_rules(&self, checkout: &Checkout) -> Result<ScanRules> {
         let mut rules = checkout.rules.clone();
-        if let Some(home) = self.store.dirs().root().parent()
-            && let Ok(inside) = home.strip_prefix(&checkout.path)
-            && !inside.as_os_str().is_empty()
-        {
+        let root = checkout.path.canonicalize()?;
+        let store = self.store.dirs().root().canonicalize()?;
+        if root.starts_with(&store) {
+            return Err(std::io::Error::other("the workspace is inside the active store").into());
+        }
+        let home = store.parent().unwrap_or(&store);
+        let protected = if root == home { &store } else { home };
+        if let Ok(inside) = protected.strip_prefix(&root) {
             rules.skip_dirs.push(inside.as_os_str().as_bytes().to_vec());
         }
-        rules
+        Ok(rules)
     }
 
     /// The stat-cache key of a checkout: its path bytes.

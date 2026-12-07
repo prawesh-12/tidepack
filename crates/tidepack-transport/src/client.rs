@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 use crate::error::{Result, SyncError};
 use crate::frame::{Frame, read_frame_async, write_frame_async};
 use crate::proto::{
-    OkReply, Reply, Request, bitmap_flags, decode_blobs, decode_footers, encode_blobs, encode_ids,
-    parse_pack_row,
+    ErrorCode, OkReply, Reply, Request, bitmap_flags, decode_blobs, decode_footers, encode_blobs,
+    encode_ids, parse_pack_row,
 };
 use crate::remote::{PROTOCOL, PackPage, Remote, RemoteInfo};
 
@@ -457,6 +457,19 @@ fn unexpected(reply: &Reply) -> SyncError {
     SyncError::corrupt(format!("unexpected reply {name:?}"))
 }
 
+fn parse_kept(rows: Option<Vec<(String, String)>>) -> Result<Vec<(PackId, String)>> {
+    rows.ok_or_else(|| corrupt("missing kept packs".into()))?
+        .into_iter()
+        .map(|(id, reason)| {
+            Ok((
+                id.parse()
+                    .map_err(|_| corrupt("invalid kept pack ID".into()))?,
+                reason,
+            ))
+        })
+        .collect()
+}
+
 fn ttl_ms(ttl: Duration) -> u64 {
     u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX)
 }
@@ -729,38 +742,59 @@ impl Remote for StreamRemote {
         Ok(out)
     }
 
+    async fn cleanup_ready(&self) -> Result<()> {
+        match self.call(&Request::CleanupReady {}, Vec::new()).await {
+            Err(SyncError::Remote {
+                code: ErrorCode::Protocol,
+                ..
+            }) => Err(SyncError::Remote {
+                code: ErrorCode::ProtocolMismatch,
+                message: "upgrade the serving tidepack to use coordinated cleanup".into(),
+            }),
+            result => {
+                Self::ok(result?.0)?;
+                Ok(())
+            }
+        }
+    }
+
     async fn gc_sweep(
         &self,
         pack_ids: &[PackId],
         grace_ms: u64,
-    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
-        let request = Request::GcSweep {
-            pack_ids: pack_ids.iter().map(|id| id.to_string()).collect(),
+        expected_refs: &[u8; 32],
+    ) -> Result<tidepack_store::storage::GcSweepOutcome> {
+        let request = Request::GcSweepChecked {
+            pack_ids: pack_ids.iter().map(ToString::to_string).collect(),
             grace_ms,
+            refs: hex::encode(expected_refs),
         };
         let ok = Self::ok(self.call(&request, Vec::new()).await?.0)?;
-        let parse_pack = |text: &str| -> Result<PackId> {
-            text.parse()
-                .map_err(|_| corrupt("gc_sweep reply has a bad pack id".to_owned()))
-        };
-        let deleted: Vec<PackId> = ok
+        let deleted = ok
             .gc_deleted
-            .unwrap_or_default()
+            .ok_or_else(|| corrupt("missing sweep results".into()))?
             .iter()
-            .map(|id| parse_pack(id))
-            .collect::<Result<_, _>>()?;
-        let kept: Vec<(PackId, String)> = ok
-            .gc_kept
-            .unwrap_or_default()
-            .iter()
-            .map(|(id, why)| -> Result<(PackId, String)> { Ok((parse_pack(id)?, why.clone())) })
-            .collect::<Result<_, _>>()?;
-        Ok((deleted, kept))
+            .map(|id| {
+                id.parse()
+                    .map_err(|_| corrupt("invalid deleted pack ID".into()))
+            })
+            .collect::<Result<_>>()?;
+        Ok((deleted, parse_kept(ok.gc_kept)?))
     }
 
-    async fn gc_delete_repo(&self) -> Result<()> {
-        Self::ok(self.call(&Request::GcDeleteRepo {}, Vec::new()).await?.0)?;
-        Ok(())
+    async fn gc_delete_repo(
+        &self,
+        expected_packs: &[u8; 32],
+        grace_ms: u64,
+        expected_refs: &[u8; 32],
+    ) -> Result<tidepack_store::storage::GcSweepOutcome> {
+        let request = Request::GcDeleteChecked {
+            packs: hex::encode(expected_packs),
+            grace_ms,
+            refs: hex::encode(expected_refs),
+        };
+        let ok = Self::ok(self.call(&request, Vec::new()).await?.0)?;
+        Ok((Vec::new(), parse_kept(ok.gc_kept)?))
     }
 
     async fn close(&self) -> Result<()> {

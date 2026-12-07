@@ -27,6 +27,7 @@ pub(crate) struct FileWrite {
 #[derive(Debug, Clone, Default)]
 pub struct RestorePlan {
     pub(crate) checkout_key: Vec<u8>,
+    pub(crate) bound_settings: Option<(FileWrite, Vec<u8>)>,
     /// Existing folders made writable before anything else, with the mode
     /// to give them until the last op.
     pub(crate) unlock: Vec<(Vec<u8>, u32)>,
@@ -36,7 +37,7 @@ pub struct RestorePlan {
     pub(crate) mkdirs: Vec<Vec<u8>>,
     pub(crate) writes: Vec<FileWrite>,
     /// Files whose content is already right but whose mode or mtime isn't.
-    pub(crate) fixups: Vec<FileWrite>,
+    pub(crate) fixups: Vec<(FileWrite, tidepack_scan::FileStat)>,
     pub(crate) symlinks: Vec<(Vec<u8>, Vec<u8>)>,
     /// In-scope paths not in the target, deepest first.
     pub(crate) deletes: Vec<Vec<u8>>,
@@ -62,7 +63,7 @@ impl RestorePlan {
     }
 
     pub fn files_to_write(&self) -> usize {
-        self.writes.len()
+        self.writes.len() + usize::from(self.bound_settings.is_some())
     }
 
     pub fn bytes_to_write(&self) -> u64 {
@@ -75,7 +76,8 @@ impl RestorePlan {
 
     /// Whether applying would change nothing.
     pub fn is_empty(&self) -> bool {
-        self.remove.is_empty()
+        self.bound_settings.is_none()
+            && self.remove.is_empty()
             && self.stale_temps.is_empty()
             && self.mkdirs.is_empty()
             && self.writes.is_empty()
@@ -125,7 +127,24 @@ pub fn plan_restore(
     target_root: ObjectId,
 ) -> Result<RestorePlan> {
     let store = engine.store();
-    let scanned = scan(&checkout.path, &engine.scan_rules(checkout))?;
+    let rules = engine.scan_rules(checkout)?;
+    let scanned = scan(&checkout.path, &rules)?;
+    let protect = |path: &[u8], replaces_directory: bool| -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let relative = std::path::Path::new(std::ffi::OsStr::from_bytes(path));
+        for skip in &rules.skip_dirs {
+            let skipped = std::path::Path::new(std::ffi::OsStr::from_bytes(skip));
+            if relative.starts_with(skipped)
+                || (replaces_directory && skipped.starts_with(relative))
+            {
+                return Err(crate::RestoreError::BadPath {
+                    path: crate::show(path),
+                    reason: "restore would change the protected store folder",
+                });
+            }
+        }
+        Ok(())
+    };
     let current: HashMap<&[u8], &ScanEntry> = scanned
         .entries
         .iter()
@@ -160,6 +179,7 @@ pub fn plan_restore(
     for item in engine.walk_tree(target_root) {
         let (path, entry) = item?;
         check_path(&path, false)?;
+        protect(&path, !matches!(entry, Entry::Dir { .. }))?;
         let (parent, name) = split_parent(&path);
         names
             .entry(parent.to_vec())
@@ -183,6 +203,13 @@ pub fn plan_restore(
             })
         };
 
+        let settings = path == tidepack_engine::binding::WORKSPACE_FILE.as_bytes();
+        if settings && !matches!(&entry, Entry::File { .. }) {
+            return Err(crate::RestoreError::BadPath {
+                path: crate::show(&path),
+                reason: "workspace settings must be a regular file",
+            });
+        }
         let wanted = match &entry {
             Entry::File { .. } => Kind::File,
             Entry::Symlink { .. } => Kind::Symlink,
@@ -234,6 +261,22 @@ pub fn plan_restore(
                     size,
                     chunks,
                 };
+                if settings {
+                    let bytes = tidepack_engine::binding::stored_settings(store, &write.chunks)?;
+                    if let Some(bound) = tidepack_engine::binding::rebind(
+                        &bytes,
+                        store.repo_id(),
+                        &Default::default(),
+                    )
+                    .map_err(crate::io_at(&write.path))?
+                    {
+                        let mut write = write;
+                        write.size = bound.len() as u64;
+                        plan.bytes_to_write += write.size;
+                        plan.bound_settings = Some((write, bound));
+                        continue;
+                    }
+                }
                 let same_content = existing
                     .as_ref()
                     .and_then(|found| found.scanned)
@@ -246,7 +289,7 @@ pub fn plan_restore(
                 match same_content {
                     Some(scanned) => {
                         if scanned.stat.perm != perm || scanned.stat.mtime_ns != write.mtime_ns() {
-                            plan.fixups.push(write);
+                            plan.fixups.push((write, scanned.stat));
                         }
                     }
                     None => {
@@ -275,6 +318,10 @@ pub fn plan_restore(
         if target_paths.contains(&entry.path) || has_gone_ancestor(&entry.path, &gone) {
             continue;
         }
+        if entry.path == tidepack_engine::binding::WORKSPACE_FILE.as_bytes() {
+            continue;
+        }
+        protect(&entry.path, true)?;
         if entry.kind == EntryKind::Dir {
             let found = Existing {
                 kind: Kind::Dir,

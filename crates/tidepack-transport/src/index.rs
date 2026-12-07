@@ -36,6 +36,15 @@ pub async fn refresh_index(
     remote_name: &str,
 ) -> Result<RefreshReport> {
     let listed = list_all_packs(remote).await?;
+    refresh_listed(store, remote, remote_name, &listed).await
+}
+
+pub(crate) async fn refresh_listed(
+    store: &Store,
+    remote: &dyn Remote,
+    remote_name: &str,
+    listed: &BTreeMap<PackId, PackInfo>,
+) -> Result<RefreshReport> {
     let known = store.remote_packs(remote_name)?;
     let removed = known
         .iter()
@@ -69,7 +78,9 @@ pub async fn refresh_index(
 
 /// Every pack on the remote, page by page. Pages must be sorted, after the
 /// last id asked for, and within the page size.
-pub(crate) async fn list_all_packs(remote: &dyn Remote) -> Result<BTreeMap<PackId, PackInfo>> {
+pub(crate) async fn list_all_packs(
+    remote: &(impl Remote + ?Sized),
+) -> Result<BTreeMap<PackId, PackInfo>> {
     let mut listed = BTreeMap::new();
     let mut after: Option<PackId> = None;
     loop {
@@ -144,6 +155,39 @@ pub fn hidden(store: &Store, name: &RefName) -> HiddenRef {
     HiddenRef(hidden_ref_name(&store.crypto().keys, name))
 }
 
+pub(crate) fn canonical_remote(remote: &str) -> String {
+    crate::RemoteUrl::parse(remote).map_or_else(|_| remote.to_owned(), |url| url.to_string())
+}
+
+/// Combine the strongest observation and held fence across older URL spellings.
+pub fn seen_remote_ref(
+    store: &Store,
+    remote: &str,
+    name: &RefName,
+) -> Result<Option<tidepack_store::SeenRef>> {
+    let Ok(url) = crate::RemoteUrl::parse(remote) else {
+        return Ok(store.seen_remote_ref(remote, name)?);
+    };
+    let key = url.to_string();
+    let rows = store.seen_ref_aliases(name, |alias| {
+        alias == key || crate::RemoteUrl::parse(alias).is_ok_and(|parsed| parsed.to_string() == key)
+    })?;
+    let Some(mut newest) = rows.first().cloned() else {
+        return Ok(None);
+    };
+    for seen in &rows {
+        if seen.version == newest.version && seen.snapshot != newest.snapshot {
+            return Err(SyncError::RemoteTampered {
+                name: name.to_string(),
+                reason: "equivalent remote URLs have conflicting snapshots at the same version"
+                    .to_owned(),
+            });
+        }
+        newest.fence = newest.fence.max(seen.fence);
+    }
+    Ok(Some(newest))
+}
+
 /// Read `name` from the remote and check it: the sealed record must open,
 /// name this ref and carry the row's numbers, and it must not be older
 /// than (or differ at the same version from) what this machine saw last.
@@ -171,7 +215,19 @@ pub fn check_remote_ref(
     name: &RefName,
     found: Option<&RemoteRef>,
 ) -> Result<Option<RefState>> {
-    let seen = store.seen_remote_ref(remote_name, name)?;
+    let seen = seen_remote_ref(store, remote_name, name)?;
+    let canonical = canonical_remote(remote_name);
+    let observed = store.observed_ref(&canonical, name)?;
+    if let Some(prior) = &observed {
+        let version = found.map_or(0, |r| r.version);
+        if version < prior.version {
+            return Err(SyncError::RemoteRolledBack {
+                name: name.to_string(),
+                seen: prior.version,
+                found: version,
+            });
+        }
+    }
     let Some(found) = found else {
         return match seen {
             Some(seen) => Err(SyncError::RemoteRolledBack {
@@ -198,12 +254,28 @@ pub fn check_remote_ref(
             other => other.to_string(),
         },
     })?;
+    if let Some(prior) = observed
+        && (state.fence < prior.fence
+            || (state.version == prior.version
+                && (state.snapshot.to_string() != prior.snapshot || state.fence != prior.fence)))
+    {
+        return Err(SyncError::RemoteTampered {
+            name: name.to_string(),
+            reason: "the ref disagrees with its last authenticated listing".into(),
+        });
+    }
     if let Some(seen) = seen {
         if found.version < seen.version {
             return Err(SyncError::RemoteRolledBack {
                 name: name.to_string(),
                 seen: seen.version,
                 found: found.version,
+            });
+        }
+        if found.fence < seen.fence {
+            return Err(SyncError::RemoteTampered {
+                name: name.to_string(),
+                reason: format!("its fence went back from {} to {}", seen.fence, found.fence),
             });
         }
         if found.version == seen.version && state.snapshot != seen.snapshot {

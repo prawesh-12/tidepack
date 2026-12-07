@@ -170,7 +170,10 @@ fn remote_gc_check(context: &Context, workspace: Option<&Workspace>) -> Check {
                 Ok(db) => {
                     // Packs are recorded on the next sync's refresh; a
                     // seen ref for this remote proves it holds packs too.
-                    let seen = db.seen_remotes().unwrap_or_default().contains(&url_key);
+                    let seen = db.seen_remotes().unwrap_or_default().iter().any(|alias| {
+                        alias == &url_key
+                            || RemoteUrl::parse(alias).is_ok_and(|u| u.to_string() == url_key)
+                    });
                     let packs = db.remote_pack_count(&url_key).unwrap_or(0) + usize::from(seen);
                     let last = db
                         .meta_get(&format!("remote_gc_ms:{name}"))

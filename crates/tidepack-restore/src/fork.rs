@@ -16,7 +16,7 @@ use tidepack_scan::{FileStat, cache_reusable};
 use tidepack_store::store::now_ms;
 use tidepack_store::{CheckoutRow, CommitOutcome, CommitRequest, RefUpdate, StatRow, Store};
 
-use crate::apply::{DirCache, apply_plan, write_with};
+use crate::apply::{apply_plan, write_with};
 use crate::plan::FileWrite;
 use crate::{RestoreError, RestoreOptions, RestoreStats, Result, SafeRoot, io_at, plan_restore};
 
@@ -44,6 +44,17 @@ pub fn fork(
 ) -> Result<ForkStats> {
     let store = engine.store();
     let target = resolve_target(&source.path, target)?;
+    let store_root = store
+        .dirs()
+        .root()
+        .canonicalize()
+        .map_err(io_at(store.dirs().root().as_os_str().as_encoded_bytes()))?;
+    if target.starts_with(&store_root) {
+        return Err(RestoreError::BadPath {
+            path: target.display().to_string(),
+            reason: "fork target is inside the active store",
+        });
+    }
     if store.db().read_ref(ref_name, store.crypto())?.is_some() {
         return Err(RestoreError::RefExists {
             name: ref_name.as_str().to_owned(),
@@ -163,7 +174,7 @@ impl<'s> ForkSource<'s> {
     /// when it doesn't, so the caller writes it from the store.
     pub(crate) fn write(
         &self,
-        dirs: &DirCache<'_>,
+        root: &SafeRoot,
         file: &FileWrite,
         durable: bool,
     ) -> Result<Option<(FileStat, i64)>> {
@@ -176,7 +187,7 @@ impl<'s> ForkSource<'s> {
         let Some(mut from) = self.open_unchanged(&file.path, row) else {
             return Ok(None);
         };
-        let written = write_with(dirs, file, durable, |out| {
+        let written = write_with(root, file, durable, |out| {
             let cloned = clone(out, &from);
             if !cloned {
                 io::copy(&mut from, out).map_err(io_at(&file.path))?;

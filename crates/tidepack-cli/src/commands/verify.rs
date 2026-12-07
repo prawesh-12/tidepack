@@ -17,7 +17,7 @@ pub fn run(context: &Context, args: VerifyArgs) -> Result<()> {
     // readable meta.db.
     let rebuilt = if args.rebuild_index {
         let (dirs, repo_id) = context.store_location()?;
-        let identities: Vec<Box<dyn age::Identity>> = vec![Box::new(context.identity()?)];
+        let identities = context.unlock_identities_readonly()?;
         let report =
             rebuild_index(&dirs, repo_id, &identities).context("cannot rebuild the index")?;
         print_rebuild(out, &report);
@@ -63,7 +63,10 @@ pub fn run(context: &Context, args: VerifyArgs) -> Result<()> {
 
 fn print_rebuild(out: &Out, report: &RebuildReport) {
     match &report.backup {
-        Some(path) => out.line(format!("old index kept at {}", path.display())),
+        Some(path) => out.line(format!(
+            "old index kept at {}",
+            output::path(path.as_os_str().as_encoded_bytes())
+        )),
         None => out.line("no old index found"),
     }
     out.line(format!(
@@ -180,7 +183,8 @@ fn rebuild_json(report: &RebuildReport) -> Value {
         }),
     };
     json!({
-        "backup": report.backup.as_ref().map(|path| path.display().to_string()),
+        "backup": report.backup.as_ref().map(|path| output::path(path.as_os_str().as_encoded_bytes())),
+        "backup_b64": report.backup.as_ref().map(|path| data_encoding::BASE64.encode(path.as_os_str().as_encoded_bytes())),
         "packs": report.packs,
         "objects": report.objects,
         "snapshots": report.snapshots,

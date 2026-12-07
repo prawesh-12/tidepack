@@ -178,14 +178,14 @@ impl WriteTxn {
     }
 
     /// The keyed id `plaintext` would get.
-    pub fn id_of(&self, plaintext: &[u8]) -> ObjectId {
-        self.crypto.keys.id_key().id(plaintext)
+    pub fn id_of(&self, kind: ObjectKind, plaintext: &[u8]) -> ObjectId {
+        self.crypto.keys.id_key().id(kind, plaintext)
     }
 
     /// Compress and seal in the calling thread, then queue for the writer.
     /// Blocks while the queue is full.
     pub fn put(&self, kind: ObjectKind, plaintext: &[u8]) -> Result<ObjectId> {
-        let id = self.crypto.keys.id_key().id(plaintext);
+        let id = self.id_of(kind, plaintext);
         self.put_with_id(id, kind, plaintext)?;
         Ok(id)
     }
@@ -365,7 +365,7 @@ impl Writer {
         };
         if let Some(open) = slot
             && !open.is_empty()
-            && open.data_len() + entry.stored.len() as u64 > target
+            && (open.footer_full() || open.data_len() + entry.stored.len() as u64 > target)
             && let Some(full) = slot.take()
         {
             self.sealed.push(full.seal()?);

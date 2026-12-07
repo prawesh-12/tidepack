@@ -58,8 +58,7 @@ pub async fn change_owner(
                 name: name.to_string(),
             }
         })?;
-    let held = store
-        .seen_remote_ref(target.remote_name, name)?
+    let held = crate::index::seen_remote_ref(store, target.remote_name, name)?
         .map_or(0, |seen| seen.fence);
     let previous_owner_name = current.owner.as_ref().and(current.owner_name.clone());
 
@@ -209,8 +208,28 @@ pub async fn list_remote_refs(
     remote: &dyn Remote,
     remote_name: &str,
 ) -> Result<Vec<ListedRef>> {
+    let listed = inspect_remote_refs(store, remote, remote_name).await?;
+    store.record_observations(
+        &crate::index::canonical_remote(remote_name),
+        &listed.iter().map(|r| r.state.clone()).collect::<Vec<_>>(),
+    )?;
+    Ok(listed)
+}
+
+pub(crate) async fn inspect_remote_refs(
+    store: &Store,
+    remote: &dyn Remote,
+    remote_name: &str,
+) -> Result<Vec<ListedRef>> {
     connect(store, remote, false).await?;
-    let rows: Vec<RemoteRef> = remote.list_refs().await?;
+    open_listed_refs(store, remote_name, remote.list_refs().await?)
+}
+
+pub(crate) fn open_listed_refs(
+    store: &Store,
+    remote_name: &str,
+    rows: Vec<RemoteRef>,
+) -> Result<Vec<ListedRef>> {
     let mut listed = Vec::with_capacity(rows.len());
     for row in rows {
         let opened = open_ref_record(
@@ -242,6 +261,17 @@ pub async fn list_remote_refs(
         .any(|pair| pair[0].state.name == pair[1].state.name)
     {
         return Err(SyncError::corrupt("the remote lists one ref twice"));
+    }
+    let canonical = crate::index::canonical_remote(remote_name);
+    for known in store.known_remote_names(&canonical, |alias| {
+        crate::index::canonical_remote(alias) == canonical
+    })? {
+        if listed
+            .binary_search_by(|row| row.state.name.cmp(&known))
+            .is_err()
+        {
+            check_remote_ref(store, remote_name, &known, None)?;
+        }
     }
     Ok(listed)
 }

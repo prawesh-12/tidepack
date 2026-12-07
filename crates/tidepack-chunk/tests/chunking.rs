@@ -26,7 +26,7 @@ fn second_keys() -> ChunkKeys {
 }
 
 fn id_key() -> IdKey {
-    IdKey::from_bytes([0x42; 32])
+    IdKey::from_bytes([0x42; 32], tidepack_core::IdVersion::KindV2)
 }
 
 fn chunk_all(data: &[u8], params: &ChunkParams, keys: &ChunkKeys) -> Vec<RawChunk> {
@@ -175,6 +175,17 @@ fn size_rule_table() {
             .iter()
             .all(|chunk| chunk.data.len() <= params.max_len as usize)
     );
+
+    let shrunk = &over[..1_048_576];
+    let stale_hint = chunk_reader(shrunk, over.len() as u64, &params, &keys, &id_key())
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(
+        stale_hint.len(),
+        1,
+        "a file that shrank still obeys the size rule"
+    );
+    assert_eq!(stale_hint[0].id, id_key().for_chunk(shrunk));
 
     // file_grew_after_stat_uses_cdc: the size rule follows the bytes actually
     // read, not a stale size hint, so no chunk can exceed the reader's cap.

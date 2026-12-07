@@ -7,7 +7,6 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -101,17 +100,19 @@ pub(crate) fn apply_plan(
     // 1. Temp files a killed restore left, then paths whose type changes.
     for path in &plan.stale_temps {
         root.remove_all(path)?;
+        sync_parent(&root, path, options.durable)?;
     }
     for path in &plan.remove {
         root.remove_all(path)?;
+        sync_parent(&root, path, options.durable)?;
     }
     // 2. Folders, created 0o700; their real mode is set last.
     for path in &plan.mkdirs {
         root.mkdir_all(path)?;
+        sync_parent(&root, path, options.durable)?;
         stats.folders_created += 1;
     }
     // 3. Files, in parallel, in the order their first chunks sit in packs.
-    let dirs = DirCache::new(&root);
     let store = engine.store();
     let ordered = pack_order(store, &plan.writes)?;
     let written = AtomicU64::new(0);
@@ -121,12 +122,12 @@ pub(crate) fn apply_plan(
         .par_iter()
         .map(|file| {
             let copied = match source {
-                Some(source) => source.write(&dirs, file, options.durable)?,
+                Some(source) => source.write(&root, file, options.durable)?,
                 None => None,
             };
             let stat = match copied {
                 Some(stat) => stat,
-                None => write_file(store, &dirs, file, options.durable)?,
+                None => write_file(store, &root, file, options.durable)?,
             };
             written.fetch_add(file.size, Ordering::Relaxed);
             if done.fetch_add(1, Ordering::Relaxed) + 1 == half {
@@ -137,31 +138,43 @@ pub(crate) fn apply_plan(
         .collect::<Result<_>>()?;
     stats.files_written = ordered.len() as u64;
     stats.bytes_written = written.into_inner();
-    for file in &plan.fixups {
-        let stat = match fix_file(&dirs, file)? {
-            Some(stat) => stat,
-            None => write_file(store, &dirs, file, options.durable)?,
-        };
-        rows.push(row(plan, file, stat));
-        stats.files_fixed += 1;
+    if let Some((file, bytes)) = &plan.bound_settings {
+        write_with(&root, file, true, |out| {
+            out.write_all(bytes).map_err(io_at(&file.path))?;
+            Ok(bytes.len() as u64)
+        })?;
+        stats.bytes_written += file.size;
+        stats.files_written += 1;
+    }
+    for (file, expected) in &plan.fixups {
+        if fix_file(&root, file, expected, options.durable)? {
+            stats.files_fixed += 1;
+        } else {
+            let stat = write_file(store, &root, file, options.durable)?;
+            rows.push(row(plan, file, stat));
+            stats.files_written += 1;
+            stats.bytes_written += file.size;
+        }
     }
     // 4. Symlinks.
     for (path, target) in &plan.symlinks {
-        write_symlink(&dirs, path, target)?;
+        write_symlink(&root, path, target, options.durable)?;
         stats.symlinks_written += 1;
     }
     // 5. In-scope paths the target doesn't have.
     for path in &plan.deletes {
         root.remove_all(path)?;
+        sync_parent(&root, path, options.durable)?;
         stats.paths_deleted += 1;
     }
     // 6. Folder modes, deepest first, so a read-only folder is locked only
     // once its children are in place.
     for (path, mode) in &plan.dir_perms {
-        set_mode(&root.open_dir(path)?, *mode, path)?;
-    }
-    if options.durable {
-        dirs.sync_all()?;
+        let dir = root.open_dir(path)?;
+        set_mode(&dir, *mode, path)?;
+        if options.durable {
+            sync_dir(&dir, path)?;
+        }
     }
     Ok((stats, rows))
 }
@@ -200,39 +213,16 @@ fn pack_order<'a>(store: &Store, files: &'a [FileWrite]) -> Result<Vec<&'a FileW
     Ok(ordered)
 }
 
-/// Open parent folders, shared by the writing threads.
-pub(crate) struct DirCache<'r> {
-    root: &'r SafeRoot,
-    open: Mutex<HashMap<Vec<u8>, Arc<OwnedFd>>>,
+fn sync_dir(dir: &OwnedFd, path: &[u8]) -> Result<()> {
+    rustix::fs::fsync(dir).map_err(|errno| io_at(path)(errno.into()))
 }
 
-impl<'r> DirCache<'r> {
-    fn new(root: &'r SafeRoot) -> Self {
-        Self {
-            root,
-            open: Mutex::new(HashMap::new()),
-        }
+fn sync_parent(root: &SafeRoot, path: &[u8], durable: bool) -> Result<()> {
+    if durable {
+        let parent = split_parent(path).0;
+        sync_dir(&root.open_dir(parent)?, parent)?;
     }
-
-    fn get(&self, relative: &[u8]) -> Result<Arc<OwnedFd>> {
-        if let Some(dir) = self.lock().get(relative) {
-            return Ok(dir.clone());
-        }
-        let dir = Arc::new(self.root.open_dir(relative)?);
-        self.lock().insert(relative.to_vec(), dir.clone());
-        Ok(dir)
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Vec<u8>, Arc<OwnedFd>>> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn sync_all(&self) -> Result<()> {
-        for (path, dir) in self.lock().iter() {
-            rustix::fs::fsync(dir.as_ref()).map_err(|errno| io_at(path)(errno.into()))?;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// A temp file or link, removed on drop unless it was renamed into place.
@@ -279,16 +269,42 @@ fn temp_name(name: &[u8]) -> Result<Vec<u8>> {
     Ok([b".", kept, TEMP_MARK, hex::encode(random).as_bytes()].concat())
 }
 
+fn create_temp<'d, T>(
+    parent: &'d OwnedFd,
+    name: &[u8],
+    path: &[u8],
+    mut create: impl FnMut(&[u8]) -> rustix::io::Result<T>,
+) -> Result<(TempName<'d>, T)> {
+    for _ in 0..16 {
+        let candidate = temp_name(name)?;
+        match create(&candidate) {
+            Ok(value) => {
+                return Ok((
+                    TempName {
+                        parent,
+                        name: candidate,
+                        armed: true,
+                    },
+                    value,
+                ));
+            }
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(errno) => return Err(io_at(path)(errno.into())),
+        }
+    }
+    Err(io_at(path)(rustix::io::Errno::EXIST.into()))
+}
+
 /// Write one file from the store to a temp name, check its size, set mode
 /// and mtime, and rename it into place. Returns its stats and the
 /// stat-cache time.
 fn write_file(
     store: &Store,
-    dirs: &DirCache<'_>,
+    root: &SafeRoot,
     file: &FileWrite,
     durable: bool,
 ) -> Result<(FileStat, i64)> {
-    write_with(dirs, file, durable, |out| {
+    write_with(root, file, durable, |out| {
         let mut got = 0u64;
         for id in &file.chunks {
             let bytes = store.get(id)?;
@@ -302,25 +318,21 @@ fn write_file(
 /// The temp-name, size-check, mode, mtime and rename rules for one file;
 /// `fill` writes the content and returns how many bytes it wrote.
 pub(crate) fn write_with(
-    dirs: &DirCache<'_>,
+    root: &SafeRoot,
     file: &FileWrite,
     durable: bool,
     fill: impl FnOnce(&mut File) -> Result<u64>,
 ) -> Result<(FileStat, i64)> {
     let (parent_path, name) = split_parent(&file.path);
-    let parent = dirs.get(parent_path)?;
-    let temp = TempName {
-        parent: &parent,
-        name: temp_name(name)?,
-        armed: true,
-    };
-    let fd = rustix::fs::openat(
-        parent.as_ref(),
-        &temp.name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|errno| io_at(&file.path)(errno.into()))?;
+    let parent = root.open_dir(parent_path)?;
+    let (mut temp, fd) = create_temp(&parent, name, &file.path, |candidate| {
+        rustix::fs::openat(
+            &parent,
+            candidate,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+    })?;
     let mut out = File::from(fd);
     let at = io_at(&file.path);
     let got = fill(&mut out)?;
@@ -337,38 +349,40 @@ pub(crate) fn write_with(
         out.sync_all().map_err(io_at(&file.path))?;
     }
     let cached_at = now_ns();
-    rustix::fs::renameat(parent.as_ref(), &temp.name, parent.as_ref(), name)
-        .map_err(|errno| at(errno.into()))?;
-    let mut temp = temp;
+    rustix::fs::renameat(&parent, &temp.name, &parent, name).map_err(|errno| at(errno.into()))?;
     temp.armed = false;
+    if durable {
+        sync_dir(&parent, parent_path)?;
+    }
     // Renaming changes ctime, so the stats are read after it, from the
     // still-open file.
     let metadata = out.metadata().map_err(io_at(&file.path))?;
     Ok((FileStat::from_metadata(&metadata), cached_at))
 }
 
-/// Fix mode and mtime of a file whose content is already right. `None`
-/// when it can't be opened as a regular file; the caller rewrites it.
-fn fix_file(dirs: &DirCache<'_>, file: &FileWrite) -> Result<Option<(FileStat, i64)>> {
+/// Fix mode and mtime of a file whose content is already right. Returns false
+/// if the file no longer matches the scan, the caller rewrites it.
+fn fix_file(root: &SafeRoot, file: &FileWrite, expected: &FileStat, durable: bool) -> Result<bool> {
     let (parent_path, name) = split_parent(&file.path);
-    let parent = dirs.get(parent_path)?;
+    let parent = root.open_dir(parent_path)?;
     let Ok(fd) = rustix::fs::openat(
-        parent.as_ref(),
+        &parent,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
-        return Ok(None);
+        return Ok(false);
     };
     let opened = File::from(fd);
     let metadata = opened.metadata().map_err(io_at(&file.path))?;
-    if !metadata.is_file() {
-        return Ok(None);
+    if !metadata.is_file() || FileStat::from_metadata(&metadata) != *expected {
+        return Ok(false);
     }
-    let cached_at = now_ns();
     finish(&opened, file).map_err(io_at(&file.path))?;
-    let metadata = opened.metadata().map_err(io_at(&file.path))?;
-    Ok(Some((FileStat::from_metadata(&metadata), cached_at)))
+    if durable {
+        opened.sync_all().map_err(io_at(&file.path))?;
+    }
+    Ok(true)
 }
 
 /// Mode, then mtime: the mtime must be the last change to the file.
@@ -388,21 +402,18 @@ fn system_time(sec: i64, nsec: u32) -> SystemTime {
 }
 
 /// Create the link under a temp name, then rename it over whatever is there.
-fn write_symlink(dirs: &DirCache<'_>, path: &[u8], target: &[u8]) -> Result<()> {
+fn write_symlink(root: &SafeRoot, path: &[u8], target: &[u8], durable: bool) -> Result<()> {
     let (parent_path, name) = split_parent(path);
-    let parent = dirs.get(parent_path)?;
-    let temp = TempName {
-        parent: &parent,
-        name: temp_name(name)?,
-        armed: false,
-    };
-    rustix::fs::symlinkat(target, parent.as_ref(), &temp.name)
-        .map_err(|errno| io_at(path)(errno.into()))?;
-    let mut temp = temp;
-    temp.armed = true;
-    rustix::fs::renameat(parent.as_ref(), &temp.name, parent.as_ref(), name)
+    let parent = root.open_dir(parent_path)?;
+    let (mut temp, ()) = create_temp(&parent, name, path, |candidate| {
+        rustix::fs::symlinkat(target, &parent, candidate)
+    })?;
+    rustix::fs::renameat(&parent, &temp.name, &parent, name)
         .map_err(|errno| io_at(path)(errno.into()))?;
     temp.armed = false;
+    if durable {
+        sync_dir(&parent, parent_path)?;
+    }
     Ok(())
 }
 
@@ -414,20 +425,15 @@ fn set_mode(dir: &OwnedFd, mode: u32, path: &[u8]) -> Result<()> {
 /// Create a probe file and look for it under its upper-case name.
 fn case_insensitive(root: &SafeRoot) -> Result<bool> {
     let dir = root.open_dir(b"")?;
-    let name = temp_name(b"tidepack-case-probe")?;
-    let fd = rustix::fs::openat(
-        &dir,
-        &name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .map_err(|errno| io_at(&name)(errno.into()))?;
+    let (probe, fd) = create_temp(&dir, b"tidepack-case-probe", b"", |candidate| {
+        rustix::fs::openat(
+            &dir,
+            candidate,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+    })?;
     drop(fd);
-    let probe = TempName {
-        parent: &dir,
-        name,
-        armed: true,
-    };
     let upper = probe.name.to_ascii_uppercase();
     let folds = rustix::fs::statat(&dir, &upper, AtFlags::SYMLINK_NOFOLLOW).is_ok();
     drop(probe);

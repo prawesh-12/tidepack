@@ -34,6 +34,42 @@ pub struct SeenRef {
     pub fence: u64,
 }
 
+/// An authenticated listing is independent of successful synchronization and ownership.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservedRef {
+    pub version: u64,
+    pub fence: u64,
+    pub snapshot: String,
+}
+
+fn check_same_version(
+    tx: &Transaction<'_>,
+    remote: &str,
+    name: &RefName,
+    snapshot: ObjectId,
+    version: u64,
+) -> Result<()> {
+    let clashes:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_refs WHERE remote=?1 AND ref_name=?2 AND version=?3 AND snapshot != ?4)",
+        params![remote,name.as_str(),version as i64,snapshot.as_bytes().as_slice()],|r|r.get(0))?;
+    if clashes {
+        return Err(StoreError::corrupt(
+            None,
+            None,
+            "same remote ref version has different snapshots",
+        ));
+    }
+    Ok(())
+}
+
+fn observation_key(remote: &str, name: &RefName) -> String {
+    format!("observed_ref:{}:{}:{}", remote.len(), remote, name)
+}
+
+fn decode_observed(bytes: &[u8]) -> Result<ObservedRef> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| StoreError::corrupt(None, None, "invalid saved remote observation"))
+}
+
 /// One pack newly found on a remote, with its opened footer.
 #[derive(Debug, Clone)]
 pub struct IndexedPack {
@@ -160,6 +196,98 @@ impl Store {
         .transpose()
     }
 
+    pub fn observed_ref(&self, remote: &str, name: &RefName) -> Result<Option<ObservedRef>> {
+        self.db()
+            .meta_get(&observation_key(remote, name))?
+            .as_deref()
+            .map(decode_observed)
+            .transpose()
+    }
+
+    /// Names authenticated by a sync or previous complete listing.
+    pub fn known_remote_names(
+        &self,
+        canonical: &str,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<RefName>> {
+        let db = self.db();
+        let conn = db.conn();
+        let mut names = std::collections::BTreeSet::new();
+        let mut synced = conn.prepare("SELECT remote,ref_name FROM remote_refs")?;
+        let mut rows = synced.query([])?;
+        while let Some(row) = rows.next()? {
+            if matches(&row.get::<_, String>(0)?) {
+                names.insert(
+                    RefName::parse(&row.get::<_, String>(1)?).map_err(|_| {
+                        StoreError::corrupt(None, None, "invalid remembered ref name")
+                    })?,
+                );
+            }
+        }
+        let prefix = format!("observed_ref:{}:{}:", canonical.len(), canonical);
+        let mut observed = conn.prepare(
+            "SELECT substr(key,length(?1)+1) FROM meta WHERE substr(key,1,length(?1))=?1",
+        )?;
+        for row in observed.query_map([prefix], |r| r.get::<_, String>(0))? {
+            names.insert(
+                RefName::parse(&row?)
+                    .map_err(|_| StoreError::corrupt(None, None, "invalid observed ref name"))?,
+            );
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    pub fn record_observations(&self, remote: &str, refs: &[crate::RefState]) -> Result<()> {
+        self.write_db(|tx| {
+            let prefix = format!("observed_ref:{}:{}:", remote.len(),remote);
+            let names: std::collections::HashSet<_> = refs.iter().map(|state|state.name.as_str()).collect();
+            let mut prior_names=tx.prepare("SELECT substr(key,length(?1)+1) FROM meta WHERE substr(key,1,length(?1))=?1")?;
+            for row in prior_names.query_map([prefix],|r| r.get::<_,String>(0))? {
+                if !names.contains(row?.as_str()) {
+                    return Err(StoreError::corrupt(None,None,"ref listing omitted a previously observed ref"));
+                }
+            }
+            for state in refs {
+                let key = observation_key(remote, &state.name);
+                let prior: Option<Vec<u8>> = tx.query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0)).optional()?;
+                let observed = ObservedRef { version: state.version, fence: state.fence, snapshot: state.snapshot.to_string() };
+                if let Some(bytes) = prior {
+                    let prior = decode_observed(&bytes)?;
+                    if observed == prior { continue; }
+                    if observed.version <= prior.version || observed.fence < prior.fence {
+                        return Err(StoreError::corrupt(None,None,"remote ref disagrees with an authenticated observation"));
+                    }
+                }
+                let bytes = serde_json::to_vec(&observed).map_err(std::io::Error::other)?;
+                tx.execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,bytes])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn seen_ref_aliases(
+        &self,
+        name: &RefName,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<SeenRef>> {
+        let db = self.db();
+        let mut stmt = db.conn().prepare_cached(
+            "SELECT remote, snapshot, version, fence FROM remote_refs WHERE ref_name = ?1 ORDER BY version DESC"
+        )?;
+        let mut rows = stmt.query([name.as_str()])?;
+        let mut seen = Vec::new();
+        while let Some(row) = rows.next()? {
+            if matches(&row.get::<_, String>(0)?) {
+                seen.push(SeenRef {
+                    snapshot: blob_id(&row.get::<_, Vec<u8>>(1)?)?,
+                    version: row.get::<_, i64>(2)? as u64,
+                    fence: row.get::<_, i64>(3)? as u64,
+                });
+            }
+        }
+        Ok(seen)
+    }
+
     /// Remember a ref state seen on `remote`. Never moves backwards: a
     /// lower version than the one recorded is ignored. The held fence is
     /// left as it is (0 for a ref first seen now).
@@ -171,6 +299,7 @@ impl Store {
         version: u64,
     ) -> Result<()> {
         self.write_db(|tx| {
+            check_same_version(tx, remote, name, snapshot, version)?;
             tx.execute(
                 "INSERT INTO remote_refs(remote, ref_name, snapshot, version, fence)
                  VALUES (?1, ?2, ?3, ?4, 0)
@@ -191,11 +320,12 @@ impl Store {
     /// ref state that came with it (a claim, or giving the ref up).
     pub fn hold_fence(&self, remote: &str, name: &RefName, seen: SeenRef) -> Result<()> {
         self.write_db(|tx| {
+            check_same_version(tx, remote, name, seen.snapshot, seen.version)?;
             tx.execute(
                 "INSERT INTO remote_refs(remote, ref_name, snapshot, version, fence)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(remote, ref_name) DO UPDATE
-                   SET snapshot = ?3, version = ?4, fence = ?5 WHERE version <= ?4",
+                   SET snapshot = ?3, version = ?4, fence = MAX(fence,?5) WHERE version <= ?4",
                 params![
                     remote,
                     name.as_str(),
@@ -295,8 +425,17 @@ impl Store {
         write: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         self.db().check_writable()?;
-        let _lock = StoreLock::acquire(&self.dirs().lock_file(), LOCK_TIMEOUT)?;
+        let lock = StoreLock::acquire(&self.dirs().lock_file(), LOCK_TIMEOUT)?;
+        self.write_under_lock(&lock, write)
+    }
+
+    pub(crate) fn write_under_lock<T>(
+        &self,
+        _lock: &StoreLock,
+        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut db = MetaDb::open(&self.dirs().meta_db())?;
+        db.check_writable()?;
         let tx = db
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;

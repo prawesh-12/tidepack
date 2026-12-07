@@ -1,6 +1,6 @@
 //! What every command needs: where things live, the workspace, its store.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -51,6 +51,30 @@ impl Context {
             .context("cannot load this machine's identity")
     }
 
+    pub fn unlock_identities(&self) -> Result<Vec<Box<dyn age::Identity>>> {
+        self.identities_with(load_or_create_identity)
+    }
+
+    pub fn unlock_identities_readonly(&self) -> Result<Vec<Box<dyn age::Identity>>> {
+        self.identities_with(tidepack_store::keys::load_identity)
+    }
+
+    fn identities_with(
+        &self,
+        native: fn(&Path) -> Result<age::pq::Identity, tidepack_store::KeyError>,
+    ) -> Result<Vec<Box<dyn age::Identity>>> {
+        let identity: Box<dyn age::Identity> = match &self.global.unlock_file {
+            Some(path) => Box::new(
+                tidepack_store::keys::load_passphrase_identity(path)
+                    .context("cannot read the unlock file")?,
+            ),
+            None => Box::new(
+                native(self.paths.config_dir()).context("cannot load this machine's identity")?,
+            ),
+        };
+        Ok(vec![identity])
+    }
+
     /// Where this workspace's store lives, without opening it.
     pub fn store_location(&self) -> Result<(StoreDirs, RepoId)> {
         let workspace = config::discover(&self.start_dir()?)?;
@@ -65,13 +89,22 @@ impl Context {
     /// Open the workspace found walking up from `dir` (agent hooks name
     /// their working folder on stdin, which may differ from ours).
     pub fn open_at(&self, dir: &std::path::Path) -> Result<Opened> {
-        let workspace = config::discover(dir)?;
+        self.open_workspace(config::discover(dir)?, false)
+    }
+
+    pub fn open_workspace(&self, workspace: config::Workspace, readonly: bool) -> Result<Opened> {
         let repo_id = workspace.config.repo_id()?;
-        let identity: Box<dyn age::Identity> = Box::new(self.identity()?);
-        let store = Store::open(&self.paths, repo_id, &[identity]).with_context(|| {
-            format!("cannot open the store for workspace '{}'", workspace.name())
-        })?;
-        let machine = config::machine(self.paths.config_dir())?;
+        let store = if readonly {
+            Store::open_readonly(&self.paths, repo_id, &self.unlock_identities_readonly()?)
+        } else {
+            Store::open(&self.paths, repo_id, &self.unlock_identities()?)
+        }
+        .with_context(|| format!("cannot open the store for workspace '{}'", workspace.name()))?;
+        let machine = if readonly {
+            config::read_machine(self.paths.config_dir())?
+        } else {
+            config::machine(self.paths.config_dir())?
+        };
         let engine = Engine::new(
             Arc::new(store),
             Machine {

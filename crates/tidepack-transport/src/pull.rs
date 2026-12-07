@@ -79,7 +79,7 @@ pub async fn pull(
         record_seen(store, target.remote_name, name, &state)?;
         return Ok(report);
     }
-    let seen = store.seen_remote_ref(target.remote_name, name)?;
+    let seen = crate::index::seen_remote_ref(store, target.remote_name, name)?;
 
     let mut fetcher = Fetcher {
         store,
@@ -260,7 +260,14 @@ pub async fn pull(
             method: snapshot.method,
         })
         .collect();
-    let committed = store.begin_write()?.commit(CommitRequest {
+    let txn = store.begin_write()?;
+    // GC can run between staging batches. Only reachable dependencies of
+    // snapshots we actually kept are required at the publication boundary.
+    validate_staged(
+        store,
+        std::iter::once(wanted).chain(chain.iter().map(|(id, ..)| *id)),
+    )?;
+    let committed = txn.commit(CommitRequest {
         ref_update: Some(ref_update),
         extra_ref_updates: extra,
         imported,
@@ -277,6 +284,40 @@ pub async fn pull(
     report.objects_fetched = fetcher.objects;
     report.bytes_fetched = fetcher.bytes;
     Ok(report)
+}
+
+fn validate_staged(store: &Store, snapshots: impl Iterator<Item = ObjectId>) -> Result<()> {
+    let mut roots = Vec::new();
+    for id in snapshots {
+        let snapshot = store.get_snapshot(&id)?;
+        roots.push(snapshot.root);
+        roots.extend(snapshot.sessions);
+    }
+    let mut seen = HashSet::new();
+    let mut chunks = HashSet::new();
+    while let Some(tree) = roots.pop() {
+        if !seen.insert(tree) {
+            continue;
+        }
+        // The decoded tree cache can outlive an unreferenced pack.
+        if !store.has(&tree)? {
+            return Err(tidepack_store::StoreError::NotFound(tree).into());
+        }
+        for entry in store.get_tree(&tree)?.entries() {
+            match entry {
+                Entry::Dir { tree, .. } => roots.push(*tree),
+                Entry::File { chunks: ids, .. } => chunks.extend(ids),
+                Entry::Symlink { .. } => {}
+            }
+        }
+    }
+    let chunks: Vec<ObjectId> = chunks.into_iter().collect();
+    for (id, location) in chunks.iter().zip(store.db().lookup_many(&chunks)?) {
+        if location.is_none_or(|loc| loc.kind != ObjectKind::Chunk) {
+            return Err(tidepack_store::StoreError::NotFound(*id).into());
+        }
+    }
+    Ok(())
 }
 
 /// Write buffered objects in one short transaction (the store lock
@@ -311,33 +352,48 @@ async fn fetch_closure(
         roots.push(sessions);
     }
     let mut chunks: Vec<ObjectId> = Vec::new();
-    let mut frontier = absent(store, roots.into_iter().filter(|id| seen_trees.insert(*id)))?;
+    let mut frontier: Vec<_> = roots
+        .into_iter()
+        .filter(|id| seen_trees.insert(*id))
+        .collect();
     while !frontier.is_empty() {
         let mut found = Vec::new();
+        let mut descend = |tree: &Tree| {
+            for entry in tree.entries() {
+                match entry {
+                    Entry::Dir { tree, .. } if seen_trees.insert(*tree) => found.push(*tree),
+                    Entry::File { chunks: ids, .. } => chunks.extend(
+                        ids.iter()
+                            .copied()
+                            .filter(|chunk| seen_chunks.insert(*chunk)),
+                    ),
+                    _ => {}
+                }
+            }
+        };
+        let locations = store.db().lookup_many(&frontier)?;
+        let mut missing = Vec::new();
+        for (id, location) in frontier.into_iter().zip(locations) {
+            if location.is_some() {
+                // Earlier batches may have landed this tree before its children.
+                descend(store.get_tree(&id)?.as_ref());
+            } else {
+                missing.push(id);
+            }
+        }
         fetcher
-            .fetch(&frontier, ObjectKind::Tree, |id, stored, plain| {
+            .fetch(&missing, ObjectKind::Tree, |id, stored, plain| {
                 let tree = Tree::decode(&plain)
                     .map_err(|error| SyncError::corrupt(format!("tree {id}: {error}")))?;
-                for entry in tree.entries() {
-                    match entry {
-                        Entry::Dir { tree, .. } if seen_trees.insert(*tree) => found.push(*tree),
-                        Entry::File { chunks: ids, .. } => chunks.extend(
-                            ids.iter()
-                                .copied()
-                                .filter(|chunk| seen_chunks.insert(*chunk)),
-                        ),
-                        _ => {}
-                    }
-                }
+                descend(&tree);
                 sink(StoredEntry {
                     id,
                     kind: ObjectKind::Tree,
                     stored,
-                })?;
-                Ok(())
+                })
             })
             .await?;
-        frontier = absent(store, found)?;
+        frontier = found;
     }
     let chunks = absent(store, chunks)?;
     fetcher

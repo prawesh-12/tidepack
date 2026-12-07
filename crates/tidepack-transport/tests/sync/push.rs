@@ -502,31 +502,31 @@ async fn remote_index_refresh() {
 /// for gc), instead of committing references on a dead lease.
 #[tokio::test]
 async fn lost_lease_aborts_push_without_committing() {
-    let world = super::world();
-    write(&world.ws, "big.bin", &random_bytes(3, 300_000));
-    let _head = snap(&world.a, &world.ws);
-    let remote = Recorder::refusing_renews(world.remote(), Duration::from_millis(400));
-    let options = PushOptions {
-        lease_ttl: Duration::from_millis(600),
-        lease_renew_after: Duration::from_millis(100),
-        ..Default::default()
-    };
-    let err = push(
-        world.a.store(),
-        remote,
-        &target(&world.a, &main_ref()),
-        options,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, SyncError::LeaseLost), "{err:?}");
-    // Nothing was committed: a fresh machine finds no ref to pull.
-    let b = world.machine("desk");
-    assert!(
-        pull(b.store(), world.remote().as_ref(), &target(&b, &main_ref()))
-            .await
-            .is_err()
-    );
+    let delay = Duration::from_millis(400);
+    for (put_delay, reply_delay) in [(delay, None), (Duration::ZERO, Some(delay))] {
+        let world = super::world();
+        write(&world.ws, "big.bin", &random_bytes(3, 300_000));
+        snap(&world.a, &world.ws);
+        let remote = Recorder::stalled_lease(world.remote(), put_delay, reply_delay);
+        let options = PushOptions {
+            lease_ttl: Duration::from_millis(600),
+            lease_renew_after: Duration::ZERO,
+            ..Default::default()
+        };
+        let err = push(
+            world.a.store(),
+            remote.clone(),
+            &target(&world.a, &main_ref()),
+            options,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SyncError::LeaseLost), "{err:?}");
+        let calls = remote.methods();
+        assert!(calls.iter().any(|m| m == "lease_renew"));
+        assert!(!calls.iter().any(|m| m == "cas_ref"), "{calls:?}");
+        assert!(world.remote_side().list_refs().unwrap().is_empty());
+    }
 }
 
 /// WHEN a pack the push counted as present vanishes mid-push (a gc
@@ -581,4 +581,68 @@ async fn push_recovers_when_counted_pack_vanishes_mid_push() {
     restore_into(&check, &folder, v2);
     assert_eq!(fs::read(folder.join("big.bin")).unwrap().len(), 400_000);
     assert_eq!(fs::read(folder.join("small.txt")).unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn whole_pack_does_not_publish_an_unrelated_object() {
+    let world = super::world();
+    let store = world.a.store();
+    let data = random_bytes(64, 8000);
+    let txn = store.begin_write().unwrap();
+    txn.put(ObjectKind::Chunk, &data).unwrap();
+    let other = txn.put(ObjectKind::Chunk, b"other ref's note").unwrap();
+    txn.commit(Default::default()).unwrap();
+    write(&world.ws, "selected", &data);
+    let head = snap(&world.a, &world.ws);
+    let remote = Recorder::new(world.remote());
+    push(
+        store,
+        remote.clone(),
+        &target(&world.a, &main_ref()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        remote
+            .landed
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|bytes| !pack_objects(store, bytes).contains(&other))
+    );
+    let check = world.machine("check");
+    pull(check.store(), remote.as_ref(), &target(&check, &main_ref()))
+        .await
+        .unwrap();
+    let out = world.env.workspace("restored");
+    restore_into(&check, &out, head);
+    assert_eq!(fs::read(out.join("selected")).unwrap(), data);
+}
+
+#[tokio::test]
+async fn first_push_replaces_a_new_pack_that_disappeared_before_commit() {
+    let world = super::world();
+    let data = random_bytes(73, 8000);
+    write(&world.ws, "new", &data);
+    let head = snap(&world.a, &world.ws);
+    let store = world.a.store();
+    let id = store.crypto().keys.id_key().for_chunk(&data);
+    let pack = store.db().lookup(&id).unwrap().unwrap().pack_id;
+    let remote = Recorder::vanishing(world.remote(), pack);
+    push(
+        store,
+        remote.clone(),
+        &target(&world.a, &main_ref()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let check = world.machine("check");
+    pull(check.store(), remote.as_ref(), &target(&check, &main_ref()))
+        .await
+        .unwrap();
+    let out = world.env.workspace("restored");
+    restore_into(&check, &out, head);
+    assert_eq!(fs::read(out.join("new")).unwrap(), data);
 }

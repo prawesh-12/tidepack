@@ -29,7 +29,7 @@ fn chunk_1gib(criterion: &mut Criterion) {
     let params = ChunkParams::default();
     let keys = ChunkKeys::from_parts(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef, [0x24; 32])
         .expect("fixed test key");
-    let id_key = IdKey::from_bytes([0x42; 32]);
+    let id_key = IdKey::from_bytes([0x42; 32], tidepack_core::IdVersion::KindV2);
 
     let mut group = criterion.benchmark_group("chunk_1gib");
     group.throughput(Throughput::Bytes(data.len() as u64));

@@ -103,7 +103,7 @@ pub(crate) fn build_trees(
         }
         let tree = builder.build().map_err(|error| bad(folder, error))?;
         let bytes = tree.encode();
-        let id = txn.id_of(&bytes);
+        let id = txn.id_of(ObjectKind::Tree, &bytes);
         counts.trees += 1;
         if !exists(&id) {
             counts.new_trees += 1;

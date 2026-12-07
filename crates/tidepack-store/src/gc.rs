@@ -9,7 +9,7 @@ use rusqlite::params;
 use tidepack_core::{Entry, ObjectId};
 
 use crate::db::{SnapshotRow, blob_id};
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::lock::{LOCK_TIMEOUT, StoreLock};
 use crate::pack::{PackId, PackReader};
 use crate::storage::PackInfo;
@@ -208,11 +208,19 @@ pub fn mark_live(store: &Store) -> Result<HashSet<ObjectId>> {
     let mut stack: Vec<ObjectId> = Vec::new();
     for row in &rows {
         live.insert(row.id);
-        stack.push(row.root);
+
         // Propagate: a snapshot that cannot be read here might carry a
         // sessions tree whose packs would otherwise mark as dead and
         // be swept while still recoverable.
         let snapshot = store.get_snapshot(&row.id)?;
+        if snapshot.root != row.root {
+            return Err(StoreError::corrupt(
+                None,
+                Some(row.id),
+                "snapshot index root mismatch; rebuild the index",
+            ));
+        }
+        stack.push(snapshot.root);
         if let Some(sessions) = snapshot.sessions {
             stack.push(sessions);
         }
@@ -446,7 +454,8 @@ fn sweep_packs(
         // checks and the row deletes. The eligibility stats above are
         // only a prefilter; packs found live again or blocked by a
         // lease stay candidates for the next run.
-        let (to_delete, kept): (Vec<PackId>, Vec<PackId>) = store.write_db(|tx| {
+        let lock = StoreLock::acquire(&store.dirs().lock_file(), LOCK_TIMEOUT)?;
+        let (to_delete, kept): (Vec<PackId>, Vec<PackId>) = store.write_under_lock(&lock, |tx| {
             // A push holds its lease while it decides what is missing.
             // If it saw a candidate pack as present it will not upload
             // those objects again, so any active lease keeps the batch.
@@ -462,6 +471,9 @@ fn sweep_packs(
             let mut to_delete = Vec::new();
             let mut kept = Vec::new();
             for pack in &batch {
+                let eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM gc_candidates WHERE pack_id=?1 AND marked_ms<=?2)",
+                    params![pack.0.as_slice(), now_ms.saturating_sub(grace_ms) as i64], |row| row.get(0))?;
+                if !eligible { kept.push(*pack); continue; }
                 let mut stmt = tx.prepare_cached("SELECT id FROM objects WHERE pack_id = ?1")?;
                 let ids: Vec<ObjectId> = stmt
                     .query_map(params![pack.0.as_slice()], |row| row.get::<_, Vec<u8>>(0))?
@@ -485,6 +497,9 @@ fn sweep_packs(
                     params![pack.0.as_slice()],
                 )?;
                 to_delete.push(*pack);
+            }
+            if !to_delete.is_empty() {
+                tx.execute("DELETE FROM stat_cache", [])?;
             }
             Ok((to_delete, kept))
         })?;
@@ -514,12 +529,6 @@ fn sweep_packs(
             deleted.push(pack);
         }
     }
-    if !deleted.is_empty() {
-        store.write_db(|tx| {
-            tx.execute("DELETE FROM stat_cache", [])?;
-            Ok(())
-        })?;
-    }
     Ok((deleted, freed, waiting))
 }
 
@@ -536,7 +545,12 @@ fn sweep_orphans(store: &Store) -> Result<usize> {
     let mut removed = 0usize;
     for (name, path) in crate::verify::pack_files(&store.dirs().packs())? {
         let is_known = name.parse::<PackId>().is_ok_and(|id| known.contains(&id));
-        if !is_known {
+        if !is_known
+            && store
+                .db()
+                .meta_get(&format!("quarantined_pack:{name}"))?
+                .is_none()
+        {
             fs::remove_file(&path)?;
             removed += 1;
             if let Some(dir) = path.parent()
@@ -721,8 +735,7 @@ mod tests {
             }
             let name = &parts[prefix.len()];
             if parts.len() == prefix.len() + 1 {
-                let chunk = txn.id_of(content);
-                txn.put_with_id(chunk, ObjectKind::Chunk, content).unwrap();
+                let chunk = txn.put(ObjectKind::Chunk, content).unwrap();
                 reachable.insert(chunk);
                 builder
                     .add(Entry::File {
@@ -753,8 +766,7 @@ mod tests {
                 .unwrap();
         }
         let bytes = builder.build().unwrap().encode();
-        let id = txn.id_of(&bytes);
-        txn.put_with_id(id, ObjectKind::Tree, &bytes).unwrap();
+        let id = txn.put(ObjectKind::Tree, &bytes).unwrap();
         reachable.insert(id);
         id
     }
@@ -799,8 +811,7 @@ mod tests {
             tool_version: "test".to_owned(),
         };
         let bytes = snapshot.encode();
-        let id = txn.id_of(&bytes);
-        txn.put_with_id(id, ObjectKind::Snapshot, &bytes).unwrap();
+        let id = txn.put(ObjectKind::Snapshot, &bytes).unwrap();
         reachable.insert(id);
         let outcome = txn
             .commit(CommitRequest {
@@ -1013,8 +1024,7 @@ mod tests {
             tool_version: "test".to_owned(),
         };
         let bytes = snapshot.encode();
-        let id = txn.id_of(&bytes);
-        txn.put_with_id(id, ObjectKind::Snapshot, &bytes).unwrap();
+        let id = txn.put(ObjectKind::Snapshot, &bytes).unwrap();
         txn.commit(CommitRequest {
             snapshot: Some(SnapshotRow {
                 id,
@@ -1069,7 +1079,7 @@ mod tests {
             T0 + 1000,
             crate::pack::PACK_TARGET,
         );
-        let chunk = store.crypto().keys.id_key().id(&dead_content);
+        let chunk = store.crypto().keys.id_key().for_chunk(&dead_content);
         let pack = store.db().lookup(&chunk).unwrap().unwrap().pack_id;
         (store, chunk, pack)
     }
@@ -1318,7 +1328,7 @@ mod tests {
             crate::pack::PACK_TARGET,
         );
         // A stat-cache row naming the soon-dead chunk.
-        let chunk = store.crypto().keys.id_key().id(&content);
+        let chunk = store.crypto().keys.id_key().for_chunk(&content);
         let txn = store.begin_write().unwrap();
         txn.commit(CommitRequest {
             stat_cache: vec![crate::db::StatRow {
@@ -1356,8 +1366,7 @@ mod tests {
             let txn = store.begin_write().unwrap();
             for n in 0..1000u64 {
                 let content = format!("object-{}-{n}", batch * 1000 + n).into_bytes();
-                let id = txn.id_of(&content);
-                txn.put_with_id(id, ObjectKind::Chunk, &content).unwrap();
+                txn.put(ObjectKind::Chunk, &content).unwrap();
             }
             txn.commit(CommitRequest::default()).unwrap();
         }

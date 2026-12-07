@@ -3176,6 +3176,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -3259,6 +3260,7 @@ dependencies = [
  "proptest",
  "rand",
  "rand_chacha",
+ "rusqlite",
  "serde_json",
  "tidepack-core",
  "tidepack-engine",
@@ -3283,6 +3285,7 @@ dependencies = [
  "tidepack-scan",
  "tidepack-store",
  "tidepack-testkit",
+ "toml_edit",
  "tracing",
 ]
 

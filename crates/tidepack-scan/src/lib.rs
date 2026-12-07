@@ -4,6 +4,7 @@
 //! the stat-cache rule that lets unchanged files be skipped, reading a file
 //! without tearing, and the double-scan consistency check.
 
+pub mod beneath;
 pub mod cache;
 pub mod read;
 pub mod rules;

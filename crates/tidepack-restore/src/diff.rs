@@ -205,7 +205,7 @@ pub fn diff_with_folder(
         let (path, entry) = item?;
         recorded.insert(path, entry);
     }
-    let folder = scan(&checkout.path, &engine.scan_rules(checkout))?;
+    let folder = scan(&checkout.path, &engine.scan_rules(checkout)?)?;
     let (now, unstable) = folder_entries(engine, checkout, folder.entries)?;
 
     let paths: std::collections::BTreeSet<&Vec<u8>> = recorded.keys().chain(now.keys()).collect();

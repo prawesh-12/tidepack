@@ -8,7 +8,9 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use thiserror::Error;
-use tidepack_store::storage::MAX_SMALL_BLOB;
+use tidepack_store::storage::{
+    GcSweepOutcome, MAX_IDS, MAX_SMALL_BLOB, pack_set_digest, ref_set_digest,
+};
 use tidepack_store::{
     CasOutcome, CasRequest, HiddenRef, KeyFile, PackId, RepoId, StorageSide, StoreDirs, StoreError,
 };
@@ -55,8 +57,8 @@ pub fn serve(
         repo_id: None,
         protocol_ok: true,
         side: None,
-        leases: Vec::new(),
         last_rid: None,
+        legacy: LegacyCleanup::None,
     };
     let result = session.run(input, output);
     session.release_leases();
@@ -90,13 +92,23 @@ impl From<StoreError> for Refusal {
 
 type Handled = Result<(Reply, Vec<u8>), Refusal>;
 
+#[derive(Clone, Copy)]
+enum LegacyCleanup {
+    None,
+    RefListing([u8; 32]),
+    PackListing {
+        refs: [u8; 32],
+        teardown: Option<([u8; 32], u64)>,
+    },
+}
+
 struct Session<'a> {
     options: &'a ServeOptions,
     repo_id: Option<RepoId>,
     protocol_ok: bool,
     side: Option<StorageSide>,
-    leases: Vec<String>,
     last_rid: Option<u64>,
+    legacy: LegacyCleanup,
 }
 
 impl Session<'_> {
@@ -185,6 +197,12 @@ impl Session<'_> {
             Request::ListPacks { after } => {
                 no_body(&body)?;
                 let after = after.as_deref().map(parse_pack_id).transpose()?;
+                if after.is_none() && !matches!(self.legacy, LegacyCleanup::RefListing(_)) {
+                    self.legacy = LegacyCleanup::PackListing {
+                        refs: ref_set_digest(&self.side()?.list_refs()?),
+                        teardown: None,
+                    };
+                }
                 let (packs, more) = self.side()?.list_packs(after)?;
                 Ok((
                     Reply::Ok(OkReply {
@@ -239,6 +257,7 @@ impl Session<'_> {
             Request::ListRefs {} => {
                 no_body(&body)?;
                 let refs = self.side()?.list_refs()?;
+                self.legacy = LegacyCleanup::RefListing(ref_set_digest(&refs));
                 Ok((
                     Reply::Ok(OkReply {
                         refs: Some(refs.iter().map(RemoteRefJson::from).collect()),
@@ -292,7 +311,6 @@ impl Session<'_> {
                 no_body(&body)?;
                 self.writable()?;
                 let lease = self.side()?.acquire_lease(ttl_ms)?;
-                self.leases.push(lease.id.clone());
                 Ok(lease_reply(lease.id, lease.expires_ms))
             }
             Request::LeaseRenew { lease_id, ttl_ms } => {
@@ -305,18 +323,11 @@ impl Session<'_> {
                 no_body(&body)?;
                 self.writable()?;
                 self.side()?.release_lease(&lease_id)?;
-                self.leases.retain(|held| *held != lease_id);
                 Ok(ok())
             }
             Request::GcMarks { pack_ids } => {
                 no_body(&body)?;
-                let ids: Vec<PackId> = pack_ids
-                    .iter()
-                    .map(|id| parse_pack_id(id))
-                    .collect::<Result<_, _>>()?;
-                if ids.len() > tidepack_store::storage::MAX_IDS {
-                    return Err(Refusal::new(ErrorCode::Limit, "too many pack ids"));
-                }
+                let ids = cleanup_ids(&pack_ids)?;
                 let marks = self.side()?.gc_marks(&ids)?;
                 Ok((
                     Reply::Ok(OkReply {
@@ -334,15 +345,8 @@ impl Session<'_> {
             Request::GcMark { pack_ids } => {
                 no_body(&body)?;
                 self.writable()?;
-                let ids: Vec<PackId> = pack_ids
-                    .iter()
-                    .map(|id| parse_pack_id(id))
-                    .collect::<Result<_, _>>()?;
-                if ids.len() > tidepack_store::storage::MAX_IDS {
-                    return Err(Refusal::new(ErrorCode::Limit, "too many pack ids"));
-                }
-                let now = tidepack_store::store::now_ms();
-                let marks = self.side()?.gc_mark(&ids, now)?;
+                let ids = cleanup_ids(&pack_ids)?;
+                let marks = self.side()?.gc_mark(&ids)?;
                 Ok((
                     Reply::Ok(OkReply {
                         gc_marks: Some(
@@ -356,24 +360,38 @@ impl Session<'_> {
                     Vec::new(),
                 ))
             }
-            Request::GcSweep { pack_ids, grace_ms } => {
+            Request::CleanupReady {} => {
+                no_body(&body)?;
+                self.side()?;
+                Ok(ok())
+            }
+            Request::GcSweepChecked {
+                pack_ids,
+                grace_ms,
+                refs,
+            } => {
                 no_body(&body)?;
                 self.writable()?;
-                let ids: Vec<PackId> = pack_ids
-                    .iter()
-                    .map(|id| parse_pack_id(id))
-                    .collect::<Result<_, _>>()?;
-                if ids.len() > tidepack_store::storage::MAX_IDS {
-                    return Err(Refusal::new(ErrorCode::Limit, "too many pack ids"));
-                }
-                let now = tidepack_store::store::now_ms();
-                let (deleted, kept) = self.side()?.gc_sweep(&ids, grace_ms, now)?;
+                let ids = cleanup_ids(&pack_ids)?;
+                let refs = parse_digest(&refs)?;
+                let result = self.side()?.gc_sweep(&ids, grace_ms, &refs)?;
+                Ok(sweep_reply(result))
+            }
+            Request::GcDeleteChecked {
+                packs,
+                grace_ms,
+                refs,
+            } => {
+                no_body(&body)?;
+                self.writable()?;
+                let (_, kept) =
+                    self.retire(parse_digest(&packs)?, grace_ms, parse_digest(&refs)?)?;
                 Ok((
                     Reply::Ok(OkReply {
-                        gc_deleted: Some(deleted.iter().map(|pack| pack.to_string()).collect()),
                         gc_kept: Some(
-                            kept.iter()
-                                .map(|(pack, why)| (pack.to_string(), why.clone()))
+                            kept.into_iter()
+                                .take(1)
+                                .map(|(p, r)| (p.to_string(), r))
                                 .collect(),
                         ),
                         ..OkReply::default()
@@ -381,20 +399,70 @@ impl Session<'_> {
                     Vec::new(),
                 ))
             }
+            Request::GcSweep { pack_ids, grace_ms } => {
+                no_body(&body)?;
+                self.writable()?;
+                let ids = cleanup_ids(&pack_ids)?;
+                match self.legacy {
+                    LegacyCleanup::RefListing(refs) => {
+                        let result = self.side()?.gc_sweep(&ids, grace_ms, &refs)?;
+                        Ok(sweep_reply(result))
+                    }
+                    LegacyCleanup::PackListing { refs, .. } => {
+                        // Old teardown asks for a sweep of the whole inventory
+                        // before issuing its explicit delete. Preserve every pack
+                        // until the final request validates this exact view.
+                        let (_, kept) = self.side()?.preview_sweep(&ids, grace_ms)?;
+                        self.legacy = LegacyCleanup::PackListing {
+                            refs,
+                            teardown: Some((pack_set_digest(&ids), grace_ms)),
+                        };
+                        Ok(sweep_reply((Vec::new(), kept)))
+                    }
+                    LegacyCleanup::None => Err(missing_view()),
+                }
+            }
             Request::GcDeleteRepo {} => {
                 no_body(&body)?;
                 self.writable()?;
-                self.side()?.drop_repo()?;
-                self.side = None;
+                let LegacyCleanup::PackListing { refs, teardown } = self.legacy else {
+                    return Err(missing_view());
+                };
+                let (packs, grace) = teardown.unwrap_or_else(|| (pack_set_digest(&[]), 0));
+                let (_, kept) = self.retire(packs, grace, refs)?;
+                if !kept.is_empty() {
+                    return Err(Refusal::new(
+                        ErrorCode::Busy,
+                        "repository changed; retry cleanup",
+                    ));
+                }
                 Ok(ok())
             }
             Request::Bye {} => Err(Refusal::protocol("bye is handled before this")),
         }
     }
 
+    fn retire(
+        &mut self,
+        packs: [u8; 32],
+        grace_ms: u64,
+        refs: [u8; 32],
+    ) -> Result<GcSweepOutcome, Refusal> {
+        self.said_hello()?;
+        let side = self
+            .side
+            .take()
+            .ok_or_else(|| Refusal::new(ErrorCode::NotFound, "repository is not open"))?;
+        self.legacy = LegacyCleanup::None;
+        Ok(side.drop_repo(&packs, grace_ms, &refs)?)
+    }
+
     fn hello(&mut self, protocol: u32, repo_id: &str) -> Handled {
         let repo_id = parse_repo_id(repo_id)?;
-        self.release_leases();
+        if let Some(side) = &self.side {
+            side.ensure_no_session_leases()?;
+        }
+        self.legacy = LegacyCleanup::None;
         self.repo_id = Some(repo_id);
         self.side = None;
         self.protocol_ok = protocol == PROTOCOL;
@@ -476,15 +544,49 @@ impl Session<'_> {
     }
 
     fn release_leases(&mut self) {
-        let leases = std::mem::take(&mut self.leases);
-        if let Some(side) = self.side.as_mut() {
-            for lease in leases {
-                if let Err(error) = side.release_lease(&lease) {
-                    tracing::warn!("could not release upload lease {lease}: {error}");
-                }
-            }
+        if let Some(side) = self.side.as_mut()
+            && let Err(error) = side.release_session_leases()
+        {
+            tracing::warn!("could not release this connection's upload leases: {error}");
         }
     }
+}
+
+fn parse_digest(text: &str) -> Result<[u8; 32], Refusal> {
+    let mut digest = [0; 32];
+    if text.bytes().any(|b| b.is_ascii_uppercase())
+        || hex::decode_to_slice(text, &mut digest).is_err()
+    {
+        return Err(Refusal::protocol(
+            "cleanup digest must be 64 lowercase hex digits",
+        ));
+    }
+    Ok(digest)
+}
+
+fn cleanup_ids(ids: &[String]) -> Result<Vec<PackId>, Refusal> {
+    if ids.len() > MAX_IDS {
+        return Err(Refusal::new(ErrorCode::Limit, "too many pack ids"));
+    }
+    ids.iter().map(|s| parse_pack_id(s)).collect()
+}
+
+fn missing_view() -> Refusal {
+    Refusal::new(
+        ErrorCode::Busy,
+        "cleanup needs a fresh repository listing; retry",
+    )
+}
+
+fn sweep_reply((deleted, kept): GcSweepOutcome) -> (Reply, Vec<u8>) {
+    (
+        Reply::Ok(OkReply {
+            gc_deleted: Some(deleted.iter().map(ToString::to_string).collect()),
+            gc_kept: Some(kept.into_iter().map(|(p, r)| (p.to_string(), r)).collect()),
+            ..OkReply::default()
+        }),
+        Vec::new(),
+    )
 }
 
 fn ok() -> (Reply, Vec<u8>) {

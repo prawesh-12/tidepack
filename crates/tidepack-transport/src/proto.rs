@@ -90,6 +90,17 @@ pub enum Request {
     /// Delete the whole repository this session hello'd (after a sweep
     /// emptied it). Refused on a read-only remote.
     GcDeleteRepo {},
+    CleanupReady {},
+    GcSweepChecked {
+        pack_ids: Vec<String>,
+        grace_ms: u64,
+        refs: String,
+    },
+    GcDeleteChecked {
+        packs: String,
+        grace_ms: u64,
+        refs: String,
+    },
     Bye {},
 }
 
@@ -212,7 +223,9 @@ impl ErrorCode {
             StoreError::PackNotFound(_) | StoreError::NoStore(_) | StoreError::LeaseGone(_) => {
                 Self::NotFound
             }
-            StoreError::StoreBusy { .. } => Self::Busy,
+            StoreError::StoreBusy { .. }
+            | StoreError::CleanupConflict(_)
+            | StoreError::OutstandingUploadLeases => Self::Busy,
             StoreError::RepoMismatch { .. } => Self::RepoMismatch,
             _ => Self::Internal,
         }

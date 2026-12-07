@@ -10,6 +10,7 @@ description = "Repository keys, sealed pack files and the metadata index for Tid
 readme = "README.md"
 
 [dependencies]
+tempfile = { workspace = true }
 tidepack-core = { workspace = true }
 tidepack-chunk = { workspace = true }
 age = { workspace = true }
@@ -30,7 +31,6 @@ crossbeam-channel = { workspace = true }
 lru = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 insta = { workspace = true }
 proptest = { workspace = true }
 tidepack-testkit = { workspace = true }

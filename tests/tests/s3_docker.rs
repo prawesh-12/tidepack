@@ -1,7 +1,6 @@
 //! Push and pull against a real S3-compatible server: MinIO from the
 //! Chainguard image in Docker, reached through Toxiproxy adding latency
-//! and resetting connections. Runs only with `TIDEPACK_DOCKER_TESTS=1`
-//! and needs the `aws` CLI on the host to create the test bucket and run
+//! and resetting connections. Needs the `aws` CLI on the host to create the test bucket and run
 //! the conditional-write conformance checks.
 //!
 //! The MinIO data folder is a tmpfs: a nearly-full system disk would
@@ -111,11 +110,8 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires Docker, MinIO and the AWS CLI"]
 fn s3_push_pull_through_minio() {
-    if std::env::var_os("TIDEPACK_DOCKER_TESTS").is_none_or(|value| value != "1") {
-        eprintln!("skipped: set TIDEPACK_DOCKER_TESTS=1 to run");
-        return;
-    }
     let (user, pass) = fake_creds();
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -396,4 +392,61 @@ fn s3_push_pull_through_minio() {
         b"fn main() { desk(); }\n"
     );
     assert_eq!(read_tree(&ws).unwrap(), read_tree(&desk_ws).unwrap());
+    ok(
+        &laptop,
+        &ws,
+        &["snap", "-m", "selected backup before rotation"],
+    );
+    let before = fs::read(ws.join(".tidepack.toml")).unwrap();
+    let overlap = format!("store={url}/nested");
+    assert!(
+        !run(&laptop, &ws, &["rekey", "--destination", &overlap])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(ws.join(".tidepack.toml")).unwrap(), before);
+
+    let rotated: Value = serde_json::from_str(&ok(
+        &laptop,
+        &ws,
+        &["rekey", "--keep", desk_key.trim(), "--json"],
+    ))
+    .unwrap();
+    let new_id = rotated["new_repository"].as_str().unwrap();
+    let old_id = rotated["old_repository"].as_str().unwrap();
+    let new_url = format!("{url}-{new_id}");
+    assert!(
+        fs::read_to_string(ws.join(".tidepack.toml"))
+            .unwrap()
+            .contains(&new_url)
+    );
+    let restored = desk.root().join("rotated");
+    ok(
+        &desk,
+        desk.root(),
+        &[
+            "resume",
+            new_id,
+            "--from",
+            &new_url,
+            "--to",
+            restored.to_str().unwrap(),
+            "--no-sessions",
+        ],
+    );
+    assert_eq!(
+        fs::read(restored.join("src/main.rs")).unwrap(),
+        fs::read(ws.join("src/main.rs")).unwrap()
+    );
+    let retirement: Value = serde_json::from_str(&ok(
+        &laptop,
+        &ws,
+        &["gc", "--remote", &url, "--delete-repo", old_id, "--json"],
+    ))
+    .unwrap();
+    assert_eq!(
+        retirement["repo_deleted"], false,
+        "old packs are within grace"
+    );
+    assert_eq!(retirement["url"], url);
 }

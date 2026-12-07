@@ -34,7 +34,11 @@ fn main() -> ExitCode {
     // core dump, which the security model forbids outright.
     if let Err(error) = tidepack_store::harden_process() {
         tracing::error!("could not disable core dumps ({error}); refusing to run");
-        return ExitCode::FAILURE;
+        return if matches!(cli.command, cli::Command::Snap(ref args) if args.hook.is_some()) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
     }
 
     match commands::run(cli) {

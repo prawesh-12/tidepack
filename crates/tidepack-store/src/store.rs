@@ -50,6 +50,7 @@ pub fn now_ms() -> u64 {
 pub struct Store {
     dirs: StoreDirs,
     db: Mutex<MetaDb>,
+    _root_pin: fs::File,
     crypto: Arc<RepoCrypto>,
     config: RepoConfig,
     readers: Mutex<LruCache<PackId, Arc<PackReader>>>,
@@ -100,9 +101,11 @@ impl Store {
             let _ = fs::remove_dir_all(staging.root());
             return Err(error);
         }
+        let root_pin = final_dirs.pin()?;
         let db = MetaDb::open(&final_dirs.meta_db())?;
         Ok(Self::assemble(
             final_dirs,
+            root_pin,
             db,
             crypto,
             RepoConfig {
@@ -127,11 +130,40 @@ impl Store {
         repo_id: RepoId,
         identities: &[Box<dyn age::Identity>],
     ) -> Result<Self> {
+        let store = Self::open_index(dirs, repo_id, identities, MetaDb::open)?;
+        let indexed = store.catch_up()?;
+        if indexed > 0 {
+            tracing::debug!(packs = indexed, "indexed received packs");
+        }
+        Ok(store)
+    }
+
+    /// Open for inspection without migrating the index or indexing incoming packs.
+    pub fn open_readonly(
+        paths: &Paths,
+        repo_id: RepoId,
+        identities: &[Box<dyn age::Identity>],
+    ) -> Result<Self> {
+        Self::open_index(
+            StoreDirs::new(paths, repo_id),
+            repo_id,
+            identities,
+            MetaDb::open_readonly,
+        )
+    }
+
+    fn open_index(
+        dirs: StoreDirs,
+        repo_id: RepoId,
+        identities: &[Box<dyn age::Identity>],
+        open: fn(&std::path::Path) -> Result<MetaDb>,
+    ) -> Result<Self> {
         if !dirs.root().is_dir() {
             return Err(StoreError::NoStore(dirs.root().display().to_string()));
         }
         dirs.check_private()?;
-        let db = MetaDb::open(&dirs.meta_db())?;
+        let root_pin = dirs.pin()?;
+        let db = open(&dirs.meta_db())?;
         if db.meta().repo_id != repo_id {
             return Err(StoreError::corrupt(
                 None,
@@ -142,21 +174,21 @@ impl Store {
         let keys = unlock(&dirs.keys(), repo_id, identities)?;
         let crypto = RepoCrypto { repo_id, keys };
         let config = RepoConfig::open(&crypto, &db.meta().sealed_config)?;
-        let store = Self::assemble(dirs, db, crypto, config);
-        // Packs a remote side received (this store served a push) are
-        // indexed before anything reads the index.
-        let indexed = store.catch_up()?;
-        if indexed > 0 {
-            tracing::debug!(packs = indexed, "indexed received packs");
-        }
-        Ok(store)
+        Ok(Self::assemble(dirs, root_pin, db, crypto, config))
     }
 
-    fn assemble(dirs: StoreDirs, db: MetaDb, crypto: RepoCrypto, config: RepoConfig) -> Self {
+    fn assemble(
+        dirs: StoreDirs,
+        root_pin: fs::File,
+        db: MetaDb,
+        crypto: RepoCrypto,
+        config: RepoConfig,
+    ) -> Self {
         let cache = |size: usize| NonZeroUsize::new(size).unwrap_or(NonZeroUsize::MIN);
         Self {
             dirs,
             db: Mutex::new(db),
+            _root_pin: root_pin,
             crypto: Arc::new(crypto),
             config,
             readers: Mutex::new(LruCache::new(cache(READER_CACHE))),
@@ -171,6 +203,7 @@ impl Store {
         identities: &[Box<dyn age::Identity>],
         recipient: &dyn age::Recipient,
     ) -> Result<std::path::PathBuf> {
+        let _lock = StoreLock::acquire(&self.dirs.lock_file(), crate::lock::LOCK_TIMEOUT)?;
         let master = unlock_master(&self.dirs.keys(), self.crypto.repo_id, identities)?;
         Ok(write_key_file(
             &self.dirs.keys(),
@@ -206,8 +239,67 @@ impl Store {
         Ok(self.db().lookup(id)?.is_some())
     }
 
+    /// Ensure the indexed representation of a protected chunk is uncompressed.
+    /// An older compressed representation can remain in a pack until collection.
+    pub fn put_raw_chunk(&self, txn: &WriteTxn, id: ObjectId, plain: &[u8]) -> Result<usize> {
+        let kind = ObjectKind::Chunk;
+        let cap = crate::pack::cap_for(kind);
+        if plain.len() > cap {
+            return Err(StoreError::TooLarge {
+                len: plain.len(),
+                cap,
+            });
+        }
+        let location = self.db().lookup(&id)?;
+        if let Some(location) = &location {
+            if location.kind != kind {
+                return Err(StoreError::corrupt(
+                    None,
+                    Some(id),
+                    "expected chunk in protected file",
+                ));
+            }
+            let reader = self.reader(&location.pack_id)?;
+            let entry = PackEntry {
+                id,
+                kind,
+                offset: location.pack_offset,
+                stored_len: location.stored_len,
+            };
+            let (compression, _) = reader.read_with_compression(&entry)?;
+            if compression == tidepack_chunk::Compression::None {
+                return Ok(0);
+            }
+        }
+        let stored = crate::seal_object(
+            &self.crypto.keys,
+            self.repo_id(),
+            &id,
+            kind,
+            tidepack_chunk::Compression::None,
+            plain.len() as u32,
+            plain,
+        )?;
+        let len = stored.len();
+        let entry = crate::StoredEntry { id, kind, stored };
+        match location {
+            Some(location) => txn.relocate(entry, location.pack_id)?,
+            None => txn.put_stored(entry)?,
+        }
+        Ok(len)
+    }
+
     /// The object's checked plaintext and kind.
     pub fn get_with_kind(&self, id: &ObjectId) -> Result<(ObjectKind, Vec<u8>)> {
+        let (kind, _, plain) = self.get_with_encoding(id)?;
+        Ok((kind, plain))
+    }
+
+    /// Read the authenticated encoding as well as the checked content when re-chunking.
+    pub fn get_with_encoding(
+        &self,
+        id: &ObjectId,
+    ) -> Result<(ObjectKind, tidepack_chunk::Compression, Vec<u8>)> {
         let location = self.db().lookup(id)?.ok_or(StoreError::NotFound(*id))?;
         let reader = self.reader(&location.pack_id)?;
         let entry = PackEntry {
@@ -216,7 +308,8 @@ impl Store {
             offset: location.pack_offset,
             stored_len: location.stored_len,
         };
-        Ok((location.kind, reader.read(&entry)?))
+        let (encoding, bytes) = reader.read_with_compression(&entry)?;
+        Ok((location.kind, encoding, bytes))
     }
 
     /// The object's plaintext, decrypted and checked against its id.

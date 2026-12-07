@@ -26,10 +26,12 @@ impl TryFrom<u8> for ObjectKind {
 
 /// Objects whose canonical plaintext form can be hashed into an id.
 pub trait Encode {
+    const KIND: ObjectKind;
+
     fn encode(&self) -> Vec<u8>;
 
     fn id(&self, key: &IdKey) -> ObjectId {
-        key.id(&self.encode())
+        key.id(Self::KIND, &self.encode())
     }
 }
 

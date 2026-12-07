@@ -14,6 +14,10 @@ pub const FAILPOINTS: &[&str] = &[
     "commit.after_inserts_before_commit",
     "commit.after_commit_before_reply",
     "restore.after_some_files",
+    "remote_gc.after_unindex",
+    "remote_gc.before_detach",
+    "remote_gc.after_detach",
+    "remote_gc.after_reap_entry",
 ];
 
 #[cfg(feature = "failpoints")]

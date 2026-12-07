@@ -5,13 +5,9 @@
 
 use proptest::prelude::*;
 use tidepack_core::{
-    CaptureMethod, Decode, DecodeError, Encode, Entry, IdKey, ObjectId, RefName, RefNameError,
-    Snapshot, SnapshotSelector, Tree, TreeBuilder,
+    CaptureMethod, Decode, DecodeError, Encode, Entry, IdKey, IdVersion, ObjectId, RefName,
+    RefNameError, Snapshot, SnapshotSelector, Tree, TreeBuilder,
 };
-
-fn key() -> IdKey {
-    IdKey::from_bytes([0x42; 32])
-}
 
 fn id(byte: u8) -> ObjectId {
     ObjectId::from_bytes([byte; 32])
@@ -159,12 +155,31 @@ proptest! {
 }
 
 #[test]
-fn empty_tree_id() {
-    let empty = TreeBuilder::new().build().unwrap();
-    let first = empty.id(&key()).to_string();
-    let other = empty.id(&IdKey::from_bytes([0x24; 32])).to_string();
-    assert_ne!(first, other, "ids are keyed");
-    insta::assert_snapshot!(first, @"fdcff86ae41b9bb92b4c3de28d1269de5f3b5a258c5b8b614e4853c16b9996a0");
+fn object_id_vectors() {
+    let tree = TreeBuilder::new().build().unwrap();
+    let snapshot =
+        Snapshot::decode(&hex::decode(include_str!("golden/snapshot.hex").trim()).unwrap())
+            .unwrap();
+    // Fixed using the BLAKE3 C reference on the canonical fixtures.
+    for (version, chunk_id, tree_id, snapshot_id) in [
+        (
+            IdVersion::PlaintextV1,
+            "fdcff86ae41b9bb92b4c3de28d1269de5f3b5a258c5b8b614e4853c16b9996a0",
+            "fdcff86ae41b9bb92b4c3de28d1269de5f3b5a258c5b8b614e4853c16b9996a0",
+            "7097be0827fb4a044097a77ffc203ae7da6b5ec4e30761f712f4807005939d96",
+        ),
+        (
+            IdVersion::KindV2,
+            "f61d14b6ca5462374807fd633c91350b6f061ca33ffd7ca5496399e684de2278",
+            "b6d560ed40daa74d522e9a6946de68ff42c4c7380d156624559c9ae6468e3a28",
+            "3b7bf2b4c8e6f0649150bfdf2783bd9708ce494fc628541da2e4f4b362a4b335",
+        ),
+    ] {
+        let key = IdKey::from_bytes([0x42; 32], version);
+        assert_eq!(key.for_chunk(b"TPT1\0\0\0\0").to_string(), chunk_id);
+        assert_eq!(tree.id(&key).to_string(), tree_id);
+        assert_eq!(snapshot.id(&key).to_string(), snapshot_id);
+    }
 }
 
 #[test]

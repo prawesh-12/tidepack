@@ -63,140 +63,74 @@ fn moved_value(decoded: &str, old: &str, new: &str) -> Option<String> {
     }
 }
 
-/// Find the JSON string literal for `key` in `line` starting at `from`:
-/// returns its byte span (quotes included) and decoded value. JSON string
-/// bodies are scanned honouring backslash escapes, so a quote inside a
-/// value cannot end the literal early.
-fn string_span(line: &[u8], key: &str, from: usize) -> Option<(usize, usize, String)> {
-    let needle = format!("\"{key}\"");
-    let mut at = from;
-    while at + needle.len() <= line.len() {
-        let found = memfind(&line[at..], needle.as_bytes())? + at;
-        let mut i = found + needle.len();
-        while i < line.len() && matches!(line[i], b' ' | b'\t') {
-            i += 1;
+type Fields<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
+
+/// Replace only the borrowed JSON literals selected by the adapter. RawValue
+/// points into the original line, preserving whitespace and all other fields.
+fn rewrite_paths<'a>(
+    line: &[u8],
+    paths: impl IntoIterator<Item = &'a serde_json::value::RawValue>,
+    old: &str,
+    new: &str,
+) -> Vec<u8> {
+    let mut edits = Vec::new();
+    for path in paths {
+        let literal = path.get();
+        if let Ok(decoded) = serde_json::from_str::<String>(literal)
+            && let Some(moved) = moved_value(&decoded, old, new)
+        {
+            let start = literal.as_ptr() as usize - line.as_ptr() as usize;
+            edits.push((
+                start,
+                literal.len(),
+                serde_json::Value::String(moved).to_string(),
+            ));
         }
-        if line.get(i) != Some(&b':') {
-            at = found + needle.len();
-            continue;
-        }
-        i += 1;
-        while i < line.len() && matches!(line[i], b' ' | b'\t') {
-            i += 1;
-        }
-        if line.get(i) != Some(&b'"') {
-            at = found + needle.len();
-            continue;
-        }
-        let start = i;
-        i += 1;
-        while i < line.len() {
-            match line[i] {
-                b'\\' => i += 2,
-                b'"' => {
-                    let literal = &line[start..=i];
-                    let decoded: String = serde_json::from_slice(literal).ok()?;
-                    return Some((start, i + 1, decoded));
-                }
-                _ => i += 1,
-            }
-        }
-        return None;
     }
-    None
-}
-
-fn memfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-/// Replace the value at `span` in `line` with the JSON encoding of `new`.
-fn splice(line: &[u8], span: (usize, usize), new: &str) -> Vec<u8> {
-    let encoded = serde_json::to_string(new).unwrap_or_default();
-    let mut out = Vec::with_capacity(line.len() + encoded.len());
-    out.extend_from_slice(&line[..span.0]);
-    out.extend_from_slice(encoded.as_bytes());
-    out.extend_from_slice(&line[span.1..]);
+    edits.sort_unstable_by_key(|(start, _, _)| *start);
+    let mut out = Vec::with_capacity(line.len());
+    let mut at = 0;
+    for (start, len, encoded) in edits {
+        out.extend_from_slice(&line[at..start]);
+        out.extend_from_slice(encoded.as_bytes());
+        at = start + len;
+    }
+    out.extend_from_slice(&line[at..]);
     out
 }
 
-/// Rewrite the top-level `cwd` of one Claude line when it points at or
-/// under `old`. Other lines, and every other byte of this line, stay as
-/// they were.
 fn rewrite_claude_line(line: &[u8], old: &str, new: &str) -> Vec<u8> {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+    let Ok(fields) = serde_json::from_slice::<Fields>(line) else {
         return line.to_vec();
     };
-    let Some(cwd) = value.get("cwd").and_then(|v| v.as_str()) else {
-        return line.to_vec();
-    };
-    let Some(moved_cwd) = moved_value(cwd, old, new) else {
-        return line.to_vec();
-    };
-    let mut from = 0;
-    while let Some((lo, hi, decoded)) = string_span(line, "cwd", from) {
-        if decoded == cwd {
-            return splice(line, (lo, hi), &moved_cwd);
-        }
-        from = hi;
-    }
-    line.to_vec()
+    rewrite_paths(line, fields.get("cwd").copied(), old, new)
 }
 
-/// Rewrite one Codex line: `payload.cwd` in `session_meta` and
-/// `turn_context` lines, and each matching string in
-/// `payload.runtime_workspace_roots` on a `session_meta` line. Nothing
-/// else is touched.
 fn rewrite_codex_line(line: &[u8], old: &str, new: &str) -> Vec<u8> {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+    let Ok(fields) = serde_json::from_slice::<Fields>(line) else {
         return line.to_vec();
     };
-    let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if kind != "session_meta" && kind != "turn_context" {
+    let kind = fields
+        .get("type")
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+    if !matches!(kind.as_deref(), Some("session_meta" | "turn_context")) {
         return line.to_vec();
     }
-    let Some(payload) = value.get("payload") else {
+    let Some(payload) = fields
+        .get("payload")
+        .and_then(|raw| serde_json::from_str::<Fields>(raw.get()).ok())
+    else {
         return line.to_vec();
     };
-    let mut out = line.to_vec();
-    if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str())
-        && let Some(moved_cwd) = moved_value(cwd, old, new)
+    let mut paths = Vec::new();
+    paths.extend(payload.get("cwd").copied());
+    if kind.as_deref() == Some("session_meta")
+        && let Some(raw) = payload.get("runtime_workspace_roots")
+        && let Ok(roots) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
     {
-        let mut from = 0;
-        while let Some((lo, hi, decoded)) = string_span(&out, "cwd", from) {
-            if decoded == cwd {
-                out = splice(&out, (lo, hi), &moved_cwd);
-                break;
-            }
-            from = hi;
-        }
+        paths.extend(roots);
     }
-    if kind == "session_meta"
-        && let Some(roots) = payload
-            .get("runtime_workspace_roots")
-            .and_then(|v| v.as_array())
-    {
-        for root in roots.iter().filter_map(|v| v.as_str()) {
-            let Some(moved_root) = moved_value(root, old, new) else {
-                continue;
-            };
-            let needle = serde_json::to_string(root).unwrap_or_default();
-            let encoded = serde_json::to_string(&moved_root).unwrap_or_default();
-            // Replace every occurrence of this exact string literal.
-            let mut rebuilt = Vec::with_capacity(out.len());
-            let mut rest = out.as_slice();
-            while let Some(at) = memfind(rest, needle.as_bytes()) {
-                rebuilt.extend_from_slice(&rest[..at]);
-                rebuilt.extend_from_slice(encoded.as_bytes());
-                rest = &rest[at + needle.len()..];
-            }
-            rebuilt.extend_from_slice(rest);
-            out = rebuilt;
-        }
-    }
-    out
+    rewrite_paths(line, paths, old, new)
 }
 
 fn rewrite_lines(bytes: &[u8], rewrite: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {

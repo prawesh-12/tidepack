@@ -11,7 +11,11 @@ fn crypto() -> &'static RepoCrypto {
     static CRYPTO: OnceLock<RepoCrypto> = OnceLock::new();
     CRYPTO.get_or_init(|| RepoCrypto {
         repo_id: RepoId::from_bytes([0x11; 16]),
-        keys: RepoKeys::derive(&MasterKey::from_bytes([0x11; 32])).expect("fixed test keys"),
+        keys: RepoKeys::derive(&MasterKey::from_bytes(
+            [0x11; 32],
+            tidepack_core::IdVersion::KindV2,
+        ))
+        .expect("fixed test keys"),
     })
 }
 

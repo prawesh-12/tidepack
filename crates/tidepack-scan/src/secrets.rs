@@ -5,7 +5,9 @@
 //!
 //! The rule table is pinned in `docs/formats/secret-scan.md`.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -71,7 +73,7 @@ const RULES: &[(&str, &str)] = &[
     ("private-key", r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"),
     (
         "age-secret-key",
-        r"AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7]{58}",
+        r"AGE-SECRET-KEY-(?:PQ-)?1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}",
     ),
     ("aws-access-key-id", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     (
@@ -182,22 +184,27 @@ fn classify(prefix: &[u8]) -> ScanMode {
     }
 }
 
-/// Decode UTF-16 bytes to UTF-8. A trailing odd byte (window boundary) is
-/// left for the next window.
-fn decode_utf16(bytes: &[u8], big_endian: bool) -> Vec<u8> {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            if big_endian {
-                u16::from_be_bytes([pair[0], pair[1]])
-            } else {
-                u16::from_le_bytes([pair[0], pair[1]])
-            }
-        })
-        .collect();
-    String::from_utf16_lossy(&units).into_bytes()
+impl ScanMode {
+    // Leave an incomplete code unit or surrogate pair for the next chunk.
+    fn decode(self, bytes: &[u8], eof: bool) -> (Cow<'_, [u8]>, usize) {
+        let unit = match self {
+            Self::Utf16Le => u16::from_le_bytes,
+            Self::Utf16Be => u16::from_be_bytes,
+            Self::Text | Self::Binary => return (Cow::Borrowed(bytes), bytes.len()),
+        };
+        let (mut pairs, _) = bytes.as_chunks::<2>();
+        if !eof
+            && pairs
+                .last()
+                .is_some_and(|p| (0xd800..=0xdbff).contains(&unit(*p)))
+        {
+            pairs = &pairs[..pairs.len() - 1];
+        }
+        let text: String = char::decode_utf16(pairs.iter().copied().map(unit))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        (Cow::Owned(text.into_bytes()), pairs.len() * 2)
+    }
 }
 
 /// One rule match before it becomes a `Finding`: enough to rebuild the
@@ -209,10 +216,6 @@ struct HitTemplate {
     preview: String,
     len: usize,
     matched_hash: [u8; 32],
-    /// Byte span within the scanned slice (only used to let specific
-    /// rules win overlaps against `generic-assignment`).
-    start: usize,
-    end: usize,
 }
 
 fn fingerprint_for(path: &[u8], rule: &str, matched_hash: &[u8; 32]) -> String {
@@ -230,79 +233,60 @@ fn fingerprint_for(path: &[u8], rule: &str, matched_hash: &[u8; 32]) -> String {
     )
 }
 
-/// Scan one slice with an already-classified mode. `line_base` is the
-/// number of newlines before this slice in the whole file.
-fn scan_slice(bytes: &[u8], mode: ScanMode, line_base: usize) -> Vec<HitTemplate> {
-    let prepared;
-    let bytes = match mode {
-        ScanMode::Utf16Le => {
-            prepared = decode_utf16(bytes, false);
-            &prepared
-        }
-        ScanMode::Utf16Be => {
-            prepared = decode_utf16(bytes, true);
-            &prepared
-        }
-        ScanMode::Text | ScanMode::Binary => bytes,
-    };
-    let binary = mode == ScanMode::Binary;
+// Resolve all overlaps in the window (including its lookahead), then emit
+// accepted matches in file order. Every offset here indexes decoded bytes.
+fn scan_slice(
+    bytes: &[u8],
+    mode: ScanMode,
+    line_base: usize,
+    emit: Range<usize>,
+) -> Vec<HitTemplate> {
     let rules = rule_set();
-    let mut hits: Vec<(usize, usize, usize)> = Vec::new(); // (start, rule order, end)
-    let matched_rules: HashSet<usize> = rules.set.matches(bytes).iter().collect();
-    for (order, _) in RULES.iter().enumerate() {
-        if binary && RULES[order].0 != "private-key" {
-            continue;
-        }
-        if !matched_rules.contains(&order) {
+    let mut accepted = BTreeMap::new();
+    // RegexSet returns rule indices in ascending order (the pinned priority).
+    for order in rules.set.matches(bytes).iter() {
+        let rule = RULES[order].0;
+        if mode == ScanMode::Binary && rule != "private-key" {
             continue;
         }
         for found in rules.each[order].find_iter(bytes) {
-            hits.push((found.start(), order, found.end()));
+            let (start, end) = (found.start(), found.end());
+            // Accepted intervals are disjoint. If the last interval starting
+            // before this end is clear, every earlier interval is clear too.
+            if accepted
+                .range(..end)
+                .next_back()
+                .is_some_and(|(_, &(hi, _))| hi > start)
+                || !valid_match(rule, found.as_bytes())
+            {
+                continue;
+            }
+            accepted.insert(start, (end, rule));
         }
     }
-    hits.sort();
-    let mut out: Vec<HitTemplate> = Vec::new();
-    let mut taken: Vec<(usize, usize)> = Vec::new();
-    for (start, order, end) in hits {
-        let rule = RULES[order].0;
-        let matched = &bytes[start..end];
-        if !valid_match(rule, matched) {
-            continue;
-        }
-        // The first rule in table order wins an overlap (`anthropic-key`
-        // over `openai-key`).
-        if taken.iter().any(|&(lo, hi)| start < hi && lo < end) {
-            continue;
-        }
-        taken.push((start, end));
-        let text = String::from_utf8_lossy(matched);
-        let head: String = text.chars().take(4).collect();
-        let len = text.chars().count();
-        let line = line_base + bytes[..start].iter().filter(|byte| **byte == b'\n').count() + 1;
-        out.push(HitTemplate {
-            line,
-            rule,
-            preview: format!("{head}… ({len} chars)"),
-            len,
-            matched_hash: *blake3::hash(matched).as_bytes(),
-            start,
-            end,
-        });
-    }
-    // A generic assignment yields to any more specific rule it overlaps:
-    // `api_key = sk-…` is an `openai-key`, not a generic finding.
-    let specific_spans: Vec<(usize, usize)> = out
-        .iter()
-        .filter(|hit| hit.rule != "generic-assignment")
-        .map(|hit| (hit.start, hit.end))
-        .collect();
-    out.retain(|hit| {
-        hit.rule != "generic-assignment"
-            || !specific_spans
+    let mut line = line_base + 1;
+    let mut previous = 0;
+    accepted
+        .range(emit)
+        .map(|(&start, &(end, rule))| {
+            line += bytes[previous..start]
                 .iter()
-                .any(|&(lo, hi)| hit.start < hi && lo < hit.end)
-    });
-    out
+                .filter(|&&b| b == b'\n')
+                .count();
+            previous = start;
+            let matched = &bytes[start..end];
+            let text = String::from_utf8_lossy(matched);
+            let head: String = text.chars().take(4).collect();
+            let len = text.chars().count();
+            HitTemplate {
+                line,
+                rule,
+                preview: format!("{head}… ({len} chars)"),
+                len,
+                matched_hash: *blake3::hash(matched).as_bytes(),
+            }
+        })
+        .collect()
 }
 
 fn valid_match(rule: &str, matched: &[u8]) -> bool {
@@ -438,7 +422,8 @@ fn shannon_entropy(bytes: &[u8]) -> f64 {
 pub fn scan_bytes(path: &[u8], bytes: &[u8]) -> Vec<Finding> {
     let bytes = &bytes[..bytes.len().min(SCAN_CAP)];
     let mode = classify(&bytes[..bytes.len().min(BINARY_SNIFF)]);
-    scan_slice(bytes, mode, 0)
+    let (decoded, _) = mode.decode(bytes, true);
+    scan_slice(&decoded, mode, 0, 0..decoded.len())
         .into_iter()
         .map(|hit| Finding {
             path: path.to_vec(),
@@ -629,58 +614,61 @@ impl ScanOutcome {
 /// templates (path-free) plus whether the file ran past
 /// [`MAX_SCAN_BYTES`] and so has an unscanned tail.
 fn scan_file_chunks(store: &Store, chunks: &[ObjectId]) -> Result<(Vec<HitTemplate>, bool)> {
-    let mut hits: Vec<HitTemplate> = Vec::new();
-    let mut seen: HashSet<(usize, &'static str, [u8; 32])> = HashSet::new();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut mode: Option<ScanMode> = None;
-    let mut line_base = 0usize;
-    let mut total: u64 = 0;
-    let mut oversized = false;
-
-    let mut emit = |slice_hits: Vec<HitTemplate>, hits: &mut Vec<HitTemplate>| {
-        for hit in slice_hits {
-            if seen.insert((hit.line, hit.rule, hit.matched_hash)) {
-                hits.push(hit);
-            }
-        }
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    let mut emit = |batch: Vec<HitTemplate>| {
+        hits.extend(
+            batch
+                .into_iter()
+                .filter(|hit| seen.insert((hit.line, hit.rule, hit.matched_hash))),
+        )
     };
-
+    let mut raw = Vec::new();
+    let mut window = Vec::new();
+    let mut mode = None;
+    let mut line_base = 0;
+    let mut emit_from = 0;
+    let mut total = 0u64;
+    let mut oversized = false;
     for chunk in chunks {
         let bytes = store.get(chunk)?;
-        total += bytes.len() as u64;
-        if total > MAX_SCAN_BYTES {
+        let take = bytes.len().min((MAX_SCAN_BYTES - total) as usize);
+        total += take as u64;
+        raw.extend_from_slice(&bytes[..take]);
+        if mode.is_none() && raw.len() < BINARY_SNIFF {
+            continue;
+        }
+        let mode = *mode.get_or_insert_with(|| classify(&raw[..BINARY_SNIFF]));
+        let (decoded, consumed) = mode.decode(&raw, false);
+        window.extend_from_slice(&decoded);
+        raw.drain(..consumed);
+        while window.len() > SCAN_WINDOW + SCAN_OVERLAP {
+            emit(scan_slice(
+                &window[..SCAN_WINDOW + SCAN_OVERLAP],
+                mode,
+                line_base,
+                emit_from..SCAN_WINDOW,
+            ));
+            // Keep left context as well as lookahead so a fresh window
+            // cannot introduce a new word boundary at the cut.
+            let drain = SCAN_WINDOW - SCAN_OVERLAP;
+            line_base += window[..drain].iter().filter(|&&b| b == b'\n').count();
+            window.drain(..drain);
+            emit_from = SCAN_OVERLAP;
+        }
+        if take < bytes.len() {
             oversized = true;
             break;
         }
-        buf.extend_from_slice(&bytes);
-        if mode.is_none() && buf.len() >= BINARY_SNIFF {
-            mode = Some(classify(&buf[..BINARY_SNIFF]));
-        }
-        while buf.len() > SCAN_WINDOW + SCAN_OVERLAP {
-            // For UTF-16 the cut must land on a code-unit boundary so the
-            // retained tail still decodes from its first byte.
-            let mut cut = SCAN_WINDOW;
-            if matches!(mode, Some(ScanMode::Utf16Le | ScanMode::Utf16Be)) {
-                cut -= cut % 2;
-            }
-            let mode = mode.unwrap_or(ScanMode::Text);
-            let slice_hits = scan_slice(&buf[..cut + SCAN_OVERLAP], mode, line_base);
-            // Only hits starting before the cut are final; tail hits are
-            // rescanned whole in a later window.
-            let ready: Vec<HitTemplate> = slice_hits
-                .into_iter()
-                .filter(|hit| hit.start < cut)
-                .collect();
-            emit(ready, &mut hits);
-            line_base += buf[..cut].iter().filter(|b| **b == b'\n').count();
-            buf.drain(..cut);
-        }
     }
-    if !oversized {
-        let mode = mode.unwrap_or_else(|| classify(&buf[..buf.len().min(BINARY_SNIFF)]));
-        let tail = scan_slice(&buf, mode, line_base);
-        emit(tail, &mut hits);
-    }
+    let mode = mode.unwrap_or_else(|| classify(&raw));
+    window.extend_from_slice(&mode.decode(&raw, true).0);
+    emit(scan_slice(
+        &window,
+        mode,
+        line_base,
+        emit_from..window.len(),
+    ));
     Ok((hits, oversized))
 }
 
@@ -703,8 +691,6 @@ pub fn scan_files(store: &Store, files: &[FileToScan], allow: &AllowList) -> Res
                         preview: format!("file over {} bytes; tail unscanned", MAX_SCAN_BYTES),
                         len: 0,
                         matched_hash: *blake3::hash(b"file-too-large").as_bytes(),
-                        start: 0,
-                        end: 0,
                     });
                 }
                 cache.insert(file.chunks.clone(), hits.clone());
@@ -804,7 +790,7 @@ mod tests {
             "google-api-key" => format!("{}{}", "AIza", "h8".repeat(17) + "i"),
             "npm-token" => format!("{}{}", "npm_", "j9".repeat(18)),
             "url-credentials" => format!("{}://user:{}@example.com/x", "https", "k0".repeat(4)),
-            "age-secret-key" => format!("{}{}", "AGE-SECRET-KEY-1", "A".repeat(58)),
+            "age-secret-key" => format!("{}{}", "AGE-SECRET-KEY-1", "L".repeat(58)),
             // {"alg":"HS256"} and {"sub":"1"} base64url-wrapped.
             "jwt" => "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart".to_owned(),
             "authorization-header" => {
@@ -944,9 +930,7 @@ mod tests {
             }
             let name = &parts[prefix.len()];
             if parts.len() == prefix.len() + 1 {
-                let chunk = txn.id_of(content);
-                txn.put_with_id(chunk, tidepack_core::ObjectKind::Chunk, content)
-                    .unwrap();
+                let chunk = txn.put(tidepack_core::ObjectKind::Chunk, content).unwrap();
                 builder
                     .add(Entry::File {
                         name: name.as_bytes().to_vec(),
@@ -976,10 +960,7 @@ mod tests {
                 .unwrap();
         }
         let bytes = builder.build().unwrap().encode();
-        let id = txn.id_of(&bytes);
-        txn.put_with_id(id, tidepack_core::ObjectKind::Tree, &bytes)
-            .unwrap();
-        id
+        txn.put(tidepack_core::ObjectKind::Tree, &bytes).unwrap()
     }
 
     /// Commit a snapshot of the folder now, on `main`.
@@ -1005,8 +986,8 @@ mod tests {
             tool_version: "test".to_owned(),
         };
         let bytes = snapshot.encode();
-        let id = txn.id_of(&bytes);
-        txn.put_with_id(id, tidepack_core::ObjectKind::Snapshot, &bytes)
+        let id = txn
+            .put(tidepack_core::ObjectKind::Snapshot, &bytes)
             .unwrap();
         let outcome = txn
             .commit(CommitRequest {
@@ -1039,9 +1020,7 @@ mod tests {
     /// Put one file's bytes in the store as a one-file tree; returns its id.
     fn put_tree(store: &Store, name: &[u8], content: &[u8]) -> ObjectId {
         let txn: WriteTxn = store.begin_write().unwrap();
-        let chunk = txn.id_of(content);
-        txn.put_with_id(chunk, tidepack_core::ObjectKind::Chunk, content)
-            .unwrap();
+        let chunk = txn.put(tidepack_core::ObjectKind::Chunk, content).unwrap();
         let mut builder = tidepack_core::TreeBuilder::new();
         builder
             .add(tidepack_core::Entry::File {
@@ -1054,9 +1033,7 @@ mod tests {
             })
             .unwrap();
         let bytes = builder.build().unwrap().encode();
-        let id = txn.id_of(&bytes);
-        txn.put_with_id(id, tidepack_core::ObjectKind::Tree, &bytes)
-            .unwrap();
+        let id = txn.put(tidepack_core::ObjectKind::Tree, &bytes).unwrap();
         txn.commit(tidepack_store::CommitRequest::default())
             .unwrap();
         id
@@ -1135,12 +1112,7 @@ mod tests {
         let txn = store.begin_write().unwrap();
         let ids: Vec<ObjectId> = parts
             .iter()
-            .map(|part| {
-                let id = txn.id_of(part);
-                txn.put_with_id(id, tidepack_core::ObjectKind::Chunk, part)
-                    .unwrap();
-                id
-            })
+            .map(|part| txn.put(tidepack_core::ObjectKind::Chunk, part).unwrap())
             .collect();
         txn.commit(tidepack_store::CommitRequest::default())
             .unwrap();
@@ -1180,6 +1152,69 @@ mod tests {
         let outcome = scan_snapshots(&store, None, &[head], &AllowList::empty()).unwrap();
         assert_eq!(outcome.blocked.len(), 1, "{outcome:?}");
         assert_eq!(outcome.blocked[0].rule, "github-token");
+    }
+
+    #[test]
+    fn machine_identity_is_reported_at_its_path() {
+        use age::secrecy::ExposeSecret;
+        let env = TestEnv::new();
+        let store = store(&env);
+        let ws = env.workspace("example");
+        let identity = tidepack_store::load_or_create_identity(env.paths().config_dir()).unwrap();
+        write(
+            &ws,
+            "private.txt",
+            identity.to_string().expose_secret().as_bytes(),
+        );
+        write(
+            &ws,
+            "public.txt",
+            identity.to_public().to_string().as_bytes(),
+        );
+        let head = snap(&store, &ws, None);
+        let outcome = scan_snapshots(&store, None, &[head], &AllowList::empty()).unwrap();
+        assert_eq!(outcome.blocked.len(), 1);
+        let finding = &outcome.blocked[0];
+        assert_eq!(
+            (&finding.path[..], finding.rule),
+            (&b"private.txt"[..], "age-secret-key")
+        );
+        assert_eq!(finding.len, identity.to_string().expose_secret().len());
+    }
+
+    #[test]
+    fn multilingual_scan_reports_the_same_lines_and_fingerprints_in_each_encoding() {
+        let env = TestEnv::new();
+        let store = store(&env);
+        let token = format!("{}{}", "ghp_", "abcd0123456789".repeat(3));
+        let record = format!("{}\napi_key = {token}\n", "《上冊》🌊".repeat(50));
+        let text = record.repeat(1600);
+        let path = b"report.txt";
+        let expected = scan_bytes(path, token.as_bytes()).pop().unwrap();
+        for big_endian in [false, true] {
+            let bytes: Vec<_> = std::iter::once(0xfeff)
+                .chain(text.encode_utf16())
+                .flat_map(|u| {
+                    if big_endian {
+                        u.to_be_bytes()
+                    } else {
+                        u.to_le_bytes()
+                    }
+                })
+                .collect();
+            let parts = bytes.chunks(87_101).map(<[u8]>::to_vec).collect::<Vec<_>>();
+            let file = FileToScan {
+                path: path.to_vec(),
+                chunks: put_chunks(&store, &parts),
+            };
+            let report = scan_files(&store, &[file], &AllowList::empty()).unwrap();
+            assert_eq!(report.blocked.len(), 1600);
+            for (i, finding) in report.blocked.iter().enumerate() {
+                assert_eq!(finding.rule, "github-token");
+                assert_eq!(finding.line, (i + 1) * 2);
+                assert_eq!(finding.fingerprint, expected.fingerprint);
+            }
+        }
     }
 
     #[test]
@@ -1288,14 +1323,19 @@ mod tests {
             let mut secret = fake(names[rule]);
             // Vary the random middle for the prefix-shaped rules.
             if secret.len() > 16 && names[rule] != "private-key" && names[rule] != "url-credentials" {
-                let at = secret.len() / 2;
+                let at = secret.len() - 4;
                 secret.replace_range(at..at + 4, &tail[..4]);
             }
+            if names[rule] == "url-credentials" {
+                secret.truncate(secret.find('@').unwrap() + 1);
+            }
             let text = format!("value = {secret} end\n");
-            for finding in scan_bytes(b"f.txt", text.as_bytes()) {
+            let findings = scan_bytes(b"f.txt", text.as_bytes());
+            prop_assert_eq!(findings.len(), 1);
+            for finding in findings {
+                prop_assert_eq!(finding.rule, names[rule]);
                 let shown = finding.line_text();
-                prop_assert!(!shown.contains(&secret), "leaked: {shown}");
-                prop_assert!(!shown.contains(&secret[4..]), "leaked past 4 chars: {shown}");
+                prop_assert_eq!(shown, format!("f.txt:1  {}  {}… ({} chars)", names[rule], &secret[..4], secret.len()));
             }
         }
     }

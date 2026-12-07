@@ -84,7 +84,7 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
     let out = &context.out;
     let mut excluded = Vec::new();
     if args.show_excluded {
-        let mut rules = opened.engine.scan_rules(&opened.checkout);
+        let mut rules = opened.engine.scan_rules(&opened.checkout)?;
         rules.report_ignored = true;
         for item in scan(&opened.checkout.path, &rules)?.excluded {
             let reason = match item.reason {

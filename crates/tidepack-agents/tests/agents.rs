@@ -130,13 +130,14 @@ fn claude_rewrite_only_cwd() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("claude-home");
     let adapter = ClaudeAdapter::new(home.clone());
-    let line = claude_line(
-        "/home/alice/ws/sub",
-        "{\"content\":\"ran in /home/alice/ws today\"}",
+    let line = concat!(
+        r#"{"sessionId":"sid-1", "cwd" : "/home/alice/ws/sub", "type":"user","#,
+        r#""message":{"role":"user","content":"ran in /home/alice/ws today"}}"#,
+        "\r\n",
     );
     let files = vec![tidepack_agents::CapturedFile {
         path: b"claude/sid-1.jsonl".to_vec(),
-        bytes: line.into_bytes(),
+        bytes: line.as_bytes().to_vec(),
     }];
     let report = adapter
         .import(
@@ -153,11 +154,13 @@ fn claude_rewrite_only_cwd() {
             "/home/bob/shop",
         )))
         .join("sid-1.jsonl");
-    let text = fs::read_to_string(target).unwrap();
-    assert!(text.contains("\"cwd\":\"/home/bob/shop/sub\""), "{text}");
-    assert!(
-        text.contains("ran in /home/alice/ws today"),
-        "prose untouched: {text}"
+    assert_eq!(
+        fs::read_to_string(target).unwrap(),
+        concat!(
+            r#"{"sessionId":"sid-1", "cwd" : "/home/bob/shop/sub", "type":"user","#,
+            r#""message":{"role":"user","content":"ran in /home/alice/ws today"}}"#,
+            "\r\n",
+        )
     );
 }
 
@@ -212,10 +215,26 @@ fn import_prefix_grows() {
     // Existing file is the (rewritten) first line only: a prefix.
     let existing = line1.replace("/home/alice/ws", "/home/bob/shop");
     let incoming = format!("{line1}{line2}").into_bytes();
-    let (placed, backups) = import_one(&home, Some(existing.as_bytes()), &incoming, false).unwrap();
-    assert!(backups.is_empty());
-    let text = fs::read_to_string(placed).unwrap();
-    assert_eq!(text.matches("/home/bob/shop").count(), 2, "{text}");
+    let (placed, _) = import_one(&home, None, line1.as_bytes(), false).unwrap();
+    let mut writer = fs::OpenOptions::new().append(true).open(&placed).unwrap();
+    let (_, backups) = import_one(&home, None, &incoming, false).unwrap();
+    assert_eq!(backups.len(), 1);
+    std::io::Write::write_all(&mut writer, b"late append\n").unwrap();
+    assert_eq!(
+        fs::read_to_string(&backups[0]).unwrap(),
+        format!("{existing}late append\n")
+    );
+    let text = fs::read_to_string(&placed).unwrap();
+    assert_eq!(text.matches("/home/bob/shop").count(), 2);
+    let (_, again) = import_one(&home, None, &incoming, false).unwrap();
+    assert_eq!(backups, again);
+    let adapter = ClaudeAdapter::new(home);
+    let group = adapter
+        .discover(Path::new("/home/bob/shop"))
+        .unwrap()
+        .remove(0);
+    let captured = adapter.export(&group).unwrap();
+    assert_eq!(captured.len(), 1);
 }
 
 #[test]
@@ -284,7 +303,7 @@ fn unknown_format_copied_untouched() {
 
 fn codex_rollout(id: &str, cwd: &str) -> String {
     format!(
-        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{cwd}\",\"runtime_workspace_roots\":[\"{cwd}\"]}}}}\n{{\"type\":\"turn_context\",\"payload\":{{\"cwd\":\"{cwd}/sub\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"message\":\"lorem at {cwd}\"}}}}\n"
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{cwd}\",\"message\":\"{cwd}\",\"runtime_workspace_roots\":[\"{cwd}\"]}}}}\n{{\"type\":\"turn_context\",\"payload\":{{\"cwd\":\"{cwd}/sub\"}}}}\n{{\"type\":\"event_msg\",\"payload\":{{\"message\":\"lorem at {cwd}\"}}}}\n"
     )
 }
 
@@ -335,6 +354,7 @@ fn codex_rewrite_fields() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    assert_eq!(lines[0]["payload"]["message"], "/home/alice/ws");
     assert_eq!(lines[0]["payload"]["cwd"], "/home/bob/shop");
     assert_eq!(
         lines[0]["payload"]["runtime_workspace_roots"][0],

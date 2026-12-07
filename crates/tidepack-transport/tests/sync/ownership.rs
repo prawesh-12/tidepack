@@ -358,14 +358,10 @@ type MachineRun = (Vec<ObjectId>, Vec<(u64, Event)>, usize);
 
 /// WHILE two machines push, hand off and claim in any interleaving THE
 /// SYSTEM SHALL NOT lose any snapshot, and `main` only ever moves by a
-/// push from the machine that owned it then. Runs with
-/// `TIDEPACK_SLOW_TESTS=1`.
+/// push from the machine that owned it then.
 #[test]
+#[ignore = "slow concurrent ownership test"]
 fn two_pushers_never_lose_snapshots() {
-    if std::env::var_os("TIDEPACK_SLOW_TESTS").is_none() {
-        eprintln!("skipped: set TIDEPACK_SLOW_TESTS=1 to run");
-        return;
-    }
     const ROUNDS: u64 = 25;
     let world = super::world();
     let desk = world.machine("desk");

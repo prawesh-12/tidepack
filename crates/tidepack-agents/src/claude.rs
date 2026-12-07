@@ -2,8 +2,6 @@
 //! `<home>/projects/<encoded workspace path>/`, one `<session id>.jsonl`
 //! per conversation plus `<session id>/` folders and `memory/`.
 
-use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -44,7 +42,7 @@ impl ClaudeAdapter {
     }
 
     fn group(&self, folder: &Path) -> Result<SessionFiles> {
-        let files = walk_files(folder)?;
+        let files = walk_files(&self.home, folder)?;
         let mut session_ids: Vec<String> = Vec::new();
         for rel in &files {
             if !rel.contains(&b'/')
@@ -90,17 +88,17 @@ pub(crate) fn same_workspace(recorded: &str, workspace: &Path) -> bool {
     if recorded == workspace.to_string_lossy() {
         return true;
     }
-    match (fs::canonicalize(recorded), fs::canonicalize(workspace)) {
+    match (
+        std::fs::canonicalize(recorded),
+        std::fs::canonicalize(workspace),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
 }
 
 /// Whether any of the first 50 lines of `file` records `workspace` as cwd.
-fn records_workspace(file: &Path, workspace: &Path) -> bool {
-    let Ok(bytes) = fs::read(file) else {
-        return false;
-    };
+fn records_workspace(bytes: &[u8], workspace: &Path) -> bool {
     for line in bytes.split(|byte| *byte == b'\n').take(50) {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
             && let Some(cwd) = value.get("cwd").and_then(|v| v.as_str())
@@ -123,41 +121,25 @@ impl SessionAdapter for ClaudeAdapter {
 
     fn discover(&self, workspace: &Path) -> Result<Vec<SessionFiles>> {
         let mut groups = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
         let direct = self.project_folder(workspace);
-        if direct.is_dir() {
-            seen.insert(direct.clone());
-            groups.push(self.group(&direct)?);
-        }
-        // Long path encodings may differ in newer versions: also find
-        // project folders whose transcripts record this workspace.
         let projects = self.projects();
-        if let Ok(entries) = fs::read_dir(&projects) {
-            let mut folders: Vec<PathBuf> = entries
-                .filter_map(|entry| entry.ok().map(|e| e.path()))
-                .filter(|path| path.is_dir())
-                .collect();
-            folders.sort();
-            for folder in folders {
-                if seen.contains(&folder) {
-                    continue;
-                }
-                let mut transcripts: Vec<PathBuf> = match fs::read_dir(&folder) {
-                    Ok(entries) => entries
-                        .filter_map(|entry| entry.ok().map(|e| e.path()))
-                        .filter(|path| {
-                            path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file()
-                        })
-                        .collect(),
-                    Err(_) => continue,
-                };
-                transcripts.sort();
-                if transcripts
-                    .iter()
-                    .any(|file| records_workspace(file, workspace))
+        for (name, kind) in super::child_names(&self.home, &projects)? {
+            if kind != rustix::fs::FileType::Directory {
+                continue;
+            }
+            let folder = projects.join(super::os_str(&name));
+            if folder == direct {
+                groups.push(self.group(&folder)?);
+                continue;
+            }
+            for (file, kind) in super::child_names(&self.home, &folder)? {
+                if kind == rustix::fs::FileType::RegularFile
+                    && file.ends_with(b".jsonl")
+                    && let Some(bytes) = read_session_file(&self.home, &folder, &file)?
+                    && records_workspace(&bytes, workspace)
                 {
-                    seen.insert(folder.clone());
                     groups.push(self.group(&folder)?);
+                    break;
                 }
             }
         }
@@ -167,7 +149,7 @@ impl SessionAdapter for ClaudeAdapter {
     fn export(&self, files: &SessionFiles) -> Result<Vec<CapturedFile>> {
         let mut out = Vec::new();
         for rel in &files.files {
-            if let Some(bytes) = read_session_file(&files.root, rel)? {
+            if let Some(bytes) = read_session_file(&self.home, &files.root, rel)? {
                 out.push(CapturedFile {
                     path: [b"claude/".as_slice(), rel].concat(),
                     bytes,
@@ -214,15 +196,21 @@ impl SessionAdapter for ClaudeAdapter {
         let mut placed: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rel_files.len());
         for file in &rel_files {
             let rel = &file.path[b"claude/".len()..];
-            let bytes = if known {
+            let bytes = if file.path.ends_with(b".jsonl") && claude_format_known(&file.bytes) {
                 rewrite_claude(&file.bytes, old_ws, &new_bytes)
             } else {
                 file.bytes.clone()
             };
             placed.push((rel.to_vec(), bytes));
         }
-        let target = self.project_folder(new_ws);
-        let mut report = import_into(&target, &placed, opts, tidepack_store::store::now_ms())?;
+        let subdir = Path::new("projects").join(encode_workspace_path(new_ws));
+        let mut report = import_into(
+            &self.home,
+            &subdir,
+            &placed,
+            opts,
+            tidepack_store::store::now_ms(),
+        )?;
         let mut all_warnings = warnings;
         all_warnings.append(&mut report.warnings);
         report.warnings = all_warnings;

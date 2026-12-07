@@ -134,6 +134,8 @@ fn validate_perm(perm: u32) -> Result<(), DecodeError> {
 }
 
 impl Encode for Tree {
+    const KIND: crate::ObjectKind = crate::ObjectKind::Tree;
+
     fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new();
         writer.put_raw(TREE_MAGIC);

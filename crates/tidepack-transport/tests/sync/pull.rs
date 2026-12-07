@@ -259,3 +259,76 @@ async fn ref_check_table() {
         .await
         .unwrap();
 }
+
+#[test]
+fn equivalent_urls_keep_rollback_observations_and_owned_fences() {
+    use tidepack_store::SeenRef;
+    use tidepack_transport::index::{check_remote_ref, seen_remote_ref};
+    let world = super::world();
+    let name = main_ref();
+    let store = world.a.store();
+    let newest = snap(&world.a, &world.ws);
+    for (old, canonical) in [
+        ("ssh://desktop~", "ssh://desktop/~"),
+        ("s3://bucket/", "s3://bucket"),
+        ("file:///example/", "file:///example"),
+    ] {
+        store
+            .hold_fence(
+                old,
+                &name,
+                SeenRef {
+                    snapshot: newest,
+                    version: 3,
+                    fence: 2,
+                },
+            )
+            .unwrap();
+        store
+            .record_remote_ref(canonical, &name, newest, 4)
+            .unwrap();
+        let seen = seen_remote_ref(store, canonical, &name).unwrap().unwrap();
+        assert_eq!((seen.version, seen.snapshot, seen.fence), (4, newest, 2));
+        assert!(matches!(
+            check_remote_ref(store, canonical, &name, None),
+            Err(SyncError::RemoteRolledBack { seen: 4, .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn pull_completes_a_tree_saved_by_an_earlier_batch() {
+    use tidepack_core::{Encode, ObjectKind};
+    let world = super::world();
+    write(&world.ws, "folder/note", b"kept across a retry");
+    let head = snap(&world.a, &world.ws);
+    push_main(&world).await;
+    let root = world.a.store().get_snapshot(&head).unwrap().root;
+    let partial = world.machine("partial");
+    let txn = partial.store().begin_write().unwrap();
+    txn.put(
+        ObjectKind::Tree,
+        &world.a.store().get_tree(&root).unwrap().encode(),
+    )
+    .unwrap();
+    txn.commit(Default::default()).unwrap();
+    pull(
+        partial.store(),
+        world.remote().as_ref(),
+        &target(&partial, &main_ref()),
+    )
+    .await
+    .unwrap();
+    let folder = world.env.workspace("from-partial");
+    let checkout = tidepack_engine::Checkout {
+        path: folder.clone(),
+        rules: Default::default(),
+        ref_name: main_ref(),
+    };
+    let plan = tidepack_restore::plan_restore(&partial, &checkout, root).unwrap();
+    tidepack_restore::apply_restore(&partial, &checkout, &plan, &Default::default()).unwrap();
+    assert_eq!(
+        fs::read(folder.join("folder/note")).unwrap(),
+        b"kept across a retry"
+    );
+}

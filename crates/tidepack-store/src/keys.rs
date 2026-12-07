@@ -10,7 +10,7 @@ use data_encoding::BASE32_NOPAD;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tidepack_chunk::{ChunkKeyError, ChunkKeys};
-use tidepack_core::IdKey;
+use tidepack_core::{IdKey, IdVersion};
 use zeroize::{Zeroize, Zeroizing};
 
 const OBJECT_KEY_CONTEXT: &str = "tidepack 2026-11-30 object encryption v1";
@@ -24,7 +24,6 @@ const CHUNK_AES_CONTEXT: &str = "tidepack 2026-11-30 chunker block cipher v1";
 const IDENTITY_FILE: &str = "identity.txt";
 const IDENTITY_MODE: u32 = 0o600;
 const CONFIG_DIR_MODE: u32 = 0o700;
-const KEY_FILE_VERSION: u8 = 1;
 const MIN_PASSPHRASE_CHARS: usize = 16;
 
 /// A stable, non-secret identifier for one repository: 16 bytes, 32 hex chars.
@@ -83,21 +82,27 @@ pub enum RepoIdError {
 
 /// The repository master key. Only the OS RNG creates it and only key files
 /// carry it; everything else is derived from it.
-pub struct MasterKey(SecretBox<[u8; 32]>);
+pub struct MasterKey {
+    bytes: SecretBox<[u8; 32]>,
+    version: IdVersion,
+}
 
 impl MasterKey {
     pub fn generate() -> Result<Self, KeyError> {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|error| KeyError::Random(error.to_string()))?;
-        Ok(Self(SecretBox::new(Box::new(bytes))))
+        Ok(Self::from_bytes(bytes, IdVersion::KindV2))
     }
 
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(SecretBox::new(Box::new(bytes)))
+    pub fn from_bytes(bytes: [u8; 32], version: IdVersion) -> Self {
+        Self {
+            bytes: SecretBox::new(Box::new(bytes)),
+            version,
+        }
     }
 
     pub fn expose(&self) -> &[u8; 32] {
-        self.0.expose_secret()
+        self.bytes.expose_secret()
     }
 }
 
@@ -138,7 +143,10 @@ impl RepoKeys {
             footer_key: derive(FOOTER_KEY_CONTEXT),
             record_key: derive(RECORD_KEY_CONTEXT),
             name_key: derive(NAME_KEY_CONTEXT),
-            id_key: IdKey::from_bytes(blake3::derive_key(ID_KEY_CONTEXT, master.expose())),
+            id_key: IdKey::from_bytes(
+                blake3::derive_key(ID_KEY_CONTEXT, master.expose()),
+                master.version,
+            ),
             chunk_keys,
         })
     }
@@ -196,7 +204,7 @@ pub fn write_key_file(
     recipients: &[&dyn age::Recipient],
 ) -> Result<PathBuf, KeyError> {
     let key_file = KeyFile {
-        v: KEY_FILE_VERSION,
+        v: master.version as u8,
         repo_id: repo_id.to_string(),
         master_key: hex::encode(master.expose()),
     };
@@ -271,9 +279,14 @@ pub fn unlock_master(
         if path.extension().and_then(|extension| extension.to_str()) != Some("age") {
             continue;
         }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // A different process can remove one of several wraps while a reader opens them.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
         saw_key_file = true;
         tried += 1;
-        let bytes = fs::read(&path)?;
         let decryptor = match age::Decryptor::new(bytes.as_slice()) {
             Ok(decryptor) => decryptor,
             Err(_) => continue,
@@ -290,9 +303,6 @@ pub fn unlock_master(
             Err(_) => continue,
         };
 
-        if file.v != KEY_FILE_VERSION {
-            return Err(KeyError::Corrupt("unsupported key file version"));
-        }
         let found: RepoId = file
             .repo_id
             .parse()
@@ -301,10 +311,19 @@ pub fn unlock_master(
             decrypted_other_repo = true;
             continue;
         }
+        let version = match file.v {
+            1 => IdVersion::PlaintextV1,
+            2 => IdVersion::KindV2,
+            _ => {
+                return Err(KeyError::Corrupt(
+                    "unsupported key file version; update Tidepack",
+                ));
+            }
+        };
         let mut master_bytes = Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(file.master_key.as_bytes(), master_bytes.as_mut())
             .map_err(|_| KeyError::Corrupt("key file has an invalid master key"))?;
-        return Ok(MasterKey::from_bytes(*master_bytes));
+        return Ok(MasterKey::from_bytes(*master_bytes, version));
     }
 
     if !saw_key_file {
@@ -327,7 +346,7 @@ pub struct RecoveryKey {
 impl RecoveryKey {
     pub fn generate() -> Result<Self, KeyError> {
         Ok(Self {
-            phrase: SecretString::from(grouped_base32(&random_bytes::<32>()?)),
+            phrase: generate_passphrase()?,
         })
     }
 
@@ -347,7 +366,18 @@ impl RecoveryKey {
 
 /// A generated passphrase for `key add --passphrase`.
 pub fn generate_passphrase() -> Result<SecretString, KeyError> {
-    Ok(SecretString::from(grouped_base32(&random_bytes::<32>()?)))
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|error| KeyError::Random(error.to_string()))?;
+    let mut encoded = Zeroizing::new(BASE32_NOPAD.encode(bytes.as_ref()));
+    encoded.make_ascii_lowercase();
+    let mut grouped = Zeroizing::new(String::with_capacity(64));
+    for (index, ch) in encoded.char_indices() {
+        if index != 0 && index % 4 == 0 {
+            grouped.push('-');
+        }
+        grouped.push(ch);
+    }
+    Ok(SecretString::from(grouped.as_str()))
 }
 
 /// A user-supplied passphrase must be long enough to survive guessing.
@@ -358,75 +388,76 @@ pub fn check_user_passphrase(passphrase: &str) -> Result<(), KeyError> {
     Ok(())
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], KeyError> {
-    let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes).map_err(|error| KeyError::Random(error.to_string()))?;
-    Ok(bytes)
-}
-
-fn grouped_base32(bytes: &[u8]) -> String {
-    let encoded = BASE32_NOPAD.encode(bytes).to_ascii_lowercase();
-    let mut grouped = String::with_capacity(encoded.len() + encoded.len() / 4);
-    for (index, chunk) in encoded.as_bytes().chunks(4).enumerate() {
-        if index > 0 {
-            grouped.push('-');
-        }
-        grouped.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-    }
-    grouped
-}
-
-/// Load the machine's age identity, creating `identity.txt` on first use.
-pub fn load_or_create_identity(config_dir: &Path) -> Result<age::pq::Identity, KeyError> {
-    let existed = config_dir.exists();
-    fs::create_dir_all(config_dir)?;
-    if !existed {
-        set_mode(config_dir, CONFIG_DIR_MODE)?;
-    }
-
-    let path = config_dir.join(IDENTITY_FILE);
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(KeyError::IdentitySymlink { path });
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return create_identity(&path);
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    let file = open_identity(&path)?;
-    let metadata = file.metadata()?;
-    check_identity_metadata(&path, &metadata)?;
-    let mut text = String::new();
-    let mut file = file;
-    file.read_to_string(&mut text)?;
-    text.trim()
+/// Read an existing native identity without creating files or directories.
+pub fn load_identity(config_dir: &Path) -> Result<age::pq::Identity, KeyError> {
+    read_private_text(&config_dir.join(IDENTITY_FILE))?
+        .trim()
         .parse::<age::pq::Identity>()
         .map_err(|_| KeyError::Corrupt("identity file is not an age secret key"))
 }
 
-fn create_identity(path: &Path) -> Result<age::pq::Identity, KeyError> {
+/// Load the machine's age identity, creating `identity.txt` on first use.
+pub fn load_or_create_identity(config_dir: &Path) -> Result<age::pq::Identity, KeyError> {
+    match load_identity(config_dir) {
+        Err(KeyError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(identity) => {
+            // The process that published this file may still be syncing its directory.
+            File::open(config_dir)?.sync_all()?;
+            return Ok(identity);
+        }
+        Err(error) => return Err(error),
+    }
+    create_config_dir(config_dir)?;
     let identity = age::pq::Identity::generate();
-    let secret = identity.to_string();
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(IDENTITY_MODE)
-        .open(path)?;
-    file.write_all(secret.expose_secret().as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    set_mode(path, IDENTITY_MODE)?;
-    Ok(identity)
+    let mut file = tempfile::NamedTempFile::new_in(config_dir)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(IDENTITY_MODE))?;
+    writeln!(file, "{}", identity.to_string().expose_secret())?;
+    file.as_file().sync_all()?;
+    let installed = match file.persist_noclobber(config_dir.join(IDENTITY_FILE)) {
+        Ok(_) => identity,
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            load_identity(config_dir)?
+        }
+        Err(error) => return Err(error.error.into()),
+    };
+    File::open(config_dir)?.sync_all()?;
+    Ok(installed)
 }
 
-fn open_identity(path: &Path) -> Result<File, KeyError> {
-    let no_follow = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
-    OpenOptions::new()
+fn create_config_dir(path: &Path) -> io::Result<()> {
+    if path.is_dir() || path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    create_config_dir(parent)?;
+    crate::dirs::create_private_dir(path)?;
+    File::open(parent)?.sync_all()
+}
+
+/// Open an enrolled recovery key or passphrase from a private, single-line file.
+pub fn load_passphrase_identity(path: &Path) -> Result<age::scrypt::Identity, KeyError> {
+    let text = read_private_text(path)?;
+    let phrase = text
+        .strip_suffix('\n')
+        .unwrap_or(&text)
+        .trim_end_matches('\r');
+    if phrase.is_empty() || phrase.contains('\n') {
+        return Err(KeyError::Corrupt(
+            "expected one nonempty line in the unlock file",
+        ));
+    }
+    Ok(age::scrypt::Identity::new(SecretString::from(phrase)))
+}
+
+fn read_private_text(path: &Path) -> Result<Zeroizing<String>, KeyError> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(no_follow)
+        .custom_flags(flags.bits() as i32)
         .open(path)
         .map_err(|error| {
             if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
@@ -436,7 +467,17 @@ fn open_identity(path: &Path) -> Result<File, KeyError> {
             } else {
                 KeyError::Io(error)
             }
-        })
+        })?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(KeyError::Corrupt(
+            "expected a regular file for secret input",
+        ));
+    }
+    check_identity_metadata(path, &meta)?;
+    let mut text = Zeroizing::new(String::new());
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn check_identity_metadata(path: &Path, metadata: &fs::Metadata) -> Result<(), KeyError> {
@@ -505,7 +546,7 @@ mod tests {
     use tidepack_chunk::{ChunkParams, chunk_reader};
 
     fn master() -> MasterKey {
-        MasterKey::from_bytes([0x11; 32])
+        MasterKey::from_bytes([0x11; 32], tidepack_core::IdVersion::KindV2)
     }
 
     fn repo() -> RepoId {
@@ -517,7 +558,10 @@ mod tests {
         assert_eq!(left.footer_key(), right.footer_key());
         assert_eq!(left.record_key(), right.record_key());
         assert_eq!(left.name_key(), right.name_key());
-        assert_eq!(left.id_key().id(b"probe"), right.id_key().id(b"probe"));
+        assert_eq!(
+            left.id_key().for_chunk(b"probe"),
+            right.id_key().for_chunk(b"probe")
+        );
     }
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -536,7 +580,7 @@ mod tests {
     #[test]
     fn derive_is_stable() {
         let keys = RepoKeys::derive(&master()).unwrap();
-        let probe = keys.id_key().id(b"tidepack derive probe");
+        let probe = keys.id_key().for_chunk(b"tidepack derive probe");
 
         let data = pattern(2 * 1024 * 1024);
         let params = ChunkParams::default();
@@ -578,31 +622,27 @@ mod tests {
     fn keyfile_roundtrip_table() {
         let expected = RepoKeys::derive(&master()).unwrap();
 
-        // X25519.
+        // All three wraps independently open the same repository, including
+        // the original X25519 wrap after adding PQ and scrypt recipients.
         let dir = tempfile::tempdir().unwrap();
-        let identity = old_x25519_identity();
-        let recipient = identity.to_public();
-        write_key_file(dir.path(), repo(), &master(), &[&recipient]).unwrap();
-        let opened = unlock(dir.path(), repo(), &[Box::new(identity)]).unwrap();
-        assert_same(&opened, &expected);
-
-        // Native post-quantum identity (the default for new machines).
-        let dir = tempfile::tempdir().unwrap();
-        let identity = age::pq::Identity::generate();
-        let recipient = identity.to_public();
-        write_key_file(dir.path(), repo(), &master(), &[&recipient]).unwrap();
-        let opened = unlock(dir.path(), repo(), &[Box::new(identity)]).unwrap();
-        assert_same(&opened, &expected);
-
-        // scrypt passphrase (low work factor keeps the test fast).
-        let dir = tempfile::tempdir().unwrap();
-        let phrase = SecretString::from(concat!("correct ", "horse ", "battery ", "staple"));
+        let legacy = old_x25519_identity();
+        write_key_file(dir.path(), repo(), &master(), &[&legacy.to_public()]).unwrap();
+        let pq = age::pq::Identity::generate();
+        write_key_file(dir.path(), repo(), &master(), &[&pq.to_public()]).unwrap();
+        let phrase = generate_passphrase().unwrap();
         let mut recipient = age::scrypt::Recipient::new(phrase.clone());
         recipient.set_work_factor(10);
         write_key_file(dir.path(), repo(), &master(), &[&recipient]).unwrap();
-        let identity = age::scrypt::Identity::new(phrase);
-        let opened = unlock(dir.path(), repo(), &[Box::new(identity)]).unwrap();
-        assert_same(&opened, &expected);
+
+        let identities: [Box<dyn age::Identity>; 3] = [
+            Box::new(legacy),
+            Box::new(pq),
+            Box::new(age::scrypt::Identity::new(phrase)),
+        ];
+        for identity in identities {
+            let opened = unlock(dir.path(), repo(), &[identity]).unwrap();
+            assert_same(&opened, &expected);
+        }
     }
 
     #[test]
@@ -645,16 +685,31 @@ mod tests {
     fn identity_created_0600() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config");
-        let identity = load_or_create_identity(&config).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let recipients = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        load_or_create_identity(&config)
+                            .unwrap()
+                            .to_public()
+                            .to_string()
+                    })
+                })
+                .collect();
+            readers
+                .into_iter()
+                .map(|r| r.join().unwrap())
+                .collect::<Vec<_>>()
+        });
         assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o700);
         let path = config.join(IDENTITY_FILE);
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
 
         let again = load_or_create_identity(&config).unwrap();
-        assert_eq!(
-            identity.to_public().to_string(),
-            again.to_public().to_string()
-        );
+        let recipient = again.to_public().to_string();
+        assert!(recipients.iter().all(|r| r == &recipient));
     }
 
     #[test]

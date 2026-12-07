@@ -274,7 +274,7 @@ fn verify_reports_orphans_but_passes() {
     let crypto = fixture.store.crypto().clone();
     let mut writer = PackWriter::create(fixture.store.dirs(), false, crypto.clone()).unwrap();
     let plain = b"orphaned".to_vec();
-    let id = crypto.keys.id_key().id(&plain);
+    let id = crypto.keys.id_key().for_chunk(&plain);
     writer
         .append(
             id,

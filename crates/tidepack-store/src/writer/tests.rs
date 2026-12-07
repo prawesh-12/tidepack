@@ -281,6 +281,12 @@ fn commit_makes_objects_visible() {
 fn ref_create_then_update() {
     let env = TestEnv::new();
     let (store, _) = new_store(&env);
+    let assigned = Ownership {
+        fence: 1,
+        owner: Some("ab".repeat(16)),
+        owner_name: Some("desk".into()),
+        lease_ms: 90_000,
+    };
     let commit = |content: &[u8], parent: Option<ObjectId>, expect: Option<u64>| {
         let txn = store.begin_write().unwrap();
         let snap = put_snapshot(&txn, content, parent);
@@ -291,7 +297,7 @@ fn ref_create_then_update() {
                     name: main_ref(),
                     expect_version: expect,
                     new_snapshot: snap.id,
-                    ownership: None,
+                    ownership: expect.is_none().then(|| assigned.clone()),
                 }),
                 ..CommitRequest::default()
             })
@@ -319,6 +325,7 @@ fn ref_create_then_update() {
         .unwrap()
         .unwrap();
     assert_eq!((head.snapshot, head.version), (second, 2));
+    assert_eq!(head.ownership(), assigned);
 
     // Creating again, or updating from a stale version, conflicts.
     for stale in [None, Some(1)] {

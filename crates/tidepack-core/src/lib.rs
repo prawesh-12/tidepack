@@ -12,7 +12,7 @@ pub mod snapshot;
 pub mod tree;
 
 pub use encode::{Decode, DecodeError, Encode, ObjectKind};
-pub use ids::{IdKey, ObjectId, ObjectIdError};
+pub use ids::{IdKey, IdVersion, ObjectId, ObjectIdError};
 pub use paths::Paths;
 pub use refs::{RefName, RefNameError, SelectorError, SnapshotSelector};
 pub use snapshot::{CaptureMethod, Snapshot};

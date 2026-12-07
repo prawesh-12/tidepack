@@ -91,6 +91,76 @@ fn hello(world: &World) -> (Request, Vec<u8>) {
     )
 }
 
+/// Protocol 1 clients sweep all packs before requesting repository deletion.
+/// Losing the connection between those requests must leave a pullable ref.
+#[tokio::test]
+async fn interrupted_legacy_teardown_keeps_head_and_can_retry() {
+    let world = World::new();
+    write(&world.ws, "note", b"keep until teardown commits\n");
+    let head = snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        world.remote(),
+        &target(&world.a, &main_ref()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let packs: Vec<_> = world
+        .remote_side()
+        .list_packs(None)
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|pack| pack.id.to_string())
+        .collect();
+    let mut old_client = vec![
+        hello(&world),
+        hello(&world),
+        (Request::ListPacks { after: None }, Vec::new()),
+        (
+            Request::GcMark {
+                pack_ids: packs.clone(),
+            },
+            Vec::new(),
+        ),
+        (
+            Request::GcSweep {
+                pack_ids: packs,
+                grace_ms: 0,
+            },
+            Vec::new(),
+        ),
+    ];
+    let server = options(&world.remote_home(), false);
+    let (_, clean) = run_serve(&old_client[..4], &server);
+    assert!(clean);
+    world.age_remote_gc().await;
+    let (replies, clean) = run_serve(&old_client, &server);
+    assert!(
+        clean
+            && matches!(&replies.last().unwrap().1, Reply::Ok(reply) if reply.gc_kept.as_deref() == Some(&[]) && reply.gc_deleted.as_deref() == Some(&[])),
+        "{replies:?}"
+    );
+    let reader = world.machine("reader");
+    let pulled = tidepack_transport::pull(
+        reader.store(),
+        world.remote().as_ref(),
+        &target(&reader, &main_ref()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pulled.snapshot, head);
+
+    old_client.push((Request::GcDeleteRepo {}, Vec::new()));
+    let (replies, clean) = run_serve(&old_client, &server);
+    assert!(
+        clean && matches!(replies.last().unwrap().1, Reply::Ok(_)),
+        "{replies:?}"
+    );
+    assert!(!world.remote().hello(world.repo_id()).await.unwrap().exists);
+}
+
 /// One of each message through `serve`: each reply echoes its request id,
 /// in order; stdout carries nothing but frames; and the upload lease the
 /// connection took is released when its input ends.
