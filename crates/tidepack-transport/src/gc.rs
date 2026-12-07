@@ -272,7 +272,7 @@ pub async fn delete_remote_repo(
     }
     report.marked = remote.gc_mark(&packs).await?;
     let (mut deleted, mut kept) = remote.gc_sweep(&packs, grace_ms).await?;
-    // An S3 sweep tombstones on its first pass; give the second phase
+    // An S3 sweep tombstones on its first pass; give the second pass
     // its chance in the same run when nothing else is holding packs
     // back.
     if !kept.is_empty() && kept.iter().all(|(_, why)| why == "tombstoned") {

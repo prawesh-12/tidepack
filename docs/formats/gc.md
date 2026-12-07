@@ -50,7 +50,9 @@ A candidate pack is deleted only if **all** of these hold, checked at sweep time
 
 1. `now - marked_ms ≥ grace` (default 24 h; `--grace` accepts values like `24h`, `7d`, `90m`, `1h30m` and refuses anything under 1 h outside tests).
 2. **A fresh mark still finds none of its objects live.**
-3. **No upload lease is active.** Any active upload lease blocks the sweep: a push in flight may already have seen a candidate pack as present and skipped uploading its objects, whether it started before or after the mark. The check runs under the store lock, so lease creation and the sweep cannot interleave; once the push ends it either committed, which makes its objects live in check 2, or died. On SSH, file and S3 remotes the remote enforces the same rule itself.
+3. **No upload lease is active.** Any active upload lease blocks the sweep: a push in flight may already have seen a candidate pack as present and skipped uploading its objects, whether it started before or after the mark. The check runs under the store lock, so lease creation and the sweep cannot interleave; once the push ends it either committed, which makes its objects live in check 2, or died. SSH and file remotes enforce the same rule themselves under their store lock. On S3 there is no lock, so the sweep deletes in two passes behind a tombstone instead ([ADR 0020](../adr/0020-s3-two-pass-gc-tombstones.md)).
+
+Pushes hold up their side of this contract: a background heartbeat renews the upload lease independently of upload progress, a push whose renewal has failed for over half the lease TTL aborts uncommitted, and before moving a ref a push re-lists the remote's packs and re-uploads anything that vanished underneath it (bounded re-plans, then an error — never a commit a dangling reference).
 
 **Delete order (local).** In one writer transaction per batch of at most 1,000 `objects` rows: delete the pack's `objects` rows, then its `packs` row, then its `gc_candidates` row; COMMIT; **then** unlink the pack file. A crash between commit and unlink leaves an orphan file, which the next run removes. Never the reverse order. If any pack was deleted, the stat cache is emptied (a cached chunk list could name a deleted chunk; the next snap re-reads files once).
 
@@ -63,6 +65,8 @@ A remote sweep needs care a local sweep doesn't: between the client's live compu
 3. Packs marked by this very run wait for the next one.
 
 A push in flight during the run either holds an active upload lease (the remote keeps everything) or committed before the live computation (its objects are live in it). The grace check still applies on top of both.
+
+On S3 the sweep is two-pass within these runs ([ADR 0020](../adr/0020-s3-two-pass-gc-tombstones.md)): a pack that passes every check is tombstoned (`gc/tombstones/<pack>.json`, create-only) instead of deleted, `has_packs` reports tombstoned packs absent so a push that counted on one uploads its objects again, and a later sweep deletes the pack and tombstone once the tombstone has stood out the grace period. An S3 gc therefore frees space on its third run, not its second.
 
 ## Repacking (local only)
 
@@ -90,8 +94,8 @@ One clock decides time-based things per store: the store's own machine clock loc
 
 - Mark time is S3's clock: `gc_mark` writes one `gc/marks/<random run id>.json` object per call, holding a JSON list of candidate pack ids; its `last_modified` is `marked_ms` for those packs. Only packs whose `.idx` exists are marked. A pack's mark is the earliest `last_modified` across every marks object naming it. Marks objects are kept; the earliest mark wins.
 - `gc_marks` reads those objects back without marking anything.
-- Leases: list `leases/`; a lease is active when `last_modified + ttl_ms` is after "now", where now is the `last_modified` of a probe object this run just wrote. If the probe fails, every lease reads as active and every grace period as unpassed (the safe direction).
-- Sweep deletes `.idx` first, then the pack object.
+- Leases: list `leases/`; a lease is active when `last_modified + ttl_ms` is after "now", where now is the `last_modified` of a probe object this run just wrote. If the probe fails, every lease reads as active and every grace period as unpassed (the safe direction). Expired lease objects (left by crashed pushes) are deleted opportunistically during this listing.
+- Sweep tombstones first (`gc/tombstones/<pack>.json`, create-only), and deletes only on a later sweep once the tombstone has stood out the grace period: `.idx` first, then the pack object, then the tombstone. A tombstoned pack counts as absent in `has_packs` from the moment its tombstone lands.
 - v1 deletes fully dead packs only; repacking on S3 is left for later.
 
 ## gc on SSH and file remotes
@@ -142,4 +146,4 @@ What it can't do: anyone who copied the old data before the rekey keeps it. `rek
 
 ## Names for kept packs
 
-Remote sweep reasons, as printed by `tidepack gc --remote` and carried in `--json` `kept` rows (`pack`, `reason`): `grace` (marked too recently, or marked by this run), `lease` (an upload lease is active), `not marked`, `not found`.
+Remote sweep reasons, as printed by `tidepack gc --remote` and carried in `--json` `kept` rows (`pack`, `reason`): `grace` (marked too recently, or marked by this run), `lease` (an upload lease is active), `tombstoned` (S3 only: tombstone written; a later sweep deletes), `not marked`, `not found`.

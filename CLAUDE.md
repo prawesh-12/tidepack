@@ -21,7 +21,7 @@ A command-line tool, `tidepack`, that snapshots a coding agent's whole workspace
 3. Stay inside the plan file's in-scope list. Don't build anything from a later plan file early.
 4. A plan file is done only when every box in its **Done checklist** is ticked and the full test suite passes. Then tick it in Progress.
 5. Specs marked 🔒 (byte formats, SQL schema, protocol messages, exit codes, paths) are pinned. To change one: edit the spec first (the `docs/formats/` page once that part has shipped, otherwise the plan file), add a row to the change log in `00_README.md`, add an ADR if it's a new decision, then change the code. Never change a format silently.
-6. A Stop hook (`.claude/hooks/stop-check.sh`, set up in `.claude/settings.json`) won't let you finish a turn while `cargo fmt --check` or `clippy -D warnings` fails. Fix the code; don't bypass the hook. When a lint really doesn't apply, use `#[expect(lint, reason = "…")]`, never a bare `#[allow]`.
+6. A Stop hook (`.claude/hooks/stop-check.sh`, set up in `.claude/settings.json`) won't let you finish a turn while `cargo fmt --check` or `clippy -D warnings` fails. Fix the code; don't bypass the hook. When a lint really doesn't apply, use `#[expect(lint, reason = "…")]`, never a bare `#[allow]`. Under any other harness the same gate is yours to run: before calling work done, run fmt/clippy/tests/`cargo deny` yourself and report exactly what ran — including whether slow tests (gc/sync changes) and Docker e2e (transport changes) ran; an env-gated test that early-returns is not a pass.
 7. Not sure about a format or a rule? Check `docs/formats/` and `docs/adr/`, then `grep -rn "🔒" extras/implementation/`. Still unsure: ask, don't guess, and write the answer into the right file.
 
 ## Skills (in `.claude/skills/`; use them, don't skip them)
@@ -57,6 +57,8 @@ cargo deny check
 - **Data first, pointer last.** Packs are fsynced and renamed (and the folder fsynced) before the one SQLite transaction that makes a snapshot exist.
 - **Every object read is hashed and checked against its id.** Corruption is an error, never a warning.
 - **Refs move only by compare-and-swap.** Nothing is overwritten or merged silently; conflicts go to side refs.
+- **gc deletes only on three proofs:** grace passed, a fresh mark finds nothing live, and no upload lease is active — rechecked under the store lock (S3: tombstone first, delete on a later sweep). Pushes renew leases by background heartbeat, abort uncommitted if the heartbeat dies, and re-verify pack presence before moving a ref.
+- **The secret scan sees every path.** Never skip content because its tree or blob was seen at another path: identical content is scanned once and reported at every path. Prefer finding fingerprints over path globs when allowlisting.
 - **Restore never writes outside the workspace.** All writes in `tidepack-restore` go through `SafeRoot` (openat-style, no symlink following).
 - **Never write an agent's own databases** (Codex `state_*.sqlite` etc.). Session files are copied, never edited in place.
 - **The hook command (`snap --hook`) always exits 0 and prints nothing on stdout.**

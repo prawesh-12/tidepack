@@ -1151,7 +1151,7 @@ impl Remote for S3Remote {
             // immediately before tombstoning, so a push that acquired a
             // lease after the sweep began (and may have skipped
             // uploading this pack as present) still blocks the sweep.
-            // The tombstone phase below covers pushes that started
+            // The tombstone pass below covers pushes that started
             // after this listing; the grace period covers a lease that
             // is still not visible.
             lease_starts = self.active_lease_starts(probe_now).await?;
@@ -1159,7 +1159,7 @@ impl Remote for S3Remote {
                 kept.push((*pack, "lease".to_owned()));
                 continue;
             }
-            // Two-phase delete (S3 has no lock to atomically exclude a
+            // Two-pass delete (S3 has no lock to atomically exclude a
             // push): the first sweep only writes a tombstone. From
             // that moment `has_packs` reports the pack absent, so a
             // push that counted it present uploads its objects again

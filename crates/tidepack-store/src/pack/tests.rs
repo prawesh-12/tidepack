@@ -92,6 +92,30 @@ fn seal_moves_file_and_names_it_by_hash() {
     assert_eq!(fs::read_dir(dirs.tmp()).unwrap().count(), 0, "abandon");
 }
 
+/// A seal failure after the writer handle is surrendered (here the
+/// packs folder is replaced by a file, so sealing fails before the
+/// rename) must still unlink the temp file on drop, not strand it
+/// until the next gc orphan sweep.
+#[test]
+fn seal_failure_unlinks_tmp_on_drop() {
+    let (_temp, dirs) = store();
+    let crypto = crypto();
+    let mut writer = PackWriter::create(&dirs, false, crypto.clone()).unwrap();
+    let plain = b"chunk number 0";
+    let id = id_of(&crypto, plain);
+    let stored = seal_plain(&crypto, id, ObjectKind::Chunk, plain).unwrap();
+    writer.append(id, ObjectKind::Chunk, &stored).unwrap();
+    assert_eq!(fs::read_dir(dirs.tmp()).unwrap().count(), 1, "temp exists");
+    fs::remove_dir_all(dirs.packs()).unwrap();
+    fs::write(dirs.packs(), b"not a directory").unwrap();
+    assert!(writer.seal().is_err());
+    assert_eq!(
+        fs::read_dir(dirs.tmp()).unwrap().count(),
+        0,
+        "temp unlinked on drop after failed seal"
+    );
+}
+
 /// Replace a pack's footer with `plain` (sealed properly), keeping entries.
 fn with_footer(pack: &[u8], header: [u8; 8], footer_offset: u64, plain: &[u8]) -> Vec<u8> {
     let crypto = crypto();

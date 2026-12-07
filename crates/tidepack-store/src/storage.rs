@@ -763,7 +763,7 @@ impl StorageSide {
         Ok(out)
     }
 
-    /// Delete marked packs whose grace has passed and which no older
+    /// Delete marked packs whose grace has passed and which no
     /// active upload lease protects. Index rows go first in one
     /// transaction, pack files after it commits. Returns (deleted,
     /// kept-with-reason).
@@ -778,13 +778,13 @@ impl StorageSide {
         let mut kept: Vec<(PackId, String)> = Vec::new();
         {
             let conn = self.db.conn();
-            let mut lease_created: Vec<i64> = Vec::new();
+            let mut active_leases: Vec<i64> = Vec::new();
             {
                 let mut stmt =
                     conn.prepare_cached("SELECT created_ms FROM leases WHERE expires_ms > ?1")?;
                 let rows = stmt.query_map([now_ms as i64], |row| row.get::<_, i64>(0))?;
                 for row in rows {
-                    lease_created.push(row?);
+                    active_leases.push(row?);
                 }
             }
             for pack in packs {
@@ -819,7 +819,7 @@ impl StorageSide {
                 // right now may be about to reference this pack, and
                 // the lease table check under the store lock is what
                 // makes that exclusion atomic with the sweep.
-                if !lease_created.is_empty() {
+                if !active_leases.is_empty() {
                     kept.push((*pack, "lease".to_owned()));
                     continue;
                 }
