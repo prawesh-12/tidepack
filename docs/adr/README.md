@@ -5,7 +5,6 @@ An ADR (architecture decision record) is a short page that records one design de
 ## Rules
 - One decision per ADR. Copy [`0000-template.md`](0000-template.md) and take the next number.
 - An accepted ADR isn't edited except to fix typos or add a "Superseded by" line. To change a decision, write a new ADR that supersedes it.
-- **Until the first public release**, an ADR may be revised in place, with a "Revised" line saying what the earlier draft chose and why it changed. Nobody outside has built on the earlier drafts yet. This exception ends at the first release.
 - Link sources inline, next to the sentence that uses them.
 - A pull request that makes a new architectural choice (a format, a protocol, a dependency that shapes the design, a safety rule) includes its ADR.
 

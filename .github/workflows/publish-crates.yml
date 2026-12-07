@@ -100,7 +100,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: "${{ steps.auth.outputs.token }}"
         run: |
           set -euo pipefail
-          for crate in tidepack-core tidepack-chunk tidepack-store tidepack-scan tidepack-engine tidepack-restore tidepack-agents tidepack-transport tidepack-cli; do
+          for crate in tidepack-core tidepack-chunk tidepack-store tidepack-scan tidepack-agents tidepack-engine tidepack-restore tidepack-transport tidepack-cli; do
             echo "publishing $crate"
-            cargo publish -p "$crate"
+            cargo publish --locked -p "$crate"
           done
