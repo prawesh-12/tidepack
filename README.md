@@ -64,7 +64,7 @@ What it doesn't do:
 There are no release binaries yet, so build it from source. You need Rust 1.100 (the exact toolchain is pinned in `rust-toolchain.toml`, so `rustup` picks it up by itself).
 
 ```sh
-git clone https://github.com/tidepack/tidepack
+git clone https://github.com/prawesh-12/tidepack
 cd tidepack
 cargo install --locked --path crates/tidepack-cli
 tidepack doctor          # checks this machine: filesystems, clones, permissions, ssh
