@@ -419,9 +419,12 @@ impl PackWriter {
     }
 
     fn remove_tmp(&mut self) {
-        if self.out.take().is_some() {
-            let _ = fs::remove_file(&self.tmp_path);
-        }
+        // Unconditional: seal() takes `out` before sync/rename, and a
+        // failure there must not strand the temp file either. After a
+        // successful rename the path no longer exists, so the remove
+        // is a no-op. Temp names are unique per writer.
+        self.out.take();
+        let _ = fs::remove_file(&self.tmp_path);
     }
 }
 
