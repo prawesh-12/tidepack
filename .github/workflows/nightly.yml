@@ -1,11 +1,6 @@
 name: Nightly benchmarks
 
-# Runs the workload table on the rust workload only, commits the results
-# to bench/results/ci/, and warns (never fails) when a number regresses
-# more than 1.5x versus the previous nightly: CI machines are noisy, so
-# humans decide what a warning means. Numbers from CI runners are for
-# trend-watching only; the published tables come from bench/run.sh on a
-# recorded machine.
+# Hosted runner timings vary. Regressions produce warnings for review.
 on:
   schedule:
     - cron: "23 4 * * *"
@@ -48,10 +43,7 @@ jobs:
         run: python3 bench/report.py
       - name: Compare with previous nightly (warn only)
         run: python3 bench/nightly-compare.py
-      # Results land by PR, not by direct push: main's branch
-      # protection requires green checks on the pushed commit, which
-      # a direct bot push can never satisfy. Dispatch CI on the branch
-      # and wait for that run before merging the results.
+      # Dispatch CI explicitly so the bot-created PR has the checks required by main.
       - name: Commit results to bench/results/ci
         env:
           GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"

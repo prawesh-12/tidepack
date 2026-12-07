@@ -135,9 +135,7 @@ proptest! {
     #[test]
     fn arb_tree_roundtrips(model in arb_tree(TreeGenConfig::default())) {
         let root = tempdir().unwrap();
-        if let Err(error) = materialize(&model, root.path()) {
-            panic!("materialize failed: {error}\nmodel: {model:#?}");
-        }
+        materialize(&model, root.path())?;
         let read = read_tree(root.path()).unwrap();
         prop_assert_eq!(read, model);
     }
@@ -150,9 +148,7 @@ proptest! {
         model in arb_tree(TreeGenConfig { case_sensitive: false, ..TreeGenConfig::default() })
     ) {
         let root = tempdir().unwrap();
-        if let Err(error) = materialize(&model, root.path()) {
-            panic!("materialize failed: {error}\nmodel: {model:#?}");
-        }
+        materialize(&model, root.path())?;
         let read = read_tree(root.path()).unwrap();
         prop_assert_eq!(read, model);
     }

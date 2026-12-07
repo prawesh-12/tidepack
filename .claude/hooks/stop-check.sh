@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Claude Code Stop hook: before Claude finishes a turn, the code must be formatted and lint-clean.
-# Exit 2 blocks the stop and shows stderr to Claude, so it fixes the problem first.
-# Docs: https://code.claude.com/docs/en/hooks (Stop event, exit code 2)
+# Claude Code treats exit 2 as a blocked Stop and displays stderr.
 set -u
 
 input=$(cat)
@@ -21,7 +19,6 @@ if links=$(grep -rEn --include='*.md' --exclude-dir=extras --exclude-dir=target 
   exit 2
 fi
 
-# Before the workspace is scaffolded there's no Cargo.toml yet, so there's nothing to check.
 [ -f Cargo.toml ] || exit 0
 command -v cargo >/dev/null 2>&1 || exit 0
 

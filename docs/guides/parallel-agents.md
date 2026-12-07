@@ -23,7 +23,7 @@ On btrfs, XFS (formatted with `reflink=1`) and bcachefs, unchanged files are clo
 
 A fork is never made of hard links: an edit in one copy never changes the other.
 
-Fork merges nothing back. To bring changes across, use git in both folders as usual. For heavier local branching of whole folders, see [graft](https://github.com/projekt11th/graft).
+To bring changes from a fork back to the original workspace, use Git in both folders.
 
 ## Checking your machine
 

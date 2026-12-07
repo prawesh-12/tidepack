@@ -1,18 +1,9 @@
 name: Publish crates
 
-# On a release tag: first run the backwards-compatibility check
-# against the previous release binary (skipped with a notice when
-# there is no previous release), then publish every crate to
-# crates.io in dependency order using trusted publishing — a
-# short-lived OIDC token, no long-lived crates.io token anywhere.
-# The publish job runs in the protected `release` environment, which
-# requires a maintainer's manual approval (a GitHub settings action,
-# not something this file can create).
-
 on:
   push:
     tags:
-      - "v*.*.*"
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
 
 permissions: {}
@@ -83,6 +74,8 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: compat
+    # The maintainer publishes v0.1.0 manually to establish crate ownership on crates.io.
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && github.ref_name != 'v0.1.0'
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -93,7 +86,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Preflight every publishable crate
-        run: cargo package --locked --workspace --exclude tidepack-testkit --exclude tidepack-e2e
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "tidepack-cli").version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match the CLI version $version" >&2
+            exit 1
+          fi
+          cargo package --locked --workspace --exclude tidepack-testkit --exclude tidepack-e2e
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish in dependency order

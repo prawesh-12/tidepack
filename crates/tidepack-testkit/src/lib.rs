@@ -10,6 +10,7 @@ pub mod testenv;
 pub mod tree;
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 pub use mutate::mutate;
 pub use strategy::{TreeGenConfig, arb_tree};
@@ -42,9 +43,27 @@ impl TreeModel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum NodeModel {
     File { bytes: Vec<u8>, perm: u32 },
     Symlink { target: Vec<u8> },
     Dir { perm: u32, children: TreeModel },
+}
+
+impl fmt::Debug for NodeModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { bytes, perm } => f
+                .debug_struct("File")
+                .field("byte_len", &bytes.len())
+                .field("perm", perm)
+                .finish(),
+            Self::Symlink { target } => f.debug_struct("Symlink").field("target", target).finish(),
+            Self::Dir { perm, children } => f
+                .debug_struct("Dir")
+                .field("perm", perm)
+                .field("children", children)
+                .finish(),
+        }
+    }
 }
