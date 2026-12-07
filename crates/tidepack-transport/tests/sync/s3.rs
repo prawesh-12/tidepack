@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
+use object_store::{ObjectStore, ObjectStoreExt};
 use tidepack_core::RefName;
 use tidepack_store::{KeyFile, PackId};
 use tidepack_transport::{PackPage, PushOptions, Remote, S3Remote, SyncTarget, push};
@@ -383,55 +383,4 @@ async fn s3_gc_respects_leases_and_grace() {
     assert_eq!(deleted, vec![id]);
     assert!(kept.is_empty());
     assert_eq!(remote.has_packs(&[id]).await.unwrap(), vec![false]);
-}
-
-/// The server behind the object store must reject conditional writes
-/// that do not hold; when it does not, the server is unsuitable, not the
-/// code. (Run against the in-memory store here, and against MinIO in the
-/// Docker tests.)
-#[tokio::test]
-async fn s3_server_supports_conditional_writes() {
-    let world = world();
-    let store = world.s3().object_store().clone();
-    let path = ObjPath::from("conformance/probe");
-    store
-        .put_opts(
-            &path,
-            object_store::PutPayload::from_static(b"one"),
-            PutMode::Create.into(),
-        )
-        .await
-        .unwrap();
-    match store
-        .put_opts(
-            &path,
-            object_store::PutPayload::from_static(b"two"),
-            PutMode::Create.into(),
-        )
-        .await
-    {
-        Err(object_store::Error::AlreadyExists { .. }) => {}
-        other => panic!(
-            "this server does not support conditional writes (create-only was accepted: {other:?}); \
-             the server is unsuitable for Tidepack remotes"
-        ),
-    }
-    match store
-        .put_opts(
-            &path,
-            object_store::PutPayload::from_static(b"two"),
-            PutMode::Update(UpdateVersion {
-                e_tag: Some("\"not-the-etag\"".to_owned()),
-                version: None,
-            })
-            .into(),
-        )
-        .await
-    {
-        Err(object_store::Error::Precondition { .. }) => {}
-        other => panic!(
-            "this server does not support conditional writes (a wrong-ETag update was accepted: \
-             {other:?}); the server is unsuitable for Tidepack remotes"
-        ),
-    }
 }

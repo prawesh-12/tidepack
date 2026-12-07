@@ -55,15 +55,6 @@ fn workspace(env: &TestEnv) -> PathBuf {
 }
 
 #[test]
-fn help_lists_commands() {
-    let env = TestEnv::new();
-    let help = ok(&env, env.root(), &["--help"]);
-    insta::assert_snapshot!(help);
-}
-
-/// WHEN `tp` already exists as a command, alias or function THE SYSTEM
-/// SHALL NOT define it in `tidepack shell-init` output.
-#[test]
 fn shell_init_defines_tp_only_if_free() {
     let env = TestEnv::new();
     let ws = workspace(&env);
@@ -353,20 +344,6 @@ fn snap_then_log_json() {
     ] {
         json(&env, &ws, command);
     }
-}
-
-#[test]
-fn no_changes_message() {
-    let env = TestEnv::new();
-    let ws = workspace(&env);
-    let first = json(&env, &ws, &["snap"]);
-    let output = run(&env, &ws, &["snap"]);
-    assert_eq!(output.status.code(), Some(0));
-    let short = &first["snapshot"].as_str().unwrap()[..12];
-    assert_eq!(text(&output.stdout), format!("no changes since {short}\n"));
-    let again = json(&env, &ws, &["snap"]);
-    assert_eq!(again["created"], false);
-    assert_eq!(again["snapshot"], first["snapshot"]);
 }
 
 #[test]

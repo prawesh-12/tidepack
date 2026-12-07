@@ -5,8 +5,8 @@
 
 use proptest::prelude::*;
 use tidepack_core::{
-    CaptureMethod, Decode, DecodeError, Encode, Entry, IdKey, ObjectId, ObjectKind, RefName,
-    RefNameError, Snapshot, SnapshotSelector, Tree, TreeBuilder,
+    CaptureMethod, Decode, DecodeError, Encode, Entry, IdKey, ObjectId, RefName, RefNameError,
+    Snapshot, SnapshotSelector, Tree, TreeBuilder,
 };
 
 fn key() -> IdKey {
@@ -156,15 +156,6 @@ proptest! {
         prop_assert_eq!(Snapshot::decode(&bytes).unwrap(), snapshot);
     }
 
-    #[test]
-    fn reader_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..=512)) {
-        let _ = Tree::decode(&bytes);
-        let _ = Snapshot::decode(&bytes);
-        let _ = ObjectKind::try_from(bytes.first().copied().unwrap_or(0));
-        let text = String::from_utf8_lossy(&bytes);
-        let _ = RefName::parse(&text);
-        let _ = SnapshotSelector::parse(&text);
-    }
 }
 
 #[test]

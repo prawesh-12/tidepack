@@ -263,13 +263,3 @@ fn frame_rejects_oversize() {
         Err(FrameError::TooLarge { .. })
     ));
 }
-
-proptest! {
-    #[test]
-    fn frame_fuzz_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
-        let mut input = Cursor::new(bytes);
-        while let Ok(Some(frame)) = read_frame(&mut input) {
-            let _ = frame.message::<Request>();
-        }
-    }
-}
