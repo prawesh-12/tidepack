@@ -145,6 +145,16 @@ fn lease_key(prefix: &str, id: &str) -> String {
     join_key(prefix, &format!("leases/{}.json", id))
 }
 
+/// A gc tombstone for one pack: written by the sweep's first pass,
+/// removed with the pack by a later one. A push that finds a tombstone
+/// for a pack treats the pack as absent (see `has_packs`), so the
+/// listing-to-delete window cannot be turned into a dangling
+/// reference: any push that might have counted the pack present
+/// re-checks tombstones before committing.
+fn tombstone_key(prefix: &str, pack: &PackId) -> String {
+    join_key(prefix, &format!("gc/tombstones/{pack}.json"))
+}
+
 fn parse_config(bytes: &[u8]) -> Result<(RepoId, Vec<u8>)> {
     let bad = || SyncError::corrupt("the bucket's config object is bad");
     if bytes.len() < 4 + 1 + 16 || &bytes[..4] != CONFIG_MAGIC || bytes[4] != CONFIG_VERSION {
@@ -367,6 +377,7 @@ impl S3Remote {
     /// creation time.
     async fn active_lease_starts(&self, probe_now: u64) -> Result<Vec<u64>> {
         let mut starts = Vec::new();
+        let mut expired: Vec<String> = Vec::new();
         for meta in self.list_prefix("leases/").await? {
             let name = meta.location.filename().unwrap_or_default();
             if !name.ends_with(".json") || name.starts_with(".probe-") {
@@ -388,7 +399,16 @@ impl S3Remote {
             };
             if created.saturating_add(ttl_ms) > probe_now {
                 starts.push(created);
+            } else if let Some(id) = name.strip_suffix(".json") {
+                // Expired leases of crashed pushes are otherwise never
+                // cleaned up, and every sweep re-reads every lease
+                // object. Delete best-effort; a failure only leaves
+                // the object for the next sweep.
+                expired.push(id.to_owned());
             }
+        }
+        for id in expired {
+            let _ = self.delete_object(&lease_key(&self.prefix, &id)).await;
         }
         Ok(starts)
     }
@@ -627,11 +647,18 @@ impl Remote for S3Remote {
         }
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            out.push(
-                self.head_object(&idx_key(&self.prefix, id))
+            // A tombstoned pack counts as absent even though its index
+            // still exists: gc has decided to delete it, and a push
+            // must upload its objects again rather than reference it.
+            let present = self
+                .head_object(&idx_key(&self.prefix, id))
+                .await?
+                .is_some()
+                && self
+                    .head_object(&tombstone_key(&self.prefix, id))
                     .await?
-                    .is_some(),
-            );
+                    .is_none();
+            out.push(present);
         }
         Ok(out)
     }
@@ -1121,21 +1148,51 @@ impl Remote for S3Remote {
                 continue;
             }
             // S3 has no lock to make this atomic: re-list leases
-            // immediately before deleting, so a push that acquired a
+            // immediately before tombstoning, so a push that acquired a
             // lease after the sweep began (and may have skipped
-            // uploading this pack as present) still blocks the
-            // delete. The remaining window is this listing-to-delete
-            // gap, narrowed to milliseconds; the grace period is the
-            // backstop when a lease is still not visible.
+            // uploading this pack as present) still blocks the sweep.
+            // The tombstone phase below covers pushes that started
+            // after this listing; the grace period covers a lease that
+            // is still not visible.
             lease_starts = self.active_lease_starts(probe_now).await?;
             if !lease_starts.is_empty() {
                 kept.push((*pack, "lease".to_owned()));
                 continue;
             }
+            // Two-phase delete (S3 has no lock to atomically exclude a
+            // push): the first sweep only writes a tombstone. From
+            // that moment `has_packs` reports the pack absent, so a
+            // push that counted it present uploads its objects again
+            // instead of committing a reference to a dying pack. A
+            // later sweep deletes only once the tombstone has stood
+            // for the grace period, with leases rechecked above.
+            let tomb_key = tombstone_key(&self.prefix, pack);
+            match self
+                .get_object_capped(&tomb_key, tidepack_store::storage::MAX_SMALL_BLOB as u64)
+                .await?
+            {
+                None => {
+                    let body = format!("{{\"at_ms\":{probe_now}}}");
+                    self.put_create(&tomb_key, body.as_bytes()).await?;
+                    kept.push((*pack, "tombstoned".to_owned()));
+                    continue;
+                }
+                Some((bytes, _)) => {
+                    let at_ms = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|value| value.get("at_ms").and_then(|v| v.as_u64()))
+                        .unwrap_or(0);
+                    if probe_now.saturating_sub(at_ms) < grace_ms {
+                        kept.push((*pack, "tombstoned".to_owned()));
+                        continue;
+                    }
+                }
+            }
             // Index first: a pack without its index already counts as
             // absent, so a crash here leaves only an orphan to clean.
             self.delete_object(&idx_key(&self.prefix, pack)).await?;
             self.delete_object(&pack_key(&self.prefix, pack)).await?;
+            self.delete_object(&tomb_key).await?;
             lock(&self.pack_cache).remove(pack);
             deleted.push(*pack);
         }

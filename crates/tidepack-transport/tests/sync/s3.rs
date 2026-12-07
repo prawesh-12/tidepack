@@ -379,6 +379,13 @@ async fn s3_gc_respects_leases_and_grace() {
     assert!(deleted.is_empty());
     assert_eq!(kept, vec![(id, "lease".to_owned())]);
     remote.release_lease(lease).await.unwrap();
+    // First sweep tombstones: the pack counts as absent for pushes,
+    // but nothing is deleted yet.
+    let (deleted, kept) = remote.gc_sweep(&[id], 0).await.unwrap();
+    assert!(deleted.is_empty());
+    assert_eq!(kept, vec![(id, "tombstoned".to_owned())]);
+    assert_eq!(remote.has_packs(&[id]).await.unwrap(), vec![false]);
+    // A later sweep, grace past the tombstone, deletes for real.
     let (deleted, kept) = remote.gc_sweep(&[id], 0).await.unwrap();
     assert_eq!(deleted, vec![id]);
     assert!(kept.is_empty());

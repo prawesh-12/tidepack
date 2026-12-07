@@ -271,7 +271,15 @@ pub async fn delete_remote_repo(
         return Ok(report);
     }
     report.marked = remote.gc_mark(&packs).await?;
-    let (deleted, kept) = remote.gc_sweep(&packs, grace_ms).await?;
+    let (mut deleted, mut kept) = remote.gc_sweep(&packs, grace_ms).await?;
+    // An S3 sweep tombstones on its first pass; give the second phase
+    // its chance in the same run when nothing else is holding packs
+    // back.
+    if !kept.is_empty() && kept.iter().all(|(_, why)| why == "tombstoned") {
+        let (more_deleted, still_kept) = remote.gc_sweep(&packs, grace_ms).await?;
+        deleted.extend(more_deleted);
+        kept = still_kept;
+    }
     report.bytes_freed = deleted
         .iter()
         .map(|pack| sizes.get(pack).map_or(0, |info| info.size))

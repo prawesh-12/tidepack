@@ -82,6 +82,20 @@ pub enum SyncError {
     /// The ref moved while this sync ran.
     #[error("ref {name} moved while syncing")]
     Conflict { name: String },
+    /// The upload lease was lost (renewal failing for over half its TTL)
+    /// before the push committed, so gc may no longer be held off.
+    /// Nothing was committed; running the push again is safe.
+    #[error(
+        "the upload lease was lost before the push committed; nothing was committed — run the push again"
+    )]
+    LeaseLost,
+    /// Packs the push counted on kept vanishing under it (a gc racing
+    /// past its lease discipline, or a hostile remote): after a bounded
+    /// number of re-plans the push gives up without committing.
+    #[error(
+        "the remote kept changing while pushing {name}; nothing was committed — run the push again"
+    )]
+    RemoteChangedDuringPush { name: String },
     /// The local head is not the one the caller scanned/decided on,
     /// so nothing was sent (the scan would not cover the new head).
     #[error("ref {name} moved since it was scanned; nothing was sent")]

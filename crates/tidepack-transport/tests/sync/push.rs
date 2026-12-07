@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tidepack_core::{Decode, Entry, ObjectId, ObjectKind, RefName, Tree};
 use tidepack_engine::Checkout;
@@ -494,4 +495,90 @@ async fn remote_index_refresh() {
             assert!(location.is_some());
         }
     }
+}
+
+/// WHEN lease renewal keeps failing past half the TTL THE SYSTEM SHALL
+/// abort the push uncommitted (the lease may already have expired
+/// for gc), instead of committing references on a dead lease.
+#[tokio::test]
+async fn lost_lease_aborts_push_without_committing() {
+    let world = super::world();
+    write(&world.ws, "big.bin", &random_bytes(3, 300_000));
+    let _head = snap(&world.a, &world.ws);
+    let remote = Recorder::refusing_renews(world.remote(), Duration::from_millis(400));
+    let options = PushOptions {
+        lease_ttl: Duration::from_millis(600),
+        lease_renew_after: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let err = push(
+        world.a.store(),
+        remote,
+        &target(&world.a, &main_ref()),
+        options,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SyncError::LeaseLost), "{err:?}");
+    // Nothing was committed: a fresh machine finds no ref to pull.
+    let b = world.machine("desk");
+    assert!(
+        pull(b.store(), world.remote().as_ref(), &target(&b, &main_ref()))
+            .await
+            .is_err()
+    );
+}
+
+/// WHEN a pack the push counted as present vanishes mid-push (a gc
+/// racing past an expired lease) THE SYSTEM SHALL re-plan, upload
+/// the missing objects, and only then commit.
+#[tokio::test]
+async fn push_recovers_when_counted_pack_vanishes_mid_push() {
+    let world = super::world();
+    write(&world.ws, "big.bin", &random_bytes(7, 400_000));
+    let _v1 = snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        world.remote(),
+        &target(&world.a, &main_ref()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let b = world.machine("desk");
+    pull(b.store(), world.remote().as_ref(), &target(&b, &main_ref()))
+        .await
+        .unwrap();
+    let target_pack = b
+        .store()
+        .remote_packs(REMOTE)
+        .unwrap()
+        .into_values()
+        .find(|info| !info.is_tree)
+        .expect("a data pack")
+        .id;
+    write(&world.ws, "small.txt", b"new");
+    let v2 = snap(&b, &world.ws);
+    let remote = Recorder::vanishing(world.remote(), target_pack);
+    push(
+        b.store(),
+        remote,
+        &target(&b, &main_ref()),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    // The committed head is complete: it pulls and restores whole.
+    let check = world.machine("check");
+    pull(
+        check.store(),
+        world.remote().as_ref(),
+        &target(&check, &main_ref()),
+    )
+    .await
+    .unwrap();
+    let folder = world.env.workspace("restored");
+    restore_into(&check, &folder, v2);
+    assert_eq!(fs::read(folder.join("big.bin")).unwrap().len(), 400_000);
+    assert_eq!(fs::read(folder.join("small.txt")).unwrap(), b"new");
 }

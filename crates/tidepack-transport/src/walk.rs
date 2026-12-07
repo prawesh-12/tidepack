@@ -129,6 +129,86 @@ pub fn missing_on_remote(store: &Store, remote_name: &str, roots: &[ObjectId]) -
     })
 }
 
+/// Like [`missing_on_remote`], but descends into every tree regardless
+/// of mirror presence and checks objects one by one. The closure rule
+/// (a present tree implies present children) is exactly what a gc
+/// deletion breaks: the tree pack can survive while a data pack under
+/// it is gone, so the pruned walk sees nothing missing. The deep walk
+/// is the verify-before-commit check for that case. It decodes every
+/// local tree, so callers use it only after a pack actually vanished.
+pub fn missing_deep(store: &Store, remote_name: &str, roots: &[ObjectId]) -> Result<Missing> {
+    let mut children: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut all_trees: Vec<ObjectId> = Vec::new();
+    let mut chunks = Vec::new();
+    let mut seen_chunks: HashSet<ObjectId> = HashSet::new();
+    let mut missing_roots = Vec::new();
+
+    let mut frontier: Vec<ObjectId> = roots
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let mut first_level = true;
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for id in &frontier {
+            all_trees.push(*id);
+            if first_level {
+                missing_roots.push(*id);
+            }
+            let tree = store.get_tree(id)?;
+            let mut dirs = Vec::new();
+            for entry in tree.entries() {
+                match entry {
+                    Entry::Dir { tree, .. } => {
+                        dirs.push(*tree);
+                        if seen.insert(*tree) {
+                            next.push(*tree);
+                        }
+                    }
+                    Entry::File { chunks: ids, .. } => {
+                        chunks.extend(ids.iter().copied().filter(|id| seen_chunks.insert(*id)));
+                    }
+                    Entry::Symlink { .. } => {}
+                }
+            }
+            children.insert(*id, dirs);
+        }
+        frontier = next;
+        first_level = false;
+    }
+
+    let present_trees = store.remote_lookup_many(remote_name, &all_trees)?;
+    let missing_trees: HashSet<ObjectId> = all_trees
+        .iter()
+        .zip(present_trees)
+        .filter_map(|(id, location)| location.is_none().then_some(*id))
+        .collect();
+    let present_chunks = store.remote_lookup_many(remote_name, &chunks)?;
+    let chunks = chunks
+        .into_iter()
+        .zip(present_chunks)
+        .filter_map(|(id, location)| location.is_none().then_some(id))
+        .collect();
+    // children_first walks `children` (every tree here) from the roots
+    // and emits those present in the map; restrict it to missing trees
+    // by pruning present ones from the map first.
+    let mut visit: HashMap<ObjectId, Vec<ObjectId>> = children
+        .into_iter()
+        .filter(|(id, _)| missing_trees.contains(id))
+        .collect();
+    for kids in visit.values_mut() {
+        kids.retain(|kid| missing_trees.contains(kid));
+    }
+    let trees_visited = visit.len();
+    Ok(Missing {
+        trees: children_first(&missing_roots, &visit),
+        chunks,
+        trees_visited,
+    })
+}
+
 /// Post-order over the missing trees: each tree after its missing
 /// children. Trees not in `children` are present and left out.
 fn children_first(

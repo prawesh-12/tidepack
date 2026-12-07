@@ -494,16 +494,19 @@ fn sweep_packs(
             }
         }
         // Rows are gone and committed; now the files may go. A crash
-        // here leaves orphan files the next run removes.
+        // here leaves orphan files the next run removes. An unlink
+        // failure likewise only leaks the file (the next run's orphan
+        // sweep retries it) — keeping too much data cannot cause data
+        // loss, so the sweep continues instead of aborting mid-batch.
         for pack in to_delete {
             let path = store.dirs().pack_path(&pack);
-            if let Ok(meta) = fs::metadata(&path) {
-                freed += meta.len();
-            }
+            let size = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
             match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Ok(()) => freed += size,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => freed += size,
+                Err(error) => {
+                    tracing::warn!(%error, pack = %pack, "could not unlink swept pack; the next gc removes it as an orphan");
+                }
             }
             if let Ok(dir) = fs::File::open(store.dirs().pack_dir(&pack)) {
                 let _ = dir.sync_all();

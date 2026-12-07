@@ -54,7 +54,9 @@ async fn remote_gc_client_driven() {
         )
         .await
         .unwrap();
-        let report = gc_remote(
+        // SSH/file sweeps delete on the second run; S3 tombstones
+        // first and deletes on the third. Keep running until packs go.
+        let mut report = gc_remote(
             world.a.store(),
             remote.as_ref(),
             &target(&world.a, &main_ref()),
@@ -64,6 +66,21 @@ async fn remote_gc_client_driven() {
         )
         .await
         .unwrap();
+        for _ in 0..3 {
+            if !report.deleted.is_empty() {
+                break;
+            }
+            report = gc_remote(
+                world.a.store(),
+                remote.as_ref(),
+                &target(&world.a, &main_ref()),
+                &keep_last_one(),
+                0,
+                false,
+            )
+            .await
+            .unwrap();
+        }
         assert!(!report.deleted.is_empty(), "{transport:?}: {report:?}");
         assert!(report.bytes_freed > 0, "{transport:?}");
 
@@ -126,9 +143,21 @@ async fn remote_gc_server_enforces_grace() {
             kept.iter().all(|(_, why)| why == "lease"),
             "{transport:?}: {kept:?}"
         );
-        // Lease released: the sweep proceeds.
+        // Lease released: the sweep proceeds. On S3 the first pass
+        // only tombstones (likes are kept with that reason); the
+        // second deletes.
         remote.release_lease(lease).await.unwrap();
-        let (deleted, _kept) = remote.gc_sweep(&packs, 0).await.unwrap();
-        assert_eq!(deleted.len(), packs.len(), "{transport:?}");
+        let (deleted, kept) = remote.gc_sweep(&packs, 0).await.unwrap();
+        if transport == Transport::S3 {
+            assert!(deleted.is_empty(), "{transport:?}: {deleted:?}");
+            assert!(
+                kept.iter().all(|(_, why)| why == "tombstoned"),
+                "{transport:?}: {kept:?}"
+            );
+            let (deleted, _kept) = remote.gc_sweep(&packs, 0).await.unwrap();
+            assert_eq!(deleted.len(), packs.len(), "{transport:?}");
+        } else {
+            assert_eq!(deleted.len(), packs.len(), "{transport:?}");
+        }
     }
 }

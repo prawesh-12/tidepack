@@ -5,7 +5,7 @@
 use std::fs;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -291,6 +291,15 @@ pub struct Recorder {
     /// Bytes of each `put_pack` that succeeded.
     pub landed: Mutex<Vec<Vec<u8>>>,
     race: Mutex<Option<CasRequest>>,
+    /// When set, every lease renewal is refused (heartbeat-loss tests).
+    refuse_renews: AtomicBool,
+    /// Artificial delay inside `put_pack` (heartbeat-loss tests).
+    put_delay: Duration,
+    /// A pack that vanishes from listings and `has_packs` after the
+    /// first successful `put_pack`: simulates a gc deleting a pack
+    /// the push has already counted on (verify-before-commit tests).
+    vanish_target: Mutex<Option<PackId>>,
+    vanish_armed: AtomicBool,
 }
 
 impl Recorder {
@@ -306,7 +315,36 @@ impl Recorder {
             fail_after,
             landed: Mutex::default(),
             race: Mutex::default(),
+            refuse_renews: AtomicBool::new(false),
+            put_delay: Duration::ZERO,
+            vanish_target: Mutex::default(),
+            vanish_armed: AtomicBool::new(false),
         })
+    }
+
+    /// Every renewal is refused and each `put_pack` is slowed: a push
+    /// whose heartbeat dies underneath it must abort uncommitted.
+    pub fn refusing_renews(inner: Arc<dyn Remote>, put_delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            log: Mutex::default(),
+            puts: AtomicUsize::new(0),
+            fail_after: None,
+            landed: Mutex::default(),
+            race: Mutex::default(),
+            refuse_renews: AtomicBool::new(true),
+            put_delay,
+            vanish_target: Mutex::default(),
+            vanish_armed: AtomicBool::new(false),
+        })
+    }
+
+    /// After the first successful `put_pack`, `target` disappears from
+    /// listings and `has_packs` results.
+    pub fn vanishing(inner: Arc<dyn Remote>, target: PackId) -> Arc<Self> {
+        let recorder = Self::failing(inner, None);
+        *recorder.vanish_target.lock().unwrap() = Some(target);
+        recorder
     }
 
     /// Apply `request` to the remote right before the next client CAS.
@@ -418,7 +456,13 @@ impl Remote for Recorder {
             },
             Vec::new(),
         );
-        let page = self.inner.list_packs(after).await?;
+        let mut page = self.inner.list_packs(after).await?;
+        if self.vanish_armed.load(Ordering::SeqCst) {
+            let target = *self.vanish_target.lock().unwrap();
+            if let Some(target) = target {
+                page.packs.retain(|info| info.id != target);
+            }
+        }
         // The reply rows must survive the wire shape: each row the
         // client would decode must say the same pack, size and kind.
         for info in &page.packs {
@@ -437,7 +481,16 @@ impl Remote for Recorder {
             },
             ids_body(ids),
         );
-        self.inner.has_packs(ids).await
+        let mut flags = self.inner.has_packs(ids).await?;
+        if self.vanish_armed.load(Ordering::SeqCst) {
+            let target = *self.vanish_target.lock().unwrap();
+            for (flag, id) in flags.iter_mut().zip(ids) {
+                if Some(*id) == target {
+                    *flag = false;
+                }
+            }
+        }
+        Ok(flags)
     }
 
     async fn put_pack(&self, pack_id: PackId, bytes: Vec<u8>) -> Result<()> {
@@ -454,8 +507,14 @@ impl Remote for Recorder {
                 message: "connection lost (injected)".to_owned(),
             });
         }
+        if !self.put_delay.is_zero() {
+            tokio::time::sleep(self.put_delay).await;
+        }
         self.inner.put_pack(pack_id, bytes.clone()).await?;
         self.landed.lock().unwrap().push(bytes);
+        if self.vanish_target.lock().unwrap().is_some() {
+            self.vanish_armed.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -536,6 +595,12 @@ impl Remote for Recorder {
             },
             Vec::new(),
         );
+        if self.refuse_renews.load(Ordering::SeqCst) {
+            return Err(SyncError::Remote {
+                code: tidepack_transport::proto::ErrorCode::Internal,
+                message: "renewal refused (injected)".to_owned(),
+            });
+        }
         self.inner.renew_lease(lease, ttl).await
     }
 
