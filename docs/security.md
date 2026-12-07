@@ -46,6 +46,22 @@ Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.o
 - The binary release workflow requests provenance attestations for platform archives and stages the CLI CycloneDX SBOM as a separate asset. The crates.io workflow requests short-lived publishing credentials. CI actions are pinned to commit SHAs ([ADR 0017](adr/0017-release-supply-chain.md)).
 - An outside security review happens before 1.0.
 
+## Verify the release manifest
+
+Download `dist-manifest.json` and `dist-manifest.json.sig` from the [v0.1.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0). Use the [ML-DSA-87 public key](release-signing-key.pem) from a trusted copy of this repository. With OpenSSL 3.5 or later, run the following command from the directory containing the three files.
+
+```sh
+openssl pkeyutl -verify -rawin -pubin -inkey release-signing-key.pem \
+  -sigfile dist-manifest.json.sig -in dist-manifest.json
+```
+
+After OpenSSL reports `Signature Verified Successfully`, check your downloaded archive against the hash in the signed manifest. For Linux x86_64, run the following commands.
+
+```sh
+archive=tidepack-cli-x86_64-unknown-linux-gnu.tar.xz
+jq -er --arg archive "$archive" '.artifacts[$archive].checksums.sha256 + "  " + $archive' dist-manifest.json | sha256sum -c -
+```
+
 ## Recover access on another machine
 
 Put the enrolled recovery key or passphrase on one line in a private file you own (mode 0600) outside the workspace. Use `tidepack --unlock-file FILE resume REPO --from URL --to DIR` on a fresh machine or `tidepack --unlock-file FILE log` in an existing checkout. Run `tidepack key show` on the replacement machine and enroll its public recipient with `tidepack --unlock-file FILE key add RECIPIENT`.

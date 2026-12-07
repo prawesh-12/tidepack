@@ -21,7 +21,7 @@ tidepack hooks install claude         # or: tidepack hooks install codex
 tidepack restore @-1                  # undo its last turn, shell edits included
 ```
 
-> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, ownership between machines, and garbage collection work and are tested (see [What works today](#what-works-today)). There are no release binaries yet, and the on-disk formats may still change before `v0.1.0`.
+> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, ownership between machines, and garbage collection work and are tested (see [What works today](#what-works-today)). [Tidepack v0.1.0](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0) is available for Linux and macOS.
 
 ## What Tidepack promises
 
@@ -57,36 +57,36 @@ What it doesn't do:
 | Hand-off and resume on another machine | `handoff`, `resume [--from] [--to] [--launch]` | Works over `ssh://`, `file://` and `s3://`; sessions placed and paths rewritten |
 | Automatic snapshots from agent hooks | `hooks install/uninstall/status`, `snap --hook` | Works for Claude Code and Codex; always exits 0, logs to `hook.log` |
 | Garbage collection and rekey | `gc`, `gc --remote`, `gc --all-remotes`, `rekey` | Works; retention keeps the newest 50 snapshots, one per hour for 48 hours and one per day for 30 days, packs wait out a 24 h grace period before deletion |
-| Release binaries, signed and reproducible | | Planned |
+| Release binaries | Linux x86_64 and arm64, macOS arm64 | Platform archives have SHA-256 checksums and GitHub build attestations. |
 
 ## Install
 
-There are no release binaries yet, so build it from source. You need Rust 1.100 (the exact toolchain is pinned in `rust-toolchain.toml`, so `rustup` picks it up by itself).
-
-```sh
-git clone https://github.com/prawesh-12/tidepack
-cd tidepack
-cargo install --locked --path crates/tidepack-cli
-tidepack doctor          # checks this machine: filesystems, clones, permissions, ssh
-```
-
-To push over SSH, install `tidepack` on the other machine too. Push starts `tidepack serve --stdio` there, much as git runs `git-receive-pack`.
-
-Release binaries (Linux x86_64/arm64, macOS arm64) ship with the first release tag; verify before you trust them. A downloaded binary is only as trustworthy as its provenance:
+Download the archive for your platform and its checksum from the [v0.1.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0). On Linux x86_64, verify the archive before extracting it.
 
 ```sh
 sha256sum -c tidepack-cli-x86_64-unknown-linux-gnu.tar.xz.sha256
 gh attestation verify tidepack-cli-x86_64-unknown-linux-gnu.tar.xz --repo prawesh-12/tidepack
+tar -xJf tidepack-cli-x86_64-unknown-linux-gnu.tar.xz
+install -Dm755 tidepack-cli-x86_64-unknown-linux-gnu/tidepack "$HOME/.local/bin/tidepack"
 ```
 
-The release workflow attests the platform archives, embeds a dependency list in each executable with cargo-auditable, and uploads a separate CycloneDX file for the CLI. You can also install with Cargo or Homebrew.
+Add `$HOME/.local/bin` to your `PATH` if needed. The release also includes a CycloneDX software bill of materials and a shell installer. Read the installer before running it.
+
+Install with Cargo using the published lockfile.
 
 ```sh
 cargo install tidepack-cli --locked
-brew install prawesh-12/tap/tidepack-cli    # Available after the first formula release
 ```
 
-There is also a `curl … | sh` shell installer on each release page. Read the script first (it is short, and this is a tool that guards your secrets), then run it.
+Or install from the Homebrew tap.
+
+```sh
+brew install prawesh-12/tap/tidepack-cli
+```
+
+To build from a checkout, run `cargo install --locked --path crates/tidepack-cli` at the repository root.
+
+Run `tidepack doctor` to check your installation. For an SSH handoff, install Tidepack on both machines so the remote can run `tidepack serve --stdio`.
 
 ## A short tour
 

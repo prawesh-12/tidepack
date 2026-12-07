@@ -2,10 +2,6 @@
 
 - **Status:** Proposed | Accepted | Superseded by NNNN (link the new ADR)
 - **Date:** YYYY-MM-DD
-<!-- When revising an accepted ADR in place (allowed only until the first
-public release, see README.md), add a line here:
-- **Revised:** YYYY-MM-DD, before the first public release: what the
-earlier draft chose, and what changed and why. -->
 
 ## Context
 What problem forces a decision? What constraints matter (correctness promises, performance, platforms)? Two or three short paragraphs.

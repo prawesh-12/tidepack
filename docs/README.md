@@ -13,6 +13,6 @@ Tidepack is a command-line tool that snapshots a coding agent's whole workspace 
 ## How these docs are kept
 - **Public and accurate.** Everything here describes Tidepack as built or as decided. Planning notes and task lists aren't kept in this repository.
 - **One fact, one place.** A format is specified once, in `formats/`. Other pages link to it rather than repeating it.
-- **Decisions are recorded, not rewritten.** A changed decision gets a new ADR that supersedes the old one; the old one stays, marked "Superseded by NNNN". Until the first public release, an ADR may instead be revised in place with a "Revised" line ([rules](adr/README.md#rules)).
+- **Changing an accepted decision.** Write a new ADR and mark the old one "Superseded by NNNN". See the [ADR rules](adr/README.md#rules).
 - **Diagrams are Mermaid** inside the Markdown, so they render on GitHub and change in the same pull request as the text.
 - **Plain language.** Short sentences; explain any term a newcomer wouldn't know.

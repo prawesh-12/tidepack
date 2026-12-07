@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: ["**"]
+    paths-ignore: ["README.md"]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -15,8 +16,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Check PR files
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      readme_only: ${{ steps.diff.outputs.readme_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        name: Compare the PR merge tree with its base
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- . ':(top,exclude)README.md'; then
+            echo 'readme_only=true' >> "$GITHUB_OUTPUT"
+          fi
+
   fmt-lint:
     name: Format, lint and licences
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.readme_only != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,16 +94,14 @@ jobs:
             exit 1
           fi
 
-  test:
-    name: Test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  test-linux:
+    name: Test (ubuntu-latest)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.readme_only != 'true' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-    steps:
+    steps: &test-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -95,6 +116,15 @@ jobs:
         run: cargo nextest run --workspace
       - name: crash tests (every crash point, a short kill loop)
         run: cargo nextest run -p tidepack-e2e --features failpoints
+
+  test-macos:
+    name: Test (macos-latest)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.readme_only != 'true' }}
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps: *test-steps
 
   slow:
     name: Slow tests (weekly)
