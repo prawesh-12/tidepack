@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,10 +46,12 @@ jobs:
         run: python3 bench/report.py
       - name: Compare with previous nightly (warn only)
         run: python3 bench/nightly-compare.py
-      # Push by URL with the token embedded: checkout's env-level git
-        # config (persist-credentials: false) outranks -c extraheader,
-        # which silently drops the credential and the push then fails
-        # asking for a username. GitHub masks the token in logs.
+      # Results land by PR, not by direct push: main's branch
+      # protection requires green checks on the pushed commit, which
+      # a direct bot push can never satisfy. The PR's checks do not
+      # trigger on their own (token-created PRs skip pull_request
+      # runs), so CI is dispatched explicitly on the branch, then
+      # the PR is merged by the same token.
       - name: Commit results to bench/results/ci
         env:
           GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
@@ -60,7 +63,12 @@ jobs:
           git add bench/results/ci
           if git diff --cached --quiet; then
             echo "no new nightly results to commit"
-          else
-            git commit -m "bench: nightly results $(date +%F)"
-            git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
+            exit 0
           fi
+          git commit -m "bench: nightly results $(date +%F)"
+          branch="bench/nightly-$(date +%F)-${GITHUB_RUN_ID}"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:"refs/heads/$branch"
+          gh pr create --title "bench: nightly results $(date +%F)" --body "Automated nightly benchmark results from the Nightly benchmarks workflow." --head "$branch" --base main
+          gh workflow run ci.yml --ref "$branch"
+          gh pr checks "$branch" --watch --fail-fast
+          gh pr merge "$branch" --squash --delete-branch
