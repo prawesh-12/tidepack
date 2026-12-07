@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-11-30
 - **Revised:** 2026-11-30, before the first public release, in the security hardening ([ADR 0016](0016-remotes-are-untrusted-storage.md)): added client-driven gc for remotes that hold no key, and `tidepack rekey`.
+- **Revised:** 2026-12-07, before the first public release: the local sweep now blocks on any active upload lease, not only leases older than the mark, because a push that started after the mark can still have seen the pack as present and skipped uploading its objects. The SSH and S3 sweeps already blocked on any lease.
 
 ## Context
 Old snapshots must be forgotten and unused data deleted, or stores grow forever. The danger: gc decides a pack is unused and deletes it just as a push from another machine, or a hook snapshot, is about to reference it.
