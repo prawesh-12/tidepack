@@ -3313,6 +3313,7 @@ name = "tidepack-scan"
 version = "0.1.0"
 dependencies = [
  "age",
+ "blake3",
  "globset",
  "ignore",
  "proptest",

@@ -274,7 +274,7 @@ pub fn scan_before_push(
         return Err(Hinted::blocked(
             message,
             format!(
-                "remove them and snap again, or allow with {}",
+                "remove them and snap again, or allow with {} (a path glob allows every secret at that path; a finding fingerprint from --json allows only that exact finding)",
                 allows.join(" ")
             ),
         ));
@@ -288,6 +288,7 @@ fn finding_json(finding: &Finding) -> serde_json::Value {
     entry["rule"] = json!(finding.rule);
     entry["preview"] = json!(finding.preview);
     entry["length"] = json!(finding.len);
+    entry["fingerprint"] = json!(finding.fingerprint);
     entry
 }
 

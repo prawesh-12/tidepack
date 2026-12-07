@@ -162,8 +162,9 @@ pub struct HandoffArgs {
     /// Message to record with the snapshot
     #[arg(short, long)]
     pub message: Option<String>,
-    /// Let a possible secret at this glob through the push (still reported)
-    #[arg(long = "allow-secret", value_name = "GLOB")]
+    /// Let a possible secret at this glob through the push (still reported);
+    /// also accepts a finding fingerprint from push --json block output
+    #[arg(long = "allow-secret", value_name = "GLOB_OR_FINGERPRINT")]
     pub allow_secret: Vec<String>,
 }
 
@@ -242,8 +243,9 @@ pub struct PushArgs {
     /// The ref to sync (default: this workspace's)
     #[arg(long = "ref", value_name = "REF")]
     pub ref_name: Option<String>,
-    /// Let a possible secret at this glob through this push (still reported)
-    #[arg(long = "allow-secret", value_name = "GLOB")]
+    /// Let a possible secret at this glob through this push (still reported);
+    /// also accepts a finding fingerprint from a blocked push's --json output
+    #[arg(long = "allow-secret", value_name = "GLOB_OR_FINGERPRINT")]
     pub allow_secret: Vec<String>,
 }
 
