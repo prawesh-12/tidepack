@@ -55,6 +55,9 @@ Each request and reply is one JSON object with a type field `t`. Unknown fields 
 | `gc_mark` | `pack_ids` | none | `ok { gc_marks: [[pack_id, marked_ms], …] }` |
 | `gc_sweep` | `pack_ids`, `grace_ms` | none | `ok { gc_deleted: [pack_id, …], gc_kept: [[pack_id, reason], …] }` |
 | `gc_delete_repo` | none | none | `ok` |
+| `cleanup_ready` | none | none | `ok` when guarded cleanup is available |
+| `gc_sweep_checked` | `pack_ids`, `grace_ms`, `refs` | none | same as `gc_sweep` |
+| `gc_delete_checked` | `packs`, `grace_ms`, `refs` | none | `ok { gc_kept: [...] }`. An empty list acknowledges removal of the entire observed repository |
 | `bye` | none | none | (the connection closes) |
 
 A ref in a reply is `{hidden, version, fence, owner, lease_expires_ms, sealed}`, with `sealed` in base64. Integers are little-endian. Every call other than `hello` needs a `hello` first. A remote answers `hello` with `hello_ok` even when the client's protocol differs, so the client can name the remote's version; every later call is then refused with `protocol_mismatch`.
@@ -72,6 +75,47 @@ Any request can get `err { code, message }`:
 | `protocol` | A frame or message the remote can't read, a request id that doesn't increase, a call before `hello`, a bad id; the remote closes the connection after this |
 | `read_only` | A write (`init_repo`, `put_key_file`, `put_pack`, `cas_ref`, a lease, `gc_mark`, `gc_sweep`, `gc_delete_repo`) to a remote served with `--read-only` |
 | `internal` | Anything else |
+
+### Coordinated cleanup
+
+Protocol 1 hello stays byte-compatible. A client probes with the read-only
+`cleanup_ready` on the cleanup connection before marking. An older server
+rejects the unknown request and closes the connection. The client reports
+that the serving binary needs an upgrade. It never falls back to an
+unconditional sweep or delete. Inspection and ordinary sync use the original
+messages.
+
+The checked requests carry lowercase hex BLAKE3 digests. For `refs`, sort the
+complete observed ref set by raw hidden name, then hash each 32-byte hidden
+name followed by its unsigned 64-bit big-endian version and the 32-byte BLAKE3
+digest of its sealed record. The sealed record distinguishes refs recreated at
+the same version. For `packs`, hash the
+sorted concatenation of the complete list of 32-byte pack IDs. The empty set
+hashes the empty byte string. The server compares the view under the same
+store lock as the destructive operation. A ref mismatch keeps the candidates
+or returns a retryable conflict. All teardown predicates apply to the whole
+repository, even if its pack set is empty. A busy repository, a changed
+inventory, or an unrecognized file can prevent deletion. A blocked reply may
+identify a single blocking pack. Checked teardown ends the open repository
+session. Retry starts with a fresh hello.
+
+For checked and legacy requests, the serving store takes its own mark and
+sweep timestamps and enforces at least 3,600,000 ms of grace for every pack.
+A shorter requested duration uses that floor. A longer duration is honored
+for both the preview and the deletion.
+
+An older client lists refs before its final ordinary sweep. An upgraded server
+remembers that listing and validates it at sweep time. For the old teardown
+sequence, the first pack page captures the ref view. The subsequent sweep
+stages the requested set and grace without removing live packs. Only the
+explicit delete commits, after checking the complete set, refs, leases and
+grace again. Disconnect discards the staged request.
+
+A connection must release outstanding upload leases before another hello.
+While a connection holds upload leases, its ref CAS must find them live under
+the same lock as publication. A delayed writer whose lease expired must restart
+its push. A standalone ownership claim preserves the snapshot and compares its
+ref version. The server fences that claim against repository retirement.
 
 ### Limits
 
@@ -203,7 +247,7 @@ An object is on a remote only if a listed pack holds it.
 
 ### Everything fetched
 
-Every object fetched is opened (AEAD) and checked against its keyed id before it is stored. A pull stores everything in one write transaction, so an object that fails a check leaves nothing behind.
+Every object fetched is opened (AEAD) and checked against its keyed id before it is stored. Pull writes verified objects in batches. If a later batch fails, earlier verified objects can be reused on retry. Snapshot rows and ref updates commit together after verification.
 
 ## Push
 
@@ -214,15 +258,16 @@ refresh the index; read the remote ref R, with the checks above
 R = the local head: up to date
 R's fence above the fence this machine holds: fenced (below)
 R not an ancestor of the local head (by first parents, at most 100,000): stop, "pull first"
-new snapshots = local head back to R, or to a snapshot the remote holds already
+retained history = local head back to R; send snapshots missing in eligible packs
 trees-first walk from their root and session trees, against the client's index:
-    a tree the remote has is not descended into; missing trees and chunks are collected
+    skip equal subtrees of the live remote head while its packs remain eligible; otherwise enumerate descendants
 data packs: per local pack holding missing chunks,
-    whole as it is if the missing entries are at least half its entry bytes and the remote lacks it,
+    whole if at least half its bytes are missing, encodings are current, and all extra entries are already on the target,
     otherwise the missing entries' stored bytes copied into new packs (never decrypted)
     up to 4 uploads at once; on a failure no new one starts, and those in flight finish first
 tree packs: missing trees, each after its missing children, then the new snapshots oldest first,
     copied into new packs and sent one at a time, each after the one before landed
+confirm the packs used and the uploaded packs are still eligible; retry boundedly on changes
 cas_ref(expect R's version, the held fence, a new sealed record: version + 1, same fence and owner;
         renew with the record's lease_ms when this machine owns R)
     ok: record it in remote_refs   conflict: stop, "someone pushed meanwhile"   fenced: below
@@ -236,7 +281,7 @@ cas_ref(expect R's version, the held fence, a new sealed record: version + 1, sa
 
 The command reports both names and exits 3. Nothing is merged.
 
-**Closure.** Data lands before trees, and a tree pack is sent only after every pack before it landed, a remote never holds a tree whose children it lacks. That is what lets the walk skip everything under a tree the remote has. Local tree packs are never sent whole: one can hold a tree whose child sits in an older pack the remote lacks.
+**Closure.** Data lands before trees, and a tree pack is sent only after every pack before it landed, a remote never holds a tree whose children it lacks. An indexed tree from an abandoned push can survive collection of its descendants. Only a subtree of a live ref establishes closure. Local tree packs are never sent whole: one can hold a tree whose child sits in an older pack the remote lacks.
 
 **Resuming.** Run push again. The index refresh finds every pack that landed, and the walk skips what they hold. Packs a failed push left stay on the remote; no ref reaches them, so a gc of the remote may remove them once the upload lease has ended.
 
@@ -253,7 +298,7 @@ for each fetched snapshot, newest first, its closure: trees the local store lack
     instead of failing the pull (the head itself incomplete is still an error)
 fetching: ranges grouped by pack and sorted by offset, at most 1,024 ranges and 32 MiB per request;
     one range over a pack when at least half of it is needed
-one write transaction: every object (each checked first), the snapshot rows, then the ref:
+commit checked objects in batches; in a final transaction publish snapshot rows and the ref:
     no local ref: create it at R
     the local head is R's ancestor, or is the remote head this machine last saw: move it to R
     otherwise: keep the local head under the side ref <ref>@<machine>-<n> (or under this machine's
@@ -288,3 +333,5 @@ The active side ref is kept in the `meta` row `active_side_ref:<ref>`, so repeat
 ## Index catch-up
 
 When a store is opened with the key, before anything reads its index, every pack with `indexed = 0` (received while serving) is indexed: its footer is opened, an `objects` row is written for each entry and a `snapshots` row for each snapshot (read and checked against its id), then `indexed = 1`. One transaction per 64 packs, under the store lock. A pack whose footer doesn't open stays unindexed and `verify` reports it. Ref rows are always hidden name, numbers and sealed record, so a ref moved by a remote session reads correctly afterwards.
+
+A complete ref listing must include names this machine previously authenticated for the same remote and repository. Omission is a rollback error, including after manual deletion of a served ref. The protocol has no authenticated ref-deletion record. Whole-repository retirement checks its own repository identity and inventory.

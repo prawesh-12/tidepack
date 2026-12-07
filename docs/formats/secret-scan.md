@@ -9,7 +9,7 @@ One pass with a regex set, then each matching rule reports its matches. Rules ar
 | Id | Pattern |
 |---|---|
 | `private-key` | `-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----` |
-| `age-secret-key` | `AGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7]{58}` |
+| `age-secret-key` | `AGE-SECRET-KEY-(?:PQ-)?1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}` |
 | `aws-access-key-id` | `\b(?:AKIA\|ASIA)[0-9A-Z]{16}\b` |
 | `github-token` | `\b(?:ghp\|gho\|ghu\|ghs\|ghr)_[A-Za-z0-9]{36,}\b` |
 | `github-fine-grained-pat` | `\bgithub_pat_[A-Za-z0-9_]{60,}\b` |

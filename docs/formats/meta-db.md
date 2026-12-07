@@ -154,7 +154,7 @@ Notes:
 - `packs.indexed` is 1 for packs this store wrote, 0 for packs received while serving as a remote. Opening the store with the key indexes the latter first ([index catch-up](wire-protocol.md#index-catch-up)).
 - `refs.owner`, `refs.fence` and `refs.lease_expires_ms` are the ownership numbers ([ownership](wire-protocol.md#ownership)). `owner` and `fence` are also inside the sealed record. `lease_expires_ms` is set by the clock of the machine that writes the row; only `serve` decides by it.
 - `remote_refs.fence` is the fence this machine **holds** for that ref on that remote (set when it claims the ref, 0 if it never did), not the ref's own fence.
-- `remote_packs` and `remote_index` are this machine's index of each remote, built from footers only it can open; `remote_index` keeps one location per object. `remote_refs` is the newest ref state seen on each remote and never moves to a lower version ([sync protocol](wire-protocol.md)).
+- `remote_packs` and `remote_index` are this machine's index of each remote, built from footers only it can open; `remote_index` keeps one location per object. `remote_refs` records successful sync and claim state and never moves to a lower version ([sync protocol](wire-protocol.md)).
 
 ### `meta` rows
 
@@ -162,9 +162,10 @@ Notes:
 |---|---|
 | `schema_version` | integer, `1` |
 | `repo_id` | 16 bytes |
-| `sealed_config` | record type 2 (see [encryption](encryption.md)): JSON `{"v":1,"workspace_name":…,"chunk":{"algorithm":"phte-v1","small_file_max":…,"min_len":…,"max_len":…,"lambda_log2":…,"window":…}}`, associated-data context `config` |
+| `sealed_config` | record type 2 (see [encryption](encryption.md)): JSON `{"v":2,"workspace_name":…,"chunk":{"algorithm":"phte-v1","small_file_max":…,"min_len":…,"max_len":…,"lambda_log2":…,"window":…}}`, associated-data context `config`. The version must match the authenticated key file (1 for legacy IDs or 2 for typed IDs). |
 | `created_at_ms` | integer, Unix milliseconds |
 | `created_by_version` | text, for example `tidepack 0.1.0` |
+| `observed_ref:<URL byte count>:<canonical URL>:<ref>` | JSON bytes containing the version, snapshot ID and fence from an authenticated listing. This records no ownership or successful transfer. |
 | `remote_gc_ms:<remote>` | integer, time of the last successful gc of that remote |
 | `active_side_ref:<ref>` | text, the side ref this machine's snapshots of `<ref>` go to while another machine owns it ([ownership](wire-protocol.md#ownership)); removed when this machine claims `<ref>` |
 
@@ -179,3 +180,7 @@ The chunk parameters are read back from the store on every open, so a newer Tide
 Any process that writes (snapshots, restore's safety snapshot, gc, `serve` while receiving) holds an exclusive advisory lock on `store.lock`, and writes its pid into the file. A second writer retries every 100 ms for up to 30 s, then fails naming the holder's pid. Readers don't take the lock; WAL lets them read while a writer works.
 
 The lock exists on top of SQLite's own locking because the writer creates pack files before its SQLite transaction: with one writer per store, gc can tell a crashed writer's orphan pack from a live writer's freshly sealed one.
+
+A storage-side sweep records `gc_unlink:<pack-id>` in `meta` while the pack index is removed and the pack file still needs to be unlinked. A writable server can finish that work after a crash.
+
+Public remote listings separately record authenticated version, fence and snapshot under `observed_ref:<URL byte length>:<canonical URL>:<ref>` in `meta`. Inspection during a GC preview reads these observations. Rebuild retains them, the remote-GC timestamps and authenticated active side refs. Rebuild assembles and syncs a complete replacement before moving the live index. Interrupted installation can resume from its ready file. An unreadable pack caused by an I/O or resource error stops rebuilding. A known corrupt pack stays quarantined, shows up in verify and survives GC for recovery.

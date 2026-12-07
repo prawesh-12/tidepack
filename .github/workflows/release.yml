@@ -241,26 +241,19 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
-      - id: cargo-cyclonedx
+      - name: Stage the CLI software bill of materials
         shell: bash
         run: |
-            # Generate SBOM (.cdx.xml) files.
-            cargo cyclonedx -v
-
-            # Move all SBOM (.cdx.xml) files under target/distrib/ since
-            # we expect all artifacts to be in that folder.
-            find . -name '*.cdx.xml' -exec mv '{}' target/distrib/ ';'
-
-            echo "paths<<EOF" >> "$GITHUB_OUTPUT"
-            find . -name '*.cdx.xml' | tee -a "$GITHUB_OUTPUT"
-            echo "EOF" >> "$GITHUB_OUTPUT"
+          cargo cyclonedx --format xml --target all
+          test -s crates/tidepack-cli/tidepack-cli.cdx.xml
+          mv crates/tidepack-cli/tidepack-cli.cdx.xml target/distrib/
       - name: "Upload artifacts"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: artifacts-build-global
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
-            ${{ steps.cargo-cyclonedx.output.paths }}
+            target/distrib/tidepack-cli.cdx.xml
             ${{ env.BUILD_MANIFEST_NAME }}
   # Determines if we should publish/announce
   host:
@@ -302,6 +295,7 @@ jobs:
         run: |
           args=()
           [ -n "$TAG_FLAG" ] && args+=("$TAG_FLAG")
+          test -s target/distrib/tidepack-cli.cdx.xml
           dist host "${args[@]}" --steps=upload --steps=release --output-format=json > dist-manifest.json
           echo "artifacts uploaded and released successfully"
           cat dist-manifest.json
@@ -321,6 +315,7 @@ jobs:
           merge-multiple: true
       - name: Cleanup
         run: |
+          test -s artifacts/tidepack-cli.cdx.xml
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
       - name: Create GitHub Release
@@ -353,7 +348,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: true
-          repository: "tidepack/homebrew-tap"
+          repository: "prawesh-12/homebrew-tap"
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       # So we have access to the formula
       - name: Fetch homebrew formulae

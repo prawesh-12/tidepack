@@ -53,6 +53,8 @@ cd /home/bob/shop-api && claude --resume 3b5f…
 
 After a handoff, snapshots on the machine you left go to a side ref such as `main@laptop-1` (you'll be told once). Nothing is lost and nothing is merged: when you resume back, `main` takes the other machine's line and your side ref keeps yours, ready to diff.
 
+When resume replaces a registered checkout with unsaved changes, it first records those changes on a side ref of the checkout’s previous ref. The command prints the saved name and includes it in the JSON field `saved_ref`. A clean checkout needs no recovery ref. After resume, the checkout follows the requested ref.
+
 If an agent session file changed in the last ten seconds, `handoff` warns that the agent may still be running; the snapshot holds complete lines only.
 
 ## When something goes wrong

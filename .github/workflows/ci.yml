@@ -29,6 +29,26 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check local Markdown links and Homebrew destination
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-markdown-it python3-yaml
+          /usr/bin/python3 .github/scripts/check-doc-links.py
+          /usr/bin/python3 - <<'PYTHON'
+          import tomllib
+          from pathlib import Path
+          import yaml
+
+          tap = tomllib.loads(Path("dist-workspace.toml").read_text())["dist"]["tap"]
+          release = yaml.safe_load(Path(".github/workflows/release.yml").read_text())
+          checkouts = [
+              action["with"].get("repository")
+              for action in release["jobs"]["publish-homebrew-formula"]["steps"]
+              if action.get("uses", "").startswith("actions/checkout@")
+          ]
+          if checkouts != [tap]:
+              raise SystemExit(f"Homebrew checkout {checkouts} must match dist tap {tap}")
+          PYTHON
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
@@ -45,7 +65,8 @@ jobs:
         run: zizmor .github/
       - name: release binary excludes test seams
         run: |
-          if cargo tree -p tidepack-cli -e features --edges normal | grep -qE 'feature "(testkit|failpoints)"'; then
+          cargo tree --locked -p tidepack-cli --edges normal,build --prefix none --format '{p} {f}' > "$RUNNER_TEMP/release-features"
+          if grep -Eq '^tidepack-testkit |[ ,](testkit|failpoints)(,| |$)' "$RUNNER_TEMP/release-features"; then
             echo "testkit/failpoints features leak into the release binary graph"
             exit 1
           fi
@@ -71,12 +92,12 @@ jobs:
         with:
           tool: cargo-nextest
       - name: cargo nextest
-        run: cargo nextest run --workspace --no-tests=pass
+        run: cargo nextest run --workspace
       - name: crash tests (every crash point, a short kill loop)
         run: cargo nextest run -p tidepack-e2e --features failpoints
 
   slow:
-    name: Slow tests (nightly)
+    name: Slow tests (weekly)
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:
@@ -93,19 +114,14 @@ jobs:
         with:
           tool: cargo-nextest
       - name: cargo nextest with slow tests
-        run: cargo nextest run --workspace
-        env:
-          TIDEPACK_SLOW_TESTS: "1"
+        run: .github/scripts/test-suite.sh slow
       - name: crash loop, 500 rounds
         run: cargo nextest run -p tidepack-e2e --features failpoints --no-capture
         env:
           TIDEPACK_SLOW_TESTS: "1"
 
   docker-e2e:
-    name: Docker e2e (nightly)
-    # The real-sshd and MinIO suites early-return without this env var,
-    # so a plain green run proves nothing about them; run them for
-    # real on the schedule (and on demand) where Docker is available.
+    name: Docker e2e (weekly or manual)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -122,12 +138,10 @@ jobs:
         with:
           tool: cargo-nextest
       - name: cargo nextest with Docker e2e (real sshd, MinIO)
-        run: cargo nextest run -p tidepack-e2e
-        env:
-          TIDEPACK_DOCKER_TESTS: "1"
+        run: .github/scripts/test-suite.sh docker
 
   power-loss:
-    name: Power-loss test on LazyFS (nightly)
+    name: Power-loss test on LazyFS (weekly)
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:

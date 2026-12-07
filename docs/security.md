@@ -28,20 +28,24 @@ Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.o
 
 ## Known limits
 - **Deletion.** Storage can always delete or withhold data. Tidepack detects it; it can't undo it. Keep a versioned bucket, Object Lock, or a second remote.
-- **Forking.** A malicious server could show two machines two different, internally consistent histories. Each machine still never goes backwards, and `tidepack doctor --remote` compares notes when both machines are online.
+- **Forking.** A malicious server could show two machines two different, internally consistent histories. Each machine checks its own recorded observations. `doctor --remote` reports remote configuration and bucket-hardening guidance. Operators can compare ref names, versions and snapshot IDs across machines separately.
 - **Equality.** Identical data has identical keyed ids and sizes, so storage can tell that two pieces are the same, though not what they are. This is inherent to deduplication.
-- **Compression and length.** Compressing before encrypting can leak a little through length (the idea behind the CRIME attack). Padding blurs this. For files where an attacker can inject text next to a secret *and* watch many snapshot sizes, turn compression off with `[compression] never = [...]`.
+- **Compression and length.** Compressing before encrypting can leak a little through length (the idea behind the CRIME attack). Padding blurs this. For files where an attacker can inject text next to a secret *and* watch many snapshot sizes, turn compression off with `[compression] never = [...]`. A snapshot writes matching file chunks raw. Shared content keeps its plaintext ID, and the local index selects the raw copy for future transfers. Older packs can still contain compressed copies. A remote that already has an object can reuse its historical copy. Changing the setting does not erase previously observable lengths.
 - **Key removal isn't revocation.** Deleting a key file doesn't stop someone who already opened the store. `tidepack rekey` makes a new master key and rewrites the kept history; data copied before that is beyond reach.
-- **Post-quantum.** Data is encrypted with 256-bit symmetric keys, which are considered safe against quantum computers. New local identities use hybrid post-quantum `age1pq` recipients (ML-KEM-768 with X25519); a store whose key files are still X25519-only is not post-quantum until you add a recovery key, a passphrase or a post-quantum key file. Recovery keys and passphrases use scrypt and are already post-quantum safe. The CLI adds only post-quantum recipients (`age1pq1…`), recovery keys and passphrases; it never adds a new X25519-only key file.
-- **Memory.** Keys are zeroed after use and never dumped, but swap can still hold memory. Use encrypted swap.
+- **Post-quantum.** Each recipient file independently unlocks the same master key. Adding a hybrid PQ or scrypt wrap leaves existing X25519 wraps usable. Rekey to a fresh repository with the intended recipients to protect future snapshots after disclosure of a legacy wrap. Previously copied snapshots retain their original protection.
+- **Memory.** Tidepack disables core dumps before opening keys. Its native identity, recovery-file and passphrase input buffers are cleared on drop. Libraries, I/O buffers, one-time recovery output and swap can retain other copies. Use encrypted swap.
 - **Your own machines.** Malware running as you can read your files and your identity, as it can for any tool.
 
 ## Practices behind the code
 - Only reviewed constructions: XChaCha20-Poly1305, BLAKE3 (keyed and key derivation), age, AES inside the Chk-PHTE chunker from [Truong et al., CCS 2025](https://eprint.iacr.org/2025/558), Padmé. No home-made cryptography; a new construction needs an ADR.
 - No `unsafe` code in Tidepack's own crates.
-- Every decoder of untrusted bytes is fuzzed, and never panics.
+- Daily fuzz jobs exercise the tree, snapshot, frame envelope, sealed-object opening, remote pack footer and agent manifest. The sealed-input targets take ciphertext. Normal store and session tests exercise authenticated records and session-line rewrites.
 - Everything a remote sends back is bounded and checked before it's used: page and reply sizes, footers that must fit their pack exactly, ranges of exactly the length asked ([sync protocol](formats/wire-protocol.md#limits)).
 - `tidepack serve` treats its client as untrusted too, since a storage box may serve several people's keys: ids are validated before they name anything, no path comes from client text, nothing is opened through a symlink (`O_NOFOLLOW`, one name at a time), and limits are checked before allocating ([serve](formats/wire-protocol.md#serve)). `--read-only` and an `authorized_keys` forced command lock a key down ([storage box guide](guides/storage-box.md)).
 - SSH host-key checking is never turned off, and nothing in a remote URL or a config file can become an `ssh` option or remote shell syntax ([remote URLs](formats/wire-protocol.md#remote-urls)).
-- Releases carry signed build-provenance attestations and an SBOM; crates are published with short-lived tokens only; CI actions are pinned to commit SHAs ([ADR 0017](adr/0017-release-supply-chain.md)).
+- The binary release workflow requests provenance attestations for platform archives and stages the CLI CycloneDX SBOM as a separate asset. The crates.io workflow requests short-lived publishing credentials. CI actions are pinned to commit SHAs ([ADR 0017](adr/0017-release-supply-chain.md)).
 - An outside security review happens before 1.0.
+
+## Recover access on another machine
+
+Put the enrolled recovery key or passphrase on one line in a private file you own (mode 0600) outside the workspace. Use `tidepack --unlock-file FILE resume REPO --from URL --to DIR` on a fresh machine or `tidepack --unlock-file FILE log` in an existing checkout. Run `tidepack key show` on the replacement machine and enroll its public recipient with `tidepack --unlock-file FILE key add RECIPIENT`.

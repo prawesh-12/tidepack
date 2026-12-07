@@ -83,9 +83,11 @@ Header and trailer checks need no key; a storage server (`serve`) applies them t
 1. Read `stored_len` bytes at `offset` (positioned reads; packs are never memory-mapped, because a truncated file under a mapping crashes the process).
 2. Open the sealed object with its id, kind and repository id as associated data.
 3. Check the raw length against the cap for the kind; decompress to exactly that length.
-4. Check that the keyed hash of the plaintext equals the id.
+4. Check that the ID computed with the authenticated repository version, footer entry kind and plaintext equals the stored ID.
 5. Any failure is a `Corrupt` error naming the pack and the object. The bytes are never returned.
 
 ## What a storage server can see
 
 A pack's id, its size, whether it is a tree pack, and the padded length of its footer. Not how many objects it holds, where they start, or their ids.
+
+Readers validate footer and entry lengths before allocating. New packs bound their sealed footer to the 16 MiB wire limit. Locally, legacy footers may span all entries permitted by the historical 32 MiB data target. A push copies selected entries into wire-sized packs when an older pack exceeds either wire limit. Indexed offsets, kinds, IDs and lengths must match the authenticated footer.

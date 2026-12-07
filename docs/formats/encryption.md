@@ -82,8 +82,10 @@ For a ref record the caller context is the ref's hidden name. Opening with a dif
 A key file lives in the store at `keys/<key_id>.age`, where `key_id` is the first 16 hex characters of the BLAKE3 hash of the file's bytes. The file is binary `age`, not armored. Its plaintext is this JSON, serialized with no extra whitespace:
 
 ```json
-{"v":1,"repo_id":"<32 hex>","master_key":"<64 hex>"}
+{"v":2,"repo_id":"<32 hex>","master_key":"<64 hex>"}
 ```
+
+The authenticated integer `v` selects the repository’s [object ID algorithm](object-encoding.md#ids). All wraps of one repository use the same version. New repositories use 2. Clients supporting only 1 reject 2 on unlock. Clients reject unknown versions.
 
 There is one key file per recipient. Adding access writes a **new** key file that wraps the same master key. Removing a key file is not revocation: anyone who opened the store before still knows the master key. Real revocation is a re-key, and the repository's re-key command says so.
 
@@ -105,7 +107,7 @@ A generated passphrase uses the same alphabet and grouping. A user-chosen passph
 
 ## Process hardening
 
-Before any command unlocks keys, Tidepack calls `setrlimit(Resource::Core, 0)` and, on Linux, `set_dumpable_behavior(NotDumpable)`. A crash therefore cannot write keys to a core dump, and another process of the same user cannot attach with `ptrace`. Keys and decrypted key-file JSON live only in `SecretBox` or `Zeroizing` buffers.
+Before any command unlocks keys, Tidepack calls `setrlimit(Resource::Core, 0)` and, on Linux, `set_dumpable_behavior(NotDumpable)`. A crash therefore cannot write keys to a core dump, and another process of the same user cannot attach with `ptrace`. Native identity, recovery-file and passphrase input buffers are cleared on drop. Libraries, I/O buffers, recovery output and swap can retain copies. Tidepack disables core dumps before opening keys.
 
 Swap can still hold memory. Use encrypted swap; Tidepack does not `mlock`, which would require `unsafe`.
 
@@ -120,3 +122,5 @@ Identical plaintext chunks produce identical keyed ids and padded sizes, so stor
 ## Post-quantum
 
 Data is encrypted with 256-bit symmetric keys, which are considered safe against quantum computers. The weak point is the public-key wrapping of the master key: data stolen today could be decrypted later when the master key is unwrapped ("harvest now, decrypt later"). Recovery keys and passphrases use scrypt and are already post-quantum safe. The `age` 0.13 crate ships native `age1pq` recipients (ML-KEM-768 with X25519), so new local identities are hybrid post-quantum by default and a re-key can add a post-quantum key file to an existing repository. Key files wrapped to an X25519 identity keep working.
+
+The CLI loads a native PQ identity or a private single-line recovery file supplied with `--unlock-file FILE`. The store API also accepts existing X25519 identities. Each wrap independently opens the master key. Adding stronger wraps leaves earlier wraps usable. See the [recovery instructions](../security.md#recover-access-on-another-machine).

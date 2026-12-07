@@ -38,6 +38,8 @@ keep_daily = 30
 allow = []                # paths allowed through the secret scan
 ```
 
+A Git worktree with an index requires Git on PATH. Tracked files remain in scope when they match a Git ignore rule. Tidepack’s own exclusions still apply.
+
 Every section except `[workspace]` may be left out; the values above are the defaults (except the examples in `[include]` and `[remotes]`).
 
 `tidepack remote add|remove` edit `[remotes]` in place, keeping the rest of the file (comments and order) as it was. A remote's name is 1 to 32 of `a-z A-Z 0-9 - _`, starting with a letter or digit; its `url` is one of the [remote URLs](wire-protocol.md#remote-urls), stored in its normal form; `remote_bin` may only use `a-z A-Z 0-9 / . _ - + ~` and may not start with `-`.
@@ -56,3 +58,5 @@ Snapshots record both. Ownership of a workspace follows `id`; messages show `nam
 ## Keys accepted on the command line
 
 `init --recipient` and `key add` take post-quantum age recipients (`age1pq1…`, as `tidepack key show` prints) only. A secret key given as an argument is refused without being echoed; passphrases are read from stdin (`--passphrase-stdin`) or generated.
+
+When ordinary and protected paths share content, snap writes the protected representation first and selects raw encoding for that chunk. A file that changes during settling can introduce a new protected duplicate after encoding selection. The command reports that conflict and requests a new stable snapshot. Existing compressed copies can remain in historical local or remote packs.

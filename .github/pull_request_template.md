@@ -10,11 +10,11 @@
       `cargo clippy --workspace --all-targets -- -D warnings`,
       `cargo nextest run --workspace`, `cargo deny check`
 - [ ] Slow tests run if gc/sync/transport semantics changed
-      (`TIDEPACK_SLOW_TESTS=1`), crash tests if commit ordering changed
-- [ ] Docker e2e run if transports changed (`TIDEPACK_DOCKER_TESTS=1`), or
-      why not — an env-gated test that early-returns is not a pass
+      (`.github/scripts/test-suite.sh slow`), crash tests if commit ordering changed
+- [ ] Docker e2e run if transports changed (`.github/scripts/test-suite.sh docker`), or
+      explain which suites were skipped
 - [ ] Docs kept true in this PR: format spec pages for 🔒 changes, ADR for a
-      new decision (in-place ADR revisions before 1.0 carry a `Revised:` line)
+      new decision (in-place ADR revisions before the first public release carry a `Revised:` line)
 - [ ] Cross-backend parity considered: local / SSH / file / S3 behave the
       same where the design says they should, differences documented
 - [ ] No secrets in argv, env, logs, errors or `Debug` output; no new

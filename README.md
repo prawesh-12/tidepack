@@ -1,6 +1,6 @@
 # Tidepack
 
-Tidepack snapshots a coding agent's whole workspace (its files, the build folders you choose, and later the agent's own session), restores it, forks it for parallel agents, and moves it between machines over SSH. It is one command-line tool, `tidepack`.
+Tidepack snapshots your workspace files, the build folders you choose, and your Claude Code or Codex sessions. Use the `tidepack` CLI to restore a snapshot, fork it for a second agent, or hand it off through an SSH host, a mounted disk, or an S3-compatible bucket.
 
 Think of it as an undo button and a suitcase for agent work. Snapshot before the agent starts, roll back any turn in one command, give a second agent its own copy, and push the whole thing to another machine, all without the storage ever seeing your files.
 
@@ -75,15 +75,15 @@ To push over SSH, install `tidepack` on the other machine too. Push starts `tide
 Release binaries (Linux x86_64/arm64, macOS arm64) ship with the first release tag; verify before you trust them. A downloaded binary is only as trustworthy as its provenance:
 
 ```sh
-sha256sum -c tidepack-<target>.tar.xz.sha256
-gh attestation verify tidepack-<target>.tar.xz --repo tidepack/tidepack
+sha256sum -c tidepack-cli-x86_64-unknown-linux-gnu.tar.xz.sha256
+gh attestation verify tidepack-cli-x86_64-unknown-linux-gnu.tar.xz --repo prawesh-12/tidepack
 ```
 
-Every binary carries a Sigstore-signed GitHub artifact attestation, an embedded dependency list (cargo-auditable) and a CycloneDX SBOM. Or skip downloads:
+The release workflow attests the platform archives, embeds a dependency list in each executable with cargo-auditable, and uploads a separate CycloneDX file for the CLI. You can also install with Cargo or Homebrew.
 
 ```sh
 cargo install tidepack-cli --locked   # never without --locked
-brew install tidepack/tap/tidepack    # Homebrew, once the tap exists
+brew install prawesh-12/tap/tidepack-cli    # Homebrew, once the tap exists
 ```
 
 There is also a `curl … | sh` shell installer on each release page. Read the script first (it is short, and this is a tool that guards your secrets), then run it.
@@ -236,7 +236,7 @@ The full contract is in [CLI exit codes and JSON output](docs/formats/cli-exit-c
 
 ## Security model
 
-Tidepack treats every remote (an SSH box, a disk, later a bucket) as **untrusted storage**. In short:
+Tidepack treats SSH hosts, mounted disks and S3-compatible buckets as **untrusted storage**.
 
 - **Always encrypted.** Objects, trees, pack footers and ref names are sealed with XChaCha20-Poly1305, and their lengths are Padmé-padded. The repository key is wrapped for each allowed key with [age](https://age-encryption.org), so machines, recovery keys and passphrases are just age recipients.
 - **Keyed ids.** Object ids are keyed BLAKE3. Someone without the key can't confirm that a known file is in your store, and large files are split with a keyed content-defined chunker so chunk boundaries don't leak content either.
@@ -256,8 +256,8 @@ flowchart LR
     ENG -->|chunk, compress, seal| STORE[(tidepack-store<br/>packs + meta.db)]
     STORE --> REST[tidepack-restore<br/>SafeRoot writes]
     REST --> WS
-    STORE <-->|frames over ssh / stdio| TR[tidepack-transport]
-    TR <--> REMOTE[(remote store<br/>untrusted)]
+    STORE <--> TR[tidepack-transport]
+    TR <-->|SSH, file or S3| REMOTE[(remote store<br/>untrusted)]
 ```
 
 - File contents are chunked, compressed with zstd, sealed and written into **pack files**. Metadata (refs, the object index, the stat cache) lives in one SQLite database per store, `meta.db`.
@@ -286,8 +286,8 @@ Tidepack sits next to tools that solve adjacent problems; pick by the job, not b
 | `tidepack-scan` | The workspace walk, include and exclude rules, the stat cache |
 | `tidepack-engine` | Builds snapshots with parallel reads and bottom-up trees |
 | `tidepack-restore` | Safe restore, plan-then-apply, diff, fork |
-| `tidepack-transport` | The sync protocol, push and pull, `serve`, ssh and file remotes (the only async crate) |
-| `tidepack-agents` | Agent session adapters (being built) |
+| `tidepack-transport` | Push and pull over `ssh://`, `file://` and `s3://`, plus the `serve` protocol (the only async crate) |
+| `tidepack-agents` | Captures and imports Claude Code transcripts and Codex rollout files |
 | `tidepack-cli` | The `tidepack` binary |
 | `tidepack-testkit` | The shared test harness (`TestEnv`, fixtures, fixed test keys) |
 | `tests/` | End-to-end tests that run the real binary, including fake and real (Docker) SSH |
@@ -296,10 +296,10 @@ Tidepack sits next to tools that solve adjacent problems; pick by the job, not b
 
 ```sh
 cargo build --workspace
-cargo nextest run --workspace                              # all tests (or cargo test --workspace)
-TIDEPACK_SLOW_TESTS=1 cargo nextest run --workspace        # plus crash loops and long property tests
+cargo nextest run --workspace                              # ordinary tests (or cargo test --workspace)
+.github/scripts/test-suite.sh slow                    # ordinary tests, extended properties and slow cases
 cargo nextest run -p tidepack-e2e --features failpoints crash_at_each_failpoint
-TIDEPACK_DOCKER_TESTS=1 cargo nextest run -p tidepack-e2e  # real sshd behind Toxiproxy, in Docker
+.github/scripts/test-suite.sh docker                  # real sshd and MinIO through Toxiproxy
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo deny check                                           # licences and advisories

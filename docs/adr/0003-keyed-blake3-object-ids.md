@@ -4,6 +4,8 @@
 - **Date:** 2026-11-30
 - **Revised:** 2026-11-30, before the first public release, in the security hardening ([ADR 0016](0016-remotes-are-untrusted-storage.md)): an earlier draft named objects by plain (unkeyed) BLAKE3. Changed so that ids reveal nothing to someone without the key.
 
+- **Superseded for new repositories by:** [ADR 0022](0022-version-object-ids-by-kind.md)
+
 ## Context
 Chunks, trees and snapshots need names. Content-addressing (naming data by its hash, as [git does](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects)) gives deduplication for free, lets every read be checked, and makes re-sending data harmless. But ids end up wherever data goes: in pack footers, in indexes, in protocol messages. With a plain hash, anyone who sees ids and holds a copy of some file can compute that file's id and confirm the store contains it.
 

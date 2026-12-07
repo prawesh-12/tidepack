@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-30
+- **Revised:** 2026-12-07, before the first release. The original text described a fuzz target for every decoder and an automatic release gate. The current six targets run on a separate schedule.
 
 ## Context
 Tidepack holds people's keys and moves their code between machines. A compromised release, dependency or CI workflow would undo every guarantee in [`docs/security.md`](../security.md). Recent incidents show the paths: a mutable GitHub Action tag rewritten to steal secrets (tj-actions/changed-files, CVE-2025-30066) and stolen long-lived registry tokens.
@@ -17,10 +18,10 @@ Tidepack holds people's keys and moves their code between machines. A compromise
 - crates.io releases use [trusted publishing](https://forge.rust-lang.org/infra/docs/trusted-publishing.html) from a protected, manually approved environment; no long-lived token exists.
 - CI: every action pinned to a full commit SHA, `permissions: {}` by default, no `pull_request_target`, [zizmor](https://docs.zizmor.sh/) on workflow changes, Dependabot for actions and crates.
 - `cargo deny` checks advisories, licences, bans and sources (crates.io only) on every pull request. New cryptographic dependencies need an ADR.
-- Every decoder of untrusted bytes has a [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) target, run nightly.
+- The daily and manual [fuzz workflow](../../.github/workflows/fuzz.yml) runs six targets for ten minutes each. It covers tree and snapshot decoding, frame envelopes, sealed-object opening, remote footers and agent manifests. Sealed refs and session-line rewrites have ordinary contract tests.
 - [`SECURITY.md`](../../SECURITY.md) with GitHub private vulnerability reporting; an outside review of the cryptographic design and `serve` before 1.0.
 
 ## Consequences
 - A user can check that a binary was built from this repository by its CI.
 - Releasing needs a manual approval, and dependency updates arrive as small reviewed pull requests.
-- Fuzzing and the outside review cost time before 1.0; they're release gates, not nice-to-haves.
+- Maintainers review fuzz results and arrange the outside review before 1.0. Tag workflows have no automated dependency on a successful fuzz run for the release commit.
