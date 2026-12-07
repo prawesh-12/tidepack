@@ -173,6 +173,7 @@ fn seals_at_target_size() {
     let txn = store
         .begin_write_with(WriteOptions {
             pack_target: target,
+            ..WriteOptions::default()
         })
         .unwrap();
     let chunk_len = 256 * 1024;
@@ -206,7 +207,10 @@ fn commit_makes_objects_visible() {
     let env = TestEnv::new();
     let (store, identity) = new_store(&env);
     let txn = store
-        .begin_write_with(WriteOptions { pack_target: 4_096 })
+        .begin_write_with(WriteOptions {
+            pack_target: 4_096,
+            ..WriteOptions::default()
+        })
         .unwrap();
     let snap = put_snapshot(&txn, b"hello", None);
     // Enough puts to pass one dedupe batch, in packs small enough that
@@ -422,7 +426,10 @@ fn abort_leaves_no_trace() {
     let env = TestEnv::new();
     let (store, _) = new_store(&env);
     let txn = store
-        .begin_write_with(WriteOptions { pack_target: 4_096 })
+        .begin_write_with(WriteOptions {
+            pack_target: 4_096,
+            ..WriteOptions::default()
+        })
         .unwrap();
     for seed in 0..10 {
         txn.put(ObjectKind::Chunk, &noise(3_000, seed)).unwrap();

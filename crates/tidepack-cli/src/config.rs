@@ -227,6 +227,24 @@ pub fn remove_remote(file: &Path, name: &str) -> Result<()> {
     })
 }
 
+/// Point the workspace at a new repository id (rekey), keeping the
+/// rest of the file as it was.
+pub fn set_workspace_id(file: &Path, id: RepoId) -> Result<()> {
+    edit(file, |document| {
+        let workspace = document
+            .entry("workspace")
+            .or_insert_with(|| {
+                let mut table = toml_edit::Table::new();
+                table.set_implicit(true);
+                toml_edit::Item::Table(table)
+            })
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("[workspace] in {CONFIG_FILE} is not a table"))?;
+        workspace.insert("id", toml_edit::value(id.to_string()));
+        Ok(())
+    })
+}
+
 /// Change the config file through `change`, check the result still loads,
 /// and replace the file atomically.
 fn edit(file: &Path, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {

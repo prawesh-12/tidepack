@@ -23,6 +23,9 @@ pub struct Context {
 pub struct Opened {
     pub engine: Engine,
     pub checkout: Checkout,
+    /// The workspace's `.tidepack.toml`, for commands that need settings
+    /// beyond scan rules (agents, secrets, retention).
+    pub config: config::WorkspaceConfig,
 }
 
 impl Context {
@@ -56,7 +59,13 @@ impl Context {
     }
 
     pub fn open(&self) -> Result<Opened> {
-        let workspace = config::discover(&self.start_dir()?)?;
+        self.open_at(&self.start_dir()?)
+    }
+
+    /// Open the workspace found walking up from `dir` (agent hooks name
+    /// their working folder on stdin, which may differ from ours).
+    pub fn open_at(&self, dir: &std::path::Path) -> Result<Opened> {
+        let workspace = config::discover(dir)?;
         let repo_id = workspace.config.repo_id()?;
         let identity: Box<dyn age::Identity> = Box::new(self.identity()?);
         let store = Store::open(&self.paths, repo_id, &[identity]).with_context(|| {
@@ -80,7 +89,11 @@ impl Context {
             ref_name,
             rules: workspace.config.scan_rules(),
         };
-        Ok(Opened { engine, checkout })
+        Ok(Opened {
+            engine,
+            checkout,
+            config: workspace.config,
+        })
     }
 }
 
@@ -146,7 +159,9 @@ impl Opened {
         let mut id = start;
         for walked in 0..back {
             let row = store.db().snapshot_row(&id)?;
-            id = row.and_then(|row| row.first_parent).ok_or_else(|| {
+            // The log chain, not the object graph: gc rewires it past
+            // forgotten snapshots, so `@-1` jumps over them.
+            id = row.and_then(|row| row.log_parent).ok_or_else(|| {
                 Hinted::error(
                     format!("'{text}' goes back {back} snapshots, but history ends after {walked}"),
                     "see how far it goes with `tidepack log`",

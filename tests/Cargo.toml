@@ -17,6 +17,9 @@ tidepack-store = { workspace = true }
 tidepack-scan = { workspace = true }
 tidepack-engine = { workspace = true }
 tidepack-restore = { workspace = true }
+tidepack-transport = { workspace = true }
+object_store = { workspace = true }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
 age = { workspace = true }
 proptest = { workspace = true }
 rand = { workspace = true }

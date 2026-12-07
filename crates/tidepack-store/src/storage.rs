@@ -29,6 +29,10 @@ use crate::store::{now_ms, tool_version};
 pub const LIST_PAGE: usize = 10_000;
 /// At most this many ids per `has_packs` or `get_footers` request.
 pub const MAX_IDS: usize = 10_000;
+
+/// A gc sweep's outcome: deleted pack ids, and kept packs with the
+/// reason each was kept.
+pub type GcSweepOutcome = (Vec<PackId>, Vec<(PackId, String)>);
 /// At most this many ranges per `get_ranges` request…
 pub const MAX_RANGES: usize = 1024;
 /// …and at most this many bytes in all.
@@ -220,6 +224,16 @@ pub struct StorageSide {
 impl StorageSide {
     /// Open the store at `dirs`; `None` if there is none.
     pub fn open(dirs: StoreDirs, repo_id: RepoId) -> Result<Option<Self>> {
+        Self::open_inner(dirs, repo_id, false)
+    }
+
+    /// Like `open`, but the database is opened strictly read-only:
+    /// no WAL setup, no migration, no writes (for `serve --read-only`).
+    pub fn open_readonly(dirs: StoreDirs, repo_id: RepoId) -> Result<Option<Self>> {
+        Self::open_inner(dirs, repo_id, true)
+    }
+
+    fn open_inner(dirs: StoreDirs, repo_id: RepoId, read_only: bool) -> Result<Option<Self>> {
         match fs::symlink_metadata(dirs.root()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -234,7 +248,11 @@ impl StorageSide {
         }
         dirs.check_private()?;
         let root = open_dir(rustix::fs::CWD, dirs.root())?;
-        let db = MetaDb::open(&dirs.meta_db())?;
+        let db = if read_only {
+            MetaDb::open_readonly(&dirs.meta_db())?
+        } else {
+            MetaDb::open(&dirs.meta_db())?
+        };
         if db.meta().repo_id != repo_id {
             return Err(StoreError::RepoMismatch {
                 expected: repo_id,
@@ -542,6 +560,9 @@ impl StorageSide {
     /// only. The stored record is the client's, as sealed; only the
     /// numbers are checked.
     pub fn cas_ref(&mut self, request: &CasRequest) -> Result<CasOutcome> {
+        // Under the store lock, like gc_sweep: a sweep's lease check
+        // and this CAS must exclude each other (see gc_sweep).
+        let _lock = self.lock()?;
         if request.new_sealed.len() > MAX_SMALL_BLOB {
             return Err(StoreError::Limit(
                 "sealed ref record is over 64 KiB".to_owned(),
@@ -638,6 +659,10 @@ impl StorageSide {
 
     /// Start an upload lease of `ttl_ms`.
     pub fn acquire_lease(&mut self, ttl_ms: u64) -> Result<Lease> {
+        // Under the store lock: gc_sweep's lease snapshot must be
+        // atomic with lease creation, or a push could acquire a
+        // lease and skip an upload for a pack mid-sweep.
+        let _lock = self.lock()?;
         let ttl_ms = check_ttl(ttl_ms)?;
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|error| io::Error::other(error.to_string()))?;
@@ -654,6 +679,7 @@ impl StorageSide {
 
     /// Push a live lease's expiry to `ttl_ms` from now.
     pub fn renew_lease(&mut self, id: &str, ttl_ms: u64) -> Result<Lease> {
+        let _lock = self.lock()?;
         let ttl_ms = check_ttl(ttl_ms)?;
         let expires_ms = now_ms() + ttl_ms;
         let changed = self.db.conn().execute(
@@ -671,9 +697,195 @@ impl StorageSide {
 
     /// End a lease. Releasing one that is already gone is not an error.
     pub fn release_lease(&mut self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
         self.db
             .conn()
             .execute("DELETE FROM leases WHERE lease_id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Record gc marks for packs this store holds (its own clock), one
+    /// `gc_mark:<pack>` meta row each, keeping the earliest mark.
+    /// Returns the marks recorded, in request order.
+    pub fn gc_mark(&mut self, packs: &[PackId], now_ms: u64) -> Result<Vec<(PackId, u64)>> {
+        let _lock = self.lock()?;
+        let tx = self
+            .db
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Vec::new();
+        for pack in packs {
+            let exists: bool = tx.query_row(
+                "SELECT count(*) > 0 FROM packs WHERE pack_id = ?1",
+                [pack.0.as_slice()],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                continue;
+            }
+            let key = format!("gc_mark:{pack}");
+            tx.execute(
+                "INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)",
+                params![key, now_ms.to_string().into_bytes()],
+            )?;
+            let value: Vec<u8> =
+                tx.query_row("SELECT value FROM meta WHERE key = ?1", [&key], |row| {
+                    row.get(0)
+                })?;
+            let marked = std::str::from_utf8(&value)
+                .ok()
+                .and_then(|text| text.parse::<u64>().ok())
+                .unwrap_or(now_ms);
+            out.push((*pack, marked));
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// The gc marks recorded so far for these packs (read-only).
+    pub fn gc_marks(&self, packs: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        let conn = self.db.conn();
+        let mut out = Vec::new();
+        for pack in packs {
+            let key = format!("gc_mark:{pack}");
+            let value: Option<Vec<u8>> = conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if let Some(value) = value
+                && let Ok(text) = std::str::from_utf8(&value)
+                && let Ok(marked) = text.parse::<u64>()
+            {
+                out.push((*pack, marked));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Delete marked packs whose grace has passed and which no older
+    /// active upload lease protects. Index rows go first in one
+    /// transaction, pack files after it commits. Returns (deleted,
+    /// kept-with-reason).
+    pub fn gc_sweep(
+        &mut self,
+        packs: &[PackId],
+        grace_ms: u64,
+        now_ms: u64,
+    ) -> Result<GcSweepOutcome> {
+        let _lock = self.lock()?;
+        let mut eligible: Vec<PackId> = Vec::new();
+        let mut kept: Vec<(PackId, String)> = Vec::new();
+        {
+            let conn = self.db.conn();
+            let mut lease_created: Vec<i64> = Vec::new();
+            {
+                let mut stmt =
+                    conn.prepare_cached("SELECT created_ms FROM leases WHERE expires_ms > ?1")?;
+                let rows = stmt.query_map([now_ms as i64], |row| row.get::<_, i64>(0))?;
+                for row in rows {
+                    lease_created.push(row?);
+                }
+            }
+            for pack in packs {
+                let exists: bool = conn.query_row(
+                    "SELECT count(*) > 0 FROM packs WHERE pack_id = ?1",
+                    [pack.0.as_slice()],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    kept.push((*pack, "not found".to_owned()));
+                    continue;
+                }
+                let key = format!("gc_mark:{pack}");
+                let marked: Option<Vec<u8>> = conn
+                    .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |row| {
+                        row.get(0)
+                    })
+                    .optional()?;
+                let Some(marked) = marked
+                    .as_deref()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|text| text.parse::<u64>().ok())
+                else {
+                    kept.push((*pack, "not marked".to_owned()));
+                    continue;
+                };
+                if now_ms.saturating_sub(marked) < grace_ms {
+                    kept.push((*pack, "grace".to_owned()));
+                    continue;
+                }
+                // Any active upload lease blocks: a push in flight
+                // right now may be about to reference this pack, and
+                // the lease table check under the store lock is what
+                // makes that exclusion atomic with the sweep.
+                if !lease_created.is_empty() {
+                    kept.push((*pack, "lease".to_owned()));
+                    continue;
+                }
+                eligible.push(*pack);
+            }
+        }
+        if !eligible.is_empty() {
+            let tx = self
+                .db
+                .conn_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for pack in &eligible {
+                tx.execute(
+                    "DELETE FROM objects WHERE pack_id = ?1",
+                    params![pack.0.as_slice()],
+                )?;
+                tx.execute(
+                    "DELETE FROM packs WHERE pack_id = ?1",
+                    params![pack.0.as_slice()],
+                )?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![format!("gc_mark:{pack}")],
+                )?;
+            }
+            tx.commit()?;
+            for pack in &eligible {
+                let path = self.dirs.pack_path(pack);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if let Ok(dir) = fs::File::open(self.dirs.pack_dir(pack)) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        Ok((eligible, kept))
+    }
+
+    /// Remove every file of this repository from the store folder and
+    /// the folder itself. Links are unlinked, never followed.
+    pub fn drop_repo(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        fn remove_contents(dir: &Path) -> io::Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    remove_contents(&path)?;
+                    fs::remove_dir(&path)?;
+                } else {
+                    fs::remove_file(&path)?;
+                }
+            }
+            Ok(())
+        }
+        let root = self.dirs.root();
+        remove_contents(root)?;
+        fs::remove_dir(root)?;
+        if let Some(parent) = root.parent()
+            && let Ok(fd) = fs::File::open(parent)
+        {
+            let _ = fd.sync_all();
+        }
         Ok(())
     }
 

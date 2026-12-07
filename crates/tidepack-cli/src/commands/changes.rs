@@ -80,12 +80,18 @@ pub fn restore(context: &Context, args: RestoreArgs) -> Result<()> {
         return Ok(());
     }
 
+    let sessions = super::snapshots::sessions_tree(
+        context,
+        &opened,
+        None,
+        tidepack_store::WriteOptions::default().lock_timeout,
+    )?;
     let saved = match opened.engine.snap(
         &opened.checkout,
         SnapOptions {
             message: format!("auto: before restore to {}", output::short(&target)),
             method: SnapMethod::Manual,
-            sessions: None,
+            sessions,
             allow_empty: false,
         },
         &StageLines(out.progress),

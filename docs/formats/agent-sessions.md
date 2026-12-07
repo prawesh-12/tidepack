@@ -1,0 +1,75 @@
+# Agent sessions in a snapshot
+
+A snapshot can carry a **sessions tree**: the coding agent's own session files for this workspace, captured the same way code files are (chunked, sealed, deduplicated), so a conversation can continue on another machine at another path. Tidepack copies session files and rewrites only the recorded working-folder fields on import; it never edits an agent's own databases.
+
+## Sessions tree
+
+```text
+<sessions tree>            (Snapshot.sessions)
+├── manifest.json
+├── claude/…               files relative to the Claude Code project folder
+└── codex/…                files relative to $CODEX_HOME/sessions/
+```
+
+`manifest.json` is stored like any other file (encrypted, deduplicated):
+
+```json
+{"v":1,"workspace_path":"/home/alice/ws","agents":[
+  {"agent":"claude","version":"2.1.337","format":"known","sessions":[{"id":"3b5f…","files":["3b5f….jsonl","3b5f…/subagents/a.jsonl"]}],"extra":["memory/MEMORY.md"],"last_session_id":"3b5f…"},
+  {"agent":"codex","version":"0.174.0","format":"known","sessions":[{"id":"019a…","files":["2026/11/13/rollout-2026-11-13T15-23-01-019a….jsonl"]}],"last_session_id":"019a…"}]}
+```
+
+`format` is `"known"` when the agent's format check passed on the captured bytes, else `"unknown"`. `last_session_id` is the session a hook named (`session_id` on the hook's stdin), or otherwise the session whose files were modified most recently.
+
+Capture reads each session file stably (the agent may still be appending) and stores bytes up to and including the last newline; a half-written final line waits for the next snapshot. Unstable or vanished files are left out of that snapshot. `[agents]` in `.tidepack.toml` (`claude = true`, `codex = true` by default) chooses which adapters capture. If nothing changed (same workspace tree and same sessions tree), no snapshot is made.
+
+## Claude Code adapter
+
+| Item | Value |
+|---|---|
+| Home | `$CLAUDE_CONFIG_DIR` if set, else `~/.claude` |
+| Project folder | `<home>/projects/<encoded path>/`, where the encoded path replaces every byte that is not ASCII alphanumeric with `-` (`/home/u/Each_day_work` becomes `-home-u-Each-day-work`) |
+| Discover | that folder, plus any `projects/*/` folder whose transcripts record this workspace in a `cwd` field within their first 50 lines |
+| Captured | the whole project folder: `<session-id>.jsonl`, `<session-id>/` folders, `memory/` |
+| Known-format check | at least one line parses as an object with string `cwd` and `sessionId` |
+| Rewrite on import | the top-level `cwd` string of each line that parses as an object, when it equals the old path or starts with `old + "/"`. No other byte changes |
+| Import target | `<home>/projects/<encoded new path>/` |
+| Resume | `claude --resume <session-id>` in the workspace folder |
+
+## Codex adapter
+
+| Item | Value |
+|---|---|
+| Home | `$CODEX_HOME` if set, else `~/.codex` |
+| Session files | `<home>/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`, modified within the last 90 days |
+| Discover | files whose first line is `session_meta` with a `payload.cwd` equal to the workspace or inside it |
+| Known-format check | the first line is `session_meta` with a string `payload.cwd` |
+| Rewrite on import | `payload.cwd` in `session_meta` and `turn_context` lines, and each string in `session_meta.payload.runtime_workspace_roots` with the old prefix. Nothing else |
+| Import target | the same relative path under `<home>/sessions/` |
+| Resume | `codex resume <id>` in the workspace folder |
+| Never written | Codex's own SQLite files (`state_*.sqlite`, thread history, logs) and `session_index.jsonl`. Copying the rollout file alone is enough for `codex resume` to find the session (verified on 0.174.0). |
+
+Rewriting is textual: the JSON string literal for the recorded value is located and replaced with the encoded new value, so every other byte of the line survives exactly: key order, spacing, message text. A path mentioned in message prose is not rewritten; a path that merely shares a text prefix (`/home/alice/ws-other` for old path `/home/alice/ws`) is not under the old path and is left alone.
+
+## Import rules
+
+Existing files at the destination are never lost:
+
+| Existing file at the target | Action |
+|---|---|
+| absent | write it |
+| identical to the (rewritten) incoming file | skip |
+| a prefix of the incoming file (the log grew elsewhere) | replace it |
+| anything else | stop, report every such path, and write nothing. With `--force`, first move the existing file to `<name>.tidepack-bak-<unix ms>`. |
+
+Writes go to a temporary name beside the target and rename into place; files are never edited in place, and the snapshot's copies are never modified. All conflicts are checked before anything is written.
+
+## Unknown formats and versions
+
+Agent formats are internal to each agent and change between versions; fixtures in `crates/tidepack-agents/tests/fixtures/agents/` pin the recorded shapes (Claude Code 2.1.332 and 2.1.337, Codex 0.172.0 and 0.174.0).
+
+- Agent not installed on the importing machine: files are imported anyway (the user may install it later), with a warning.
+- Version not in the fixtures but the known-format check passes: paths are rewritten, with an "untested version" warning.
+- Known-format check fails: files are copied untouched, with a warning, and no resume command is offered for that agent.
+
+Transcripts often contain secrets an agent printed from other files; the [secret scan](secret-scan.md) covers session files before every push.

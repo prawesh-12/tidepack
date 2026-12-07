@@ -1,0 +1,32 @@
+# Benchmark binary for plan 24. Deliberately outside the Tidepack
+# workspace: it carries bench-only dependencies (fastcdc for the
+# §3b comparison) that must never reach the shipped lockfile.
+[workspace]
+
+[package]
+name = "tidepack-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Tidepack benchmark harness: storage engines, chunker speed, security-feature costs, dedupe thresholds"
+publish = false
+
+[[bin]]
+name = "tidepack-bench"
+path = "src/main.rs"
+
+[dependencies]
+tidepack-core = { path = "../../crates/tidepack-core" }
+tidepack-chunk = { path = "../../crates/tidepack-chunk" }
+tidepack-store = { path = "../../crates/tidepack-store" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+blake3 = "1.8"
+age = "0.13"
+serde_json = "1"
+anyhow = "1"
+# Bench-only: the §3b baseline the keyed Chk-PHTE chunker is measured
+# against. Never linked into tidepack itself.
+fastcdc = "3"
+
+[profile.release]
+debug = false

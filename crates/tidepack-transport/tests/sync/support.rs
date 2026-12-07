@@ -43,6 +43,10 @@ pub enum Transport {
     /// `serve` on a thread, spoken to through a pipe pair by
     /// `StreamRemote`: every frame crosses a real byte stream.
     Wire,
+    /// `S3Remote` over an in-memory object store, with conditional
+    /// writes. No server process: the client-side remote runs in this
+    /// process with the repository keys, as it does for a real bucket.
+    S3,
 }
 
 /// A repository on machine A, a remote folder, and room for more machines.
@@ -52,6 +56,8 @@ pub struct World {
     pub a: Engine,
     pub ws: PathBuf,
     pub transport: Transport,
+    /// The one in-memory bucket every S3 session in this world shares.
+    s3_store: Arc<object_store::DynObjectStore>,
 }
 
 impl World {
@@ -85,7 +91,17 @@ impl World {
             a,
             ws,
             transport,
+            s3_store: Arc::new(object_store::memory::InMemory::new()),
         }
+    }
+
+    /// A fresh S3 session over this world's bucket (S3 transport only).
+    pub fn s3(&self) -> Arc<tidepack_transport::S3Remote> {
+        Arc::new(tidepack_transport::S3Remote::from_store(
+            self.s3_store.clone(),
+            "",
+            Some(self.a.store().crypto().clone()),
+        ))
     }
 
     pub fn identities(&self) -> Vec<Box<dyn age::Identity>> {
@@ -116,6 +132,7 @@ impl World {
                 read_only: false,
                 machine_id: Some("remote-machine".to_owned()),
             })),
+            Transport::S3 => self.s3(),
         }
     }
 
@@ -402,8 +419,14 @@ impl Remote for Recorder {
             Vec::new(),
         );
         let page = self.inner.list_packs(after).await?;
-        // The reply rows must survive the wire shape.
-        let _ = page.packs.iter().map(pack_row).count();
+        // The reply rows must survive the wire shape: each row the
+        // client would decode must say the same pack, size and kind.
+        for info in &page.packs {
+            let (id, size, is_tree) = pack_row(info);
+            assert_eq!(id, info.id.to_string());
+            assert_eq!(size, info.size);
+            assert_eq!(is_tree, info.is_tree);
+        }
         Ok(page)
     }
 
@@ -524,5 +547,25 @@ impl Remote for Recorder {
             Vec::new(),
         );
         self.inner.release_lease(lease).await
+    }
+
+    async fn gc_mark(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        self.inner.gc_mark(pack_ids).await
+    }
+
+    async fn gc_marks(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        self.inner.gc_marks(pack_ids).await
+    }
+
+    async fn gc_sweep(
+        &self,
+        pack_ids: &[PackId],
+        grace_ms: u64,
+    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
+        self.inner.gc_sweep(pack_ids, grace_ms).await
+    }
+
+    async fn gc_delete_repo(&self) -> Result<()> {
+        self.inner.gc_delete_repo().await
     }
 }

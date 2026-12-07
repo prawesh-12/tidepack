@@ -369,21 +369,3 @@ fn decompress_rejects_over_cap() {
         "a declared length over the cap must be rejected before decompressing"
     );
 }
-
-#[test]
-fn dedupe_report_counts_repeats() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = pattern(3 * 1024 * 1024, 23);
-    std::fs::write(dir.path().join("one.bin"), &data).unwrap();
-    std::fs::write(dir.path().join("two.bin"), &data).unwrap();
-
-    let report =
-        tidepack_chunk::dedupe_report(dir.path(), &ChunkParams::default(), &keys(), &id_key())
-            .unwrap();
-
-    assert_eq!(report.files, 2);
-    assert_eq!(report.bytes, 2 * data.len() as u64);
-    assert!(report.unique_bytes < report.bytes * 3 / 5);
-    assert!(report.unique_chunks >= 1);
-    assert!(report.chunk_secs >= 0.0);
-}

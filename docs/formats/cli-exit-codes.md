@@ -41,16 +41,28 @@ Examples:
 
 `fork --json` prints `{"fork", "ref", "path", "snapshot", "reflinked", "copied", "from_store", "symlinks", "folders"}`.
 
-`push --json` prints `{"remote", "url", "ref", "snapshot", "up_to_date", "version", "snapshots", "packs_sent", "whole_packs", "objects_sent", "bytes_sent", "trees_visited"}`.
+`push --json` prints `{"remote", "url", "ref", "snapshot", "up_to_date", "version", "snapshots", "packs_sent", "whole_packs", "objects_sent", "bytes_sent", "trees_visited", "allowed_secrets"}`. A push blocked by the secret scan (exit 5) prints `{"blocked": true, "findings": [...], "allowed_secrets": [...]}` instead, each finding `{"path", "path_b64", "line", "rule", "preview", "length"}` with the secret redacted to its first four characters and its length; see [secret scan](secret-scan.md).
 
 `pull --json` prints `{"remote", "url", "ref", "snapshot", "outcome", "side_ref", "snapshots", "objects_fetched", "bytes_fetched"}`, where `outcome` is `up_to_date`, `created`, `fast_forward` or `diverged`, and `side_ref` names the ref this machine's own head was kept under when it diverged (else `null`).
 
 `take --json` prints `{"remote", "url", "ref", "snapshot", "version", "fence", "owner_name", "previous_owner_name"}`. Against an owner whose lease is live, without `--force`, it exits 3 and names the owner and when the lease runs out.
 
-`refs --json` prints `{"remote", "refs": [{"name", "snapshot", "version", "fence", "owner", "owner_name", "lease_expires_ms"}]}`, sorted by name. Without a remote it lists this store's own refs, `remote` is `null` and so is every `lease_expires_ms`. `owner` is a machine's random id; `lease_expires_ms` is by the remote's clock.
+`refs --json` prints `{"remote", "refs": [{"name", "snapshot", "version", "fence", "owner", "owner_name", "lease_expires_ms"}]}`, sorted by name. Without a remote it lists this store's own refs, `remote` is `null` and so is every `lease_expires_ms`. `owner` is a machine's random id; `lease_expires_ms` is by the remote's clock. `refs delete <name> --json` prints `{"deleted": "<name>"}` after removing one local ref (refused for the ref this workspace is on, and for names that do not exist); snapshots it pointed at stay until gc.
+
+`handoff --json` prints `{"remote", "url", "ref", "snapshot", "bytes_sent", "released", "fence", "side_ref", "resume_command"}`. The release rides on the push's own compare-and-swap, so a successful handoff has `released: true` and the fence raised by exactly one.
+
+`resume --json` prints `{"workspace", "repository", "ref", "snapshot", "folder", "commands", "sessions_written", "warnings"}`, where `folder` is a path object, `commands` holds one shell line per agent with a known-format session (for example `claude --resume <id>`), and `sessions_written` lists the session-tree paths placed. With `--launch`, the process is replaced by the first command after printing, so no JSON follows it.
+
+`hooks install --json` prints `{"agent", "file", "scope", "installed": true, "changed"}`; `hooks uninstall --json` the same with `"installed": false`; `hooks status --json` prints `{"targets": [{"agent", "scope", "file", "state"}]}` with `state` one of `installed`, `not installed`, `file unreadable`. `snap --hook` never prints JSON and never prints on stdout at all: it writes one line to `$TIDEPACK_STATE_DIR/hook.log` and always exits 0 (see [automatic snapshots](../guides/agent-hooks.md)).
+
+`gc --json` prints `{"forgotten", "packs_deleted", "packs_repacked", "bytes_freed", "waiting": [{"pack", "marked_ms"}], "dry_run", "meta_db_before", "meta_db_after"}`. `gc --remote <name> --json` prints `{"remote", "candidates", "marked", "deleted", "kept": [{"pack", "reason"}], "bytes_freed", "repo_deleted"}` with counts; `gc --all-remotes --json` prints `{"remotes": […those objects…], "failures"}` and exits 1 when any remote could not be cleaned. `gc --remote <name> --delete-repo <id> --json` prints the same remote object plus `url` and `repository`. See [gc and retention](gc.md).
+
+`rekey --json` prints `{"old_repository", "new_repository", "snapshots_copied", "recipients_kept", "remotes_pushed", "failures"}`, and exits 1 when some remotes could not be updated (the checkout has still switched to the new repository; the warnings name the remotes to push by hand).
+
+`shell-init --json` prints `{"shell", "script"}`; without `--json` it prints just the script (shell code defining `tp` only when `tp` is still free), meant for `eval "$(tidepack shell-init)"`.
 
 A push that is fenced off (the ref was handed off since this machine last held it) exits 3; its error names the side ref the snapshot was kept under, if one was needed.
 
 `remote list --json` prints `{"remotes": [{"name", "url", "remote_bin"}]}`.
 
-`doctor --json` prints `{"checks": [{"name", "status", "detail", "hint"}]}`, where `status` is `ok`, `warn` or `fail`, `hint` may be `null`, and the names, in order, are: `version`, `store_space`, `filesystems`, `reflink`, `case_sensitivity`, `identity_file`, `store_permissions`, `key_wrapping`, `core_dumps`, `remotes`, `remote_gc`, `ssh`, `claude_code`, `codex`, `hooks`, `inotify`. `doctor` exits 1 when any check fails.
+`doctor --json` prints `{"checks": [{"name", "status", "detail", "hint"}]}`, where `status` is `ok`, `warn` or `fail`, `hint` may be `null`, and the names, in order, are: `version`, `store_space`, `filesystems`, `reflink`, `case_sensitivity`, `identity_file`, `store_permissions`, `key_wrapping`, `core_dumps`, `remotes`, `remote_gc`, (with `doctor --remote <name>` on an `s3://` remote: `bucket_hardening` with the two `aws s3api` commands to check versioning and Object Lock), `ssh`, `claude_code`, `codex`, `hooks`, `inotify`. `doctor` exits 1 when any check fails.

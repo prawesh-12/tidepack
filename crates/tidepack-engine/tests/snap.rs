@@ -18,6 +18,15 @@ use tidepack_scan::ScanRules;
 use tidepack_store::{InitParams, Store};
 use tidepack_testkit::TestEnv;
 
+/// The entry at `path` under `root`, via the public tree walk.
+fn entry_at(engine: &Engine, root: ObjectId, path: &[u8]) -> Option<Entry> {
+    engine.walk_tree(root).find_map(|item| {
+        item.ok()
+            .filter(|(found, _)| found == path)
+            .map(|(_, entry)| entry)
+    })
+}
+
 fn engine(env: &TestEnv) -> Engine {
     let identity = age::pq::Identity::generate();
     let store = Store::init(
@@ -185,7 +194,7 @@ fn empty_folders_kept() {
             .unwrap(),
     );
     let root = engine.store().get_snapshot(&id).unwrap().root;
-    let Some(Entry::Dir { tree, .. }) = engine.tree_at(root, b"logs/archive").unwrap() else {
+    let Some(Entry::Dir { tree, .. }) = entry_at(&engine, root, b"logs/archive") else {
         panic!("empty folder missing");
     };
     assert!(engine.store().get_tree(&tree).unwrap().is_empty());
@@ -365,8 +374,10 @@ fn walk_tree_order_is_bytes() {
     let env = TestEnv::new();
     let engine = engine(&env);
     let ws = env.workspace("w");
+    // No B.txt/b.txt pair: case-insensitive filesystems (APFS by
+    // default) would collapse them into one file.
     for path in [
-        "b.txt",
+        "d.txt",
         "B.txt",
         "a/z.txt",
         "a/b/c.txt",
@@ -394,14 +405,14 @@ fn walk_tree_order_is_bytes() {
             "a/b/c.txt",
             "a/z.txt",
             "a-b.txt",
-            "b.txt",
+            "d.txt",
             "\u{e9}.txt"
         ]
     );
 }
 
 #[test]
-fn tree_at_finds_nested() {
+fn walk_tree_lookup_by_path() {
     let env = TestEnv::new();
     let engine = engine(&env);
     let ws = env.workspace("w");
@@ -414,20 +425,108 @@ fn tree_at_finds_nested() {
     );
     let root = engine.store().get_snapshot(&id).unwrap().root;
     assert!(matches!(
-        engine.tree_at(root, b"a/b/c.txt").unwrap(),
+        entry_at(&engine, root, b"a/b/c.txt"),
         Some(Entry::File { size: 4, .. })
     ));
     assert!(matches!(
-        engine.tree_at(root, b"a/b/link").unwrap(),
+        entry_at(&engine, root, b"a/b/link"),
         Some(Entry::Symlink { target, .. }) if target == b"c.txt"
     ));
     assert!(matches!(
-        engine.tree_at(root, b"a/b").unwrap(),
+        entry_at(&engine, root, b"a/b"),
         Some(Entry::Dir { .. })
     ));
-    assert_eq!(engine.tree_at(root, b"a/missing").unwrap(), None);
-    assert_eq!(
-        engine.tree_at(root, b"a/b/c.txt/under-a-file").unwrap(),
-        None
+    assert_eq!(entry_at(&engine, root, b"a/missing"), None);
+    assert_eq!(entry_at(&engine, root, b"a/b/c.txt/under-a-file"), None);
+}
+
+/// Capture the test environment's Claude sessions into the store and
+/// return the sessions tree id.
+fn capture_sessions(env: &TestEnv, engine: &Engine, ws: &Path) -> Option<ObjectId> {
+    let owned = tidepack_agents::adapters(&env.paths());
+    let refs: Vec<&dyn tidepack_agents::SessionAdapter> =
+        owned.iter().map(|a| a.as_ref()).collect();
+    let store = engine.store().clone();
+    let files = tidepack_agents::capture_files(&refs, ws, &[]).unwrap()?;
+    let txn = store.begin_write().unwrap();
+    let id = tidepack_agents::put_captured(&store, &txn, &files).unwrap();
+    txn.commit(tidepack_store::CommitRequest::default())
+        .unwrap();
+    Some(id)
+}
+
+fn claude_session(env: &TestEnv, ws: &Path) {
+    let cwd = ws.to_string_lossy().into_owned();
+    let folder = env
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(tidepack_agents::claude::encode_workspace_path(ws));
+    write(
+        &folder,
+        "sid-1.jsonl",
+        format!(
+            "{{\"sessionId\":\"sid-1\",\"cwd\":\"{cwd}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"lorem\"}}}}\n"
+        )
+        .as_bytes(),
     );
+}
+
+#[test]
+fn snap_captures_sessions() {
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("shop-api");
+    write(&ws, "a.txt", b"one");
+    claude_session(&env, &ws);
+    let sessions = capture_sessions(&env, &engine, &ws).expect("sessions captured");
+    let mut opts = options(SnapMethod::Hook);
+    opts.sessions = Some(sessions);
+    let (id, _) = created(engine.snap(&checkout(&ws), opts, &NoProgress).unwrap());
+    let snapshot = engine.store().get_snapshot(&id).unwrap();
+    assert_eq!(snapshot.sessions, Some(sessions));
+    let paths: Vec<String> = engine
+        .walk_tree(sessions)
+        .map(|item| String::from_utf8(item.unwrap().0).unwrap())
+        .collect();
+    assert!(paths.contains(&"manifest.json".to_owned()), "{paths:?}");
+    assert!(
+        paths.contains(&"claude/sid-1.jsonl".to_owned()),
+        "{paths:?}"
+    );
+    let manifest_entry = entry_at(&engine, sessions, b"manifest.json").expect("manifest in tree");
+    let Entry::File { chunks, .. } = manifest_entry else {
+        panic!("manifest is a file");
+    };
+    let bytes: Vec<u8> = chunks
+        .iter()
+        .flat_map(|c| engine.store().get(c).unwrap())
+        .collect();
+    let manifest = tidepack_agents::Manifest::from_bytes(&bytes).unwrap();
+    let claude = manifest.agent(tidepack_agents::AgentKind::Claude).unwrap();
+    assert_eq!(claude.last_session_id.as_deref(), Some("sid-1"));
+    assert_eq!(claude.sessions[0].id, "sid-1");
+}
+
+#[test]
+fn sessions_unchanged_no_new_snapshot() {
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("shop-api");
+    write(&ws, "a.txt", b"one");
+    claude_session(&env, &ws);
+    let sessions = capture_sessions(&env, &engine, &ws).unwrap();
+    let mut opts = options(SnapMethod::Hook);
+    opts.sessions = Some(sessions);
+    let first_sessions = sessions;
+    let (id, _) = created(engine.snap(&checkout(&ws), opts, &NoProgress).unwrap());
+    // Nothing changed on disk or in the captured sessions: no new snapshot.
+    let sessions = capture_sessions(&env, &engine, &ws).unwrap();
+    assert_eq!(sessions, first_sessions);
+    let mut opts2 = options(SnapMethod::Hook);
+    opts2.sessions = Some(sessions);
+    match engine.snap(&checkout(&ws), opts2, &NoProgress).unwrap() {
+        SnapOutcome::NoChanges { head } => assert_eq!(head, id),
+        other => panic!("expected no new snapshot, got {other:?}"),
+    }
 }

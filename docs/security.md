@@ -22,7 +22,7 @@ This page says what Tidepack protects, from whom, and what it can't protect. If 
 ## What storage can see
 | Hidden | Visible |
 |---|---|
-| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the workspace name | Number of packs and their padded sizes; when uploads happen; padded object sizes (an SSH remote's index); which objects are equal (same keyed id); which packs hold trees; ref version and fence numbers, the owning machine's random id and its lease expiry on SSH remotes (needed for compare-and-swap with fencing) |
+| File contents, names, folder layout, symlink targets, agent sessions, snapshot messages, machine names, ref names, the workspace name | Number of packs and their padded sizes; when uploads happen; padded object sizes (an SSH remote's index); which objects are equal (same keyed id); which packs hold trees; ref version and fence numbers, the owning machine's random id and its lease expiry on SSH remotes (needed for compare-and-swap with fencing); on bucket remotes, object timestamps (`last_modified`) and object counts |
 
 Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.org/popets/2019/popets-2019-0056.php)): a size reveals only `O(log log n)` bits, at most 12% extra space.
 

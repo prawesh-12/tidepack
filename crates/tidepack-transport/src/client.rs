@@ -349,8 +349,12 @@ impl Inner {
             .rev()
             .find(|line| !line.trim().is_empty())
             .map(str::trim)
-            .unwrap_or_default()
-            .to_owned();
+            .map(|line| {
+                // Remote stderr is attacker-controlled text that lands
+                // in our error messages: strip control characters.
+                line.chars().filter(|c| !c.is_control()).collect::<String>()
+            })
+            .unwrap_or_default();
         if !replied {
             if self.peer == Peer::Ssh && status == Some(255) {
                 let detail = if last_line.is_empty() {
@@ -686,6 +690,76 @@ impl Remote for StreamRemote {
             lease_id: lease_held.id,
         };
         Self::ok(self.call(&request, Vec::new()).await?.0)?;
+        Ok(())
+    }
+
+    async fn gc_mark(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        let request = Request::GcMark {
+            pack_ids: pack_ids.iter().map(|id| id.to_string()).collect(),
+        };
+        let ok = Self::ok(self.call(&request, Vec::new()).await?.0)?;
+        let rows = ok
+            .gc_marks
+            .ok_or_else(|| corrupt("gc_mark reply has no marks".to_owned()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, marked) in rows {
+            let pack: PackId = id
+                .parse()
+                .map_err(|_| corrupt("gc_mark reply has a bad pack id".to_owned()))?;
+            out.push((pack, marked));
+        }
+        Ok(out)
+    }
+
+    async fn gc_marks(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        let request = Request::GcMarks {
+            pack_ids: pack_ids.iter().map(|id| id.to_string()).collect(),
+        };
+        let ok = Self::ok(self.call(&request, Vec::new()).await?.0)?;
+        let rows = ok
+            .gc_marks
+            .ok_or_else(|| corrupt("gc_marks reply has no marks".to_owned()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, marked) in rows {
+            let pack: PackId = id
+                .parse()
+                .map_err(|_| corrupt("gc_marks reply has a bad pack id".to_owned()))?;
+            out.push((pack, marked));
+        }
+        Ok(out)
+    }
+
+    async fn gc_sweep(
+        &self,
+        pack_ids: &[PackId],
+        grace_ms: u64,
+    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
+        let request = Request::GcSweep {
+            pack_ids: pack_ids.iter().map(|id| id.to_string()).collect(),
+            grace_ms,
+        };
+        let ok = Self::ok(self.call(&request, Vec::new()).await?.0)?;
+        let parse_pack = |text: &str| -> Result<PackId> {
+            text.parse()
+                .map_err(|_| corrupt("gc_sweep reply has a bad pack id".to_owned()))
+        };
+        let deleted: Vec<PackId> = ok
+            .gc_deleted
+            .unwrap_or_default()
+            .iter()
+            .map(|id| parse_pack(id))
+            .collect::<Result<_, _>>()?;
+        let kept: Vec<(PackId, String)> = ok
+            .gc_kept
+            .unwrap_or_default()
+            .iter()
+            .map(|(id, why)| -> Result<(PackId, String)> { Ok((parse_pack(id)?, why.clone())) })
+            .collect::<Result<_, _>>()?;
+        Ok((deleted, kept))
+    }
+
+    async fn gc_delete_repo(&self) -> Result<()> {
+        Self::ok(self.call(&Request::GcDeleteRepo {}, Vec::new()).await?.0)?;
         Ok(())
     }
 

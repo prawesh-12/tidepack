@@ -200,4 +200,44 @@ impl Remote for LocalRemote {
     async fn release_lease(&self, lease: Lease) -> Result<()> {
         self.with(move |side| side.release_lease(&lease.id)).await
     }
+
+    async fn gc_mark(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        let ids = pack_ids.to_vec();
+        let now = tidepack_store::store::now_ms();
+        self.with(move |side| side.gc_mark(&ids, now)).await
+    }
+
+    async fn gc_marks(&self, pack_ids: &[PackId]) -> Result<Vec<(PackId, u64)>> {
+        let ids = pack_ids.to_vec();
+        self.with(move |side| side.gc_marks(&ids)).await
+    }
+
+    async fn gc_sweep(
+        &self,
+        pack_ids: &[PackId],
+        grace_ms: u64,
+    ) -> Result<(Vec<PackId>, Vec<(PackId, String)>)> {
+        let ids = pack_ids.to_vec();
+        let now = tidepack_store::store::now_ms();
+        self.with(move |side| side.gc_sweep(&ids, grace_ms, now))
+            .await
+    }
+
+    async fn gc_delete_repo(&self) -> Result<()> {
+        // The session's side is dropped with the repository; the next
+        // call reopens (and finds nothing).
+        let session = self.session.clone();
+        blocking(move || {
+            let mut session = session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let side = session.side.as_mut().ok_or_else(|| {
+                tidepack_store::StoreError::NoStore("no repository open on this remote".to_owned())
+            })?;
+            side.drop_repo()?;
+            session.side = None;
+            Ok(())
+        })
+        .await
+    }
 }

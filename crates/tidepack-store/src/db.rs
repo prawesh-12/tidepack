@@ -186,6 +186,14 @@ pub struct CheckoutRow {
     pub created_at: u64,
 }
 
+/// One upload lease row: when it was taken and when it runs out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseRow {
+    pub id: String,
+    pub created_ms: u64,
+    pub expires_ms: u64,
+}
+
 /// One file's stat-cache row: the stat result a file's chunks were computed from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatRow {
@@ -267,6 +275,22 @@ impl MetaDb {
             migrate(&mut conn, version)?;
         }
         Self::from_conn(conn, false)
+    }
+
+    /// Open an existing `meta.db` strictly read-only: no journal
+    /// mode changes, no migrations, no writes of any kind. For
+    /// `serve --read-only`, whose reads must work on a read-only
+    /// filesystem and never modify the store.
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(StoreError::NoStore(path.display().to_string()));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", "30000")?;
+        Self::from_conn(conn, true)
     }
 
     fn from_conn(conn: Connection, read_only: bool) -> Result<Self> {
@@ -439,6 +463,193 @@ impl MetaDb {
             row.get::<_, Vec<u8>>(0)
         })?;
         rows.map(|row| blob_id(&row?)).collect()
+    }
+
+    /// Every checkout row, sorted by path.
+    pub fn list_checkouts(&self) -> Result<Vec<CheckoutRow>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT path, ref_name, created_at FROM checkouts ORDER BY path")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (path, ref_name, created_at) = row?;
+            out.push(CheckoutRow {
+                path,
+                ref_name: RefName::parse(&ref_name)
+                    .map_err(|_| StoreError::corrupt(None, None, "checkout has a bad ref name"))?,
+                created_at: created_at as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The remote keys (`remote_refs.remote`) this machine has synced
+    /// with, sorted. These are URLs in normal form.
+    pub fn seen_remotes(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT remote FROM remote_refs ORDER BY remote")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
+    }
+
+    /// The plaintext lease expiry of a ref on this (local) store: the
+    /// outer `None` when the ref does not exist, the inner `None` when it
+    /// has no owner lease.
+    pub fn ref_lease_expires_ms(
+        &self,
+        name: &RefName,
+        crypto: &RepoCrypto,
+    ) -> Result<Option<Option<u64>>> {
+        let hidden = hidden_ref_name(&crypto.keys, name);
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT lease_expires_ms FROM refs WHERE hidden = ?1")?;
+        let row = stmt
+            .query_row([hidden.as_slice()], |row| row.get::<_, Option<i64>>(0))
+            .optional()?;
+        Ok(row.map(|expiry| expiry.map(|ms| ms as u64)))
+    }
+
+    /// Every snapshot row, in no particular order.
+    pub fn snapshot_rows_all(&self) -> Result<Vec<SnapshotRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, root, first_parent, log_parent, created_at_ms, machine_name, message, method
+             FROM snapshots",
+        )?;
+        let rows = stmt.query_map([], snapshot_from_row)?;
+        rows.map(|row| row?).collect()
+    }
+
+    /// Every pack row: id, whether it is a tree pack, and its file size.
+    pub fn pack_rows(&self) -> Result<Vec<crate::storage::PackInfo>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT pack_id, size, is_tree FROM packs ORDER BY pack_id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, size, is_tree) = row?;
+            out.push(crate::storage::PackInfo {
+                id: PackId(
+                    id.try_into()
+                        .map_err(|_| StoreError::corrupt(None, None, "packs row has a bad id"))?,
+                ),
+                size: size as u64,
+                is_tree,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every object row as (id, pack, stored length).
+    pub fn all_objects(&self) -> Result<Vec<(ObjectId, PackId, u32)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, pack_id, stored_len FROM objects")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, pack, len) = row?;
+            out.push((
+                blob_id(&id)?,
+                PackId(
+                    pack.try_into().map_err(|_| {
+                        StoreError::corrupt(None, None, "objects row has a bad pack")
+                    })?,
+                ),
+                u32::try_from(len)
+                    .map_err(|_| StoreError::corrupt(None, None, "objects row has a bad length"))?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The gc candidates: pack id and when it was marked.
+    pub fn gc_candidates(&self) -> Result<Vec<(PackId, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT pack_id, marked_ms FROM gc_candidates ORDER BY pack_id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, marked) = row?;
+            out.push((
+                PackId(id.try_into().map_err(|_| {
+                    StoreError::corrupt(None, None, "gc_candidates has a bad pack id")
+                })?),
+                marked,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Upload leases recorded in this store.
+    pub fn leases(&self) -> Result<Vec<LeaseRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT lease_id, created_ms, expires_ms FROM leases ORDER BY lease_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LeaseRow {
+                id: row.get(0)?,
+                created_ms: row.get::<_, i64>(1)? as u64,
+                expires_ms: row.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Distinct snapshots named in `remote_refs` (what remotes are known
+    /// to hold).
+    pub fn remote_ref_snapshots(&self) -> Result<Vec<ObjectId>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT snapshot FROM remote_refs")?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| blob_id(&row?)).collect()
+    }
+
+    /// One `meta` value by key.
+    pub fn meta_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?;
+        stmt.query_row([key], |row| row.get::<_, Vec<u8>>(0))
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// How many packs this machine believes one remote holds.
+    pub fn remote_pack_count(&self, remote: &str) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT count(*) FROM remote_packs WHERE remote = ?1",
+            [remote],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn checkout(&self, path: &[u8]) -> Result<Option<CheckoutRow>> {

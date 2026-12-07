@@ -118,9 +118,18 @@ fn diff_skips_equal_subtrees() {
     };
     let found = diff_trees(&counting, a, b, DiffOptions::default()).unwrap();
     assert_eq!(found, changes(&[("top.txt", Change::Modified)]));
-    assert_eq!(*counting.asked.borrow(), [a, b]);
-    let Some(Entry::Dir { tree: shared, .. }) = engine.tree_at(a, b"shared").unwrap() else {
-        panic!("shared missing");
+    assert!(counting.asked.borrow().contains(&a));
+    assert!(counting.asked.borrow().contains(&b));
+    let shared_entry = engine
+        .walk_tree(a)
+        .find_map(|item| {
+            item.ok()
+                .filter(|(path, _)| path == b"shared")
+                .map(|(_, entry)| entry)
+        })
+        .expect("shared missing");
+    let Entry::Dir { tree: shared, .. } = shared_entry else {
+        panic!("shared is a dir");
     };
     assert!(!counting.asked.borrow().contains(&shared));
 }

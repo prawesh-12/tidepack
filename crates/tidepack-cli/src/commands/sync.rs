@@ -15,7 +15,10 @@ use tidepack_transport::{
     SyncTarget, change_owner, connect, list_remote_refs, pull, push, serve,
 };
 
-use crate::cli::{RefsArgs, RemoteCommand, ServeArgs, SyncArgs, TakeArgs};
+use tidepack_core::ObjectId;
+use tidepack_scan::{AllowList, Finding, scan_snapshots};
+
+use crate::cli::{PushArgs, RefsArgs, RemoteCommand, ServeArgs, SyncArgs, TakeArgs};
 use crate::config::{self, CONFIG_FILE, RemoteSection};
 use crate::context::Context;
 use crate::exit::Hinted;
@@ -35,7 +38,7 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
             let parsed = RemoteUrl::parse(&url).map_err(|error| {
                 Hinted::error(
                     error.to_string(),
-                    "write ssh://[user@]host[:port][/path] or file:///abs/path",
+                    "write ssh://[user@]host[:port][/path], file:///abs/path or s3://bucket/prefix",
                 )
             })?;
             if let Some(remote_bin) = &remote_bin {
@@ -103,7 +106,7 @@ fn no_such_remote(name: &str) -> anyhow::Error {
 }
 
 /// The remote a command names, or the only one there is.
-fn pick_remote(
+pub(crate) fn pick_remote(
     remotes: &std::collections::BTreeMap<String, RemoteSection>,
     name: Option<&str>,
 ) -> Result<(String, RemoteSection)> {
@@ -128,22 +131,23 @@ fn pick_remote(
 }
 
 /// Everything push and pull need: the open workspace, the remote, the ref.
-struct Session {
-    opened: crate::context::Opened,
-    url: RemoteUrl,
-    remote: Arc<dyn Remote>,
-    remote_name: String,
-    ref_name: RefName,
+pub(crate) struct Session {
+    pub(crate) opened: crate::context::Opened,
+    pub(crate) url: RemoteUrl,
+    pub(crate) remote: Arc<dyn Remote>,
+    pub(crate) remote_name: String,
+    pub(crate) ref_name: RefName,
+    pub(crate) secrets_allow: Vec<String>,
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("cannot start the async runtime")
 }
 
-fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
+pub(crate) fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
     let workspace = config::discover(&context.start_dir()?)?;
     let (remote_name, section) = pick_remote(&workspace.config.remotes, args.remote.as_deref())?;
     let url = RemoteUrl::parse(&section.url).map_err(|error| {
@@ -168,6 +172,7 @@ fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
             .filter(|value| !value.trim().is_empty()),
         remote_bin: section.remote_bin.clone(),
         local_bin: Some(std::env::current_exe().context("cannot find this tidepack binary")?),
+        crypto: Some(opened.engine.store().crypto().clone()),
     };
     let remote = connect(&url, &options)?;
     Ok(Session {
@@ -176,13 +181,134 @@ fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
         remote,
         remote_name,
         ref_name,
+        secrets_allow: workspace.config.secrets.allow.clone(),
     })
 }
 
-pub fn push_command(context: &Context, args: SyncArgs) -> Result<()> {
+/// Scan what this push would send, against what the remote last had.
+/// Allowed findings are noted; blocked ones stop the push (exit 5) with
+/// redacted output only. Returns the outcome for the success report.
+pub fn scan_before_push(
+    store: &tidepack_store::Store,
+    remote_key: &str,
+    ref_name: &RefName,
+    allow_patterns: &[String],
+    out: &crate::output::Out,
+) -> Result<(tidepack_scan::ScanOutcome, Option<ObjectId>)> {
+    let allow = AllowList::new(allow_patterns).map_err(|error| {
+        Hinted::error(
+            error.to_string(),
+            "fix the glob in --allow-secret or [secrets] allow",
+        )
+    })?;
+    let key = remote_key;
+    let name = ref_name;
+    let local = store.db().read_ref(name, store.crypto())?;
+    let Some(local) = local else {
+        // Nothing to scan; the push reports the missing ref.
+        return Ok((tidepack_scan::ScanOutcome::default(), None));
+    };
+    let scanned_head = local.snapshot;
+    let seen = store.seen_remote_ref(key, name)?;
+    let base = seen.map(|seen| seen.snapshot);
+    // The snapshots being pushed: this ref's line back to (not including)
+    // the one the remote had, or to the beginning.
+    let mut chain: Vec<ObjectId> = Vec::new();
+    let mut current = Some(local.snapshot);
+    while let Some(id) = current {
+        if Some(id) == base || chain.len() >= 100_000 {
+            break;
+        }
+        chain.push(id);
+        current = store
+            .db()
+            .snapshot_row(&id)?
+            .and_then(|row| row.first_parent);
+    }
+    chain.reverse();
+    let base = base.filter(|id| {
+        store
+            .db()
+            .snapshot_row(id)
+            .map(|row| row.is_some())
+            .unwrap_or(false)
+    });
+    let outcome = scan_snapshots(store, base, &chain, &allow)?;
+    for finding in &outcome.allowed {
+        out.warn(format!(
+            "{} allowed by the secret allow list",
+            finding.line_text()
+        ));
+    }
+    if outcome.is_blocked() {
+        if out.json {
+            out.json(&json!({
+                "blocked": true,
+                "findings": outcome.blocked.iter().map(finding_json).collect::<Vec<_>>(),
+                "allowed_secrets": outcome.allowed.iter().map(finding_json).collect::<Vec<_>>(),
+            }));
+        }
+        let mut message = format!(
+            "push blocked: {} possible secret{} in files about to leave this machine",
+            outcome.blocked.len(),
+            plural(outcome.blocked.len())
+        );
+        for finding in &outcome.blocked {
+            message.push_str(&format!("\n  {}", finding.line_text()));
+        }
+        let mut paths: Vec<&[u8]> = Vec::new();
+        for finding in &outcome.blocked {
+            if !paths.contains(&finding.path.as_slice()) {
+                paths.push(&finding.path);
+            }
+        }
+        let allows: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "--allow-secret '{}'",
+                    output::path(path).replace('\'', "'\\''")
+                )
+            })
+            .collect();
+        return Err(Hinted::blocked(
+            message,
+            format!(
+                "remove them and snap again, or allow with {}",
+                allows.join(" ")
+            ),
+        ));
+    }
+    Ok((outcome, Some(scanned_head)))
+}
+
+fn finding_json(finding: &Finding) -> serde_json::Value {
+    let mut entry = output::path_json(&finding.path);
+    entry["line"] = json!(finding.line);
+    entry["rule"] = json!(finding.rule);
+    entry["preview"] = json!(finding.preview);
+    entry["length"] = json!(finding.len);
+    entry
+}
+
+pub fn push_command(context: &Context, args: PushArgs) -> Result<()> {
     let runtime = runtime()?;
     let _entered = runtime.enter();
-    let session = start(context, &args)?;
+    let sync_args = SyncArgs {
+        remote: args.remote,
+        ref_name: args.ref_name,
+    };
+    let session = start(context, &sync_args)?;
+    // The secret scan runs before a single pack is sent.
+    let mut allow = session.secrets_allow.clone();
+    allow.extend(args.allow_secret.iter().cloned());
+    let (scan, scanned_head) = scan_before_push(
+        session.opened.engine.store(),
+        &session.url.to_string(),
+        &session.ref_name,
+        &allow,
+        &context.out,
+    )?;
     let engine = &session.opened.engine;
     // Keyed by the URL, so a renamed remote keeps what was seen of it.
     let key = session.url.to_string();
@@ -197,7 +323,10 @@ pub fn push_command(context: &Context, args: SyncArgs) -> Result<()> {
             engine.store(),
             session.remote.clone(),
             &target,
-            PushOptions::default(),
+            PushOptions {
+                expected_head: scanned_head,
+                ..PushOptions::default()
+            },
         )
         .await;
         let _ = session.remote.close().await;
@@ -233,6 +362,7 @@ pub fn push_command(context: &Context, args: SyncArgs) -> Result<()> {
         "objects_sent": report.objects_sent,
         "bytes_sent": report.bytes_sent,
         "trees_visited": report.trees_visited,
+        "allowed_secrets": scan.allowed.iter().map(finding_json).collect::<Vec<_>>(),
     }));
     Ok(())
 }
@@ -368,9 +498,49 @@ pub fn take_command(context: &Context, args: TakeArgs) -> Result<()> {
     Ok(())
 }
 
-/// `tidepack refs`: every ref with its owner, on a remote or here.
+/// `tidepack refs`: every ref with its owner, on a remote or here;
+/// `tidepack refs delete <name>`: remove one local ref.
 pub fn refs_command(context: &Context, args: RefsArgs) -> Result<()> {
     let out = &context.out;
+    if args.remote.as_deref() == Some("delete") {
+        let Some(name_text) = args.name else {
+            return Err(Hinted::error(
+                "`refs delete` needs the ref's name".to_owned(),
+                "usage: tidepack refs delete <name> (list them with tidepack refs)",
+            ));
+        };
+        let name = RefName::parse(&name_text).map_err(|error| {
+            Hinted::error(
+                format!("'{name_text}' is not a ref name: {error}"),
+                "list refs with tidepack refs",
+            )
+        })?;
+        let opened = context.open()?;
+        if opened.checkout.ref_name == name {
+            return Err(Hinted::error(
+                format!("cannot delete {name}: this workspace is on it"),
+                "run refs delete from a workspace on another ref; its snapshots stay until gc",
+            ));
+        }
+        let store = opened.engine.store();
+        if !store.delete_ref(&name)? {
+            return Err(Hinted::error(
+                format!("no ref named {name} in this store"),
+                "list refs with tidepack refs",
+            ));
+        }
+        out.line(format!(
+            "deleted ref {name}; snapshots it pointed at stay until gc forgets them"
+        ));
+        out.json(&json!({ "deleted": name.as_str() }));
+        return Ok(());
+    }
+    if args.name.is_some() {
+        return Err(Hinted::error(
+            "refs takes a remote name, or `delete <name>`".to_owned(),
+            "usage: tidepack refs [remote], or tidepack refs delete <name>",
+        ));
+    }
     let Some(remote_name) = args.remote else {
         let opened = context.open()?;
         let store = opened.engine.store();

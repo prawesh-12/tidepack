@@ -114,6 +114,29 @@ pub fn open_ref_record(
     sealed: &[u8],
 ) -> Result<RefState> {
     let tampered = |reason: &str| StoreError::corrupt(None, None, format!("ref record {reason}"));
+    let state = open_ref_record_body(crypto, hidden, sealed)?;
+    if expect_name.is_some_and(|n| *n != state.name) {
+        return Err(tampered("belongs to another ref"));
+    }
+    if state.version != version || state.fence != fence {
+        return Err(tampered("numbers do not match its row"));
+    }
+    if state.owner.as_deref() != owner {
+        return Err(tampered("owner does not match its row"));
+    }
+    Ok(state)
+}
+
+/// Open a sealed ref record with no plaintext row beside it, as object
+/// storage keeps one: the record's own numbers are the state. The hidden
+/// name, repository and format version are still checked, so a record
+/// sealed for another ref or repository is refused.
+pub fn open_ref_record_body(
+    crypto: &RepoCrypto,
+    hidden: &[u8; 32],
+    sealed: &[u8],
+) -> Result<RefState> {
+    let tampered = |reason: &str| StoreError::corrupt(None, None, format!("ref record {reason}"));
     let body = open_record(
         &crypto.keys,
         crypto.repo_id,
@@ -128,14 +151,8 @@ pub fn open_ref_record(
         return Err(tampered("has the wrong version or repository"));
     }
     let name = RefName::parse(&record.name).map_err(|_| tampered("names an invalid ref"))?;
-    if hidden_ref_name(&crypto.keys, &name) != *hidden || expect_name.is_some_and(|n| *n != name) {
+    if hidden_ref_name(&crypto.keys, &name) != *hidden {
         return Err(tampered("belongs to another ref"));
-    }
-    if record.version != version || record.fence != fence {
-        return Err(tampered("numbers do not match its row"));
-    }
-    if record.owner.as_deref() != owner {
-        return Err(tampered("owner does not match its row"));
     }
     let snapshot = record
         .snapshot
@@ -144,8 +161,8 @@ pub fn open_ref_record(
     Ok(RefState {
         name,
         snapshot,
-        version,
-        fence,
+        version: record.version,
+        fence: record.fence,
         owner: record.owner,
         owner_name: record.owner_name,
         lease_ms: record.lease_ms,

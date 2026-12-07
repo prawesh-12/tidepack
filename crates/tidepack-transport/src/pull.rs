@@ -103,76 +103,86 @@ pub async fn pull(
             return Err(SyncError::ChainTooLong(MAX_CHAIN));
         }
         let mut fetched = None;
-        fetcher
+        match fetcher
             .fetch(&[id], ObjectKind::Snapshot, |id, stored, plain| {
                 let snapshot = Snapshot::decode(&plain)
                     .map_err(|error| SyncError::corrupt(format!("snapshot {id}: {error}")))?;
                 fetched = Some((snapshot, stored));
                 Ok(())
             })
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            // An ancestor the remote no longer holds (retention forgot
+            // it there) ends the chain: the head and everything fetched
+            // so far are verified and importable without it. The head
+            // itself missing is still an error.
+            Err(SyncError::RemoteIncomplete { .. }) if !chain.is_empty() => break,
+            Err(error) => return Err(error),
+        }
         let (snapshot, stored) =
             fetched.ok_or_else(|| SyncError::corrupt("snapshot fetch returned nothing"))?;
         next = snapshot.parents.first().copied();
         chain.push((id, snapshot, stored));
     }
-    chain.reverse();
-
-    // Everything goes into one write transaction; nothing is recorded
-    // unless all of it verified.
-    let txn = store.begin_write()?;
-    let mut roots = Vec::new();
-    for (id, snapshot, stored) in &chain {
-        txn.put_stored(StoredEntry {
-            id: *id,
-            kind: ObjectKind::Snapshot,
-            stored: stored.clone(),
-        })?;
-        roots.push(snapshot.root);
-        roots.extend(snapshot.sessions);
-    }
-
-    // Trees, level by level, then the chunks they name.
+    // `chain` is head-first here. Fetch each snapshot's closure (its
+    // trees, then their chunks) head-first, keeping a snapshot only
+    // when its whole closure verifies. A remote gc can leave an
+    // ancestor snapshot object in a mixed pack while sweeping the
+    // packs holding its trees or chunks; that ancestor (and everything
+    // older) truncates the chain instead of failing the pull, because
+    // the head and every snapshot kept above it are complete. The head
+    // itself incomplete is still an error.
+    //
+    // Objects are written in short transactions as they verify, never
+    // holding the store lock across network fetches (a pull would
+    // otherwise stall every snap and hook turn for its whole
+    // duration). Rows and the ref move only in the final transaction
+    // below, so a crash mid-pull leaves at worst unreferenced
+    // objects for gc. No snapshot ever points at missing bytes.
+    // Trees fetched for a truncated snapshot likewise stay as
+    // unreferenced objects; gc collects them.
     let mut seen_trees: HashSet<ObjectId> = HashSet::new();
     let mut seen_chunks: HashSet<ObjectId> = HashSet::new();
-    let mut chunks = Vec::new();
-    let mut frontier = absent(store, roots.into_iter().filter(|id| seen_trees.insert(*id)))?;
-    while !frontier.is_empty() {
-        let mut found = Vec::new();
-        fetcher
-            .fetch(&frontier, ObjectKind::Tree, |id, stored, plain| {
-                let tree = Tree::decode(&plain)
-                    .map_err(|error| SyncError::corrupt(format!("tree {id}: {error}")))?;
-                for entry in tree.entries() {
-                    match entry {
-                        Entry::Dir { tree, .. } if seen_trees.insert(*tree) => found.push(*tree),
-                        Entry::File { chunks: ids, .. } => {
-                            chunks.extend(ids.iter().copied().filter(|id| seen_chunks.insert(*id)))
-                        }
-                        _ => {}
-                    }
-                }
-                txn.put_stored(StoredEntry {
-                    id,
-                    kind: ObjectKind::Tree,
-                    stored,
+    let mut kept: Vec<(ObjectId, Snapshot, Vec<u8>)> = Vec::new();
+    let mut pending: Vec<StoredEntry> = Vec::new();
+    let mut pending_bytes: u64 = 0;
+    let mut sink = |entry: StoredEntry| -> Result<()> {
+        pending_bytes += entry.stored.len() as u64;
+        pending.push(entry);
+        if pending.len() >= 1024 || pending_bytes >= 64 * 1024 * 1024 {
+            flush_pending(store, &mut pending)?;
+            pending_bytes = 0;
+        }
+        Ok(())
+    };
+    for (id, snapshot, stored) in &chain {
+        let closure = fetch_closure(
+            store,
+            &mut fetcher,
+            &mut sink,
+            snapshot,
+            &mut seen_trees,
+            &mut seen_chunks,
+        )
+        .await;
+        match closure {
+            Ok(()) => {
+                sink(StoredEntry {
+                    id: *id,
+                    kind: ObjectKind::Snapshot,
+                    stored: stored.clone(),
                 })?;
-                Ok(())
-            })
-            .await?;
-        frontier = absent(store, found)?;
+                kept.push((*id, snapshot.clone(), stored.clone()));
+            }
+            Err(SyncError::RemoteIncomplete { .. }) if !kept.is_empty() => break,
+            Err(error) => return Err(error),
+        }
     }
-    let chunks = absent(store, chunks)?;
-    fetcher
-        .fetch(&chunks, ObjectKind::Chunk, |id, stored, _| {
-            txn.put_stored(StoredEntry {
-                id,
-                kind: ObjectKind::Chunk,
-                stored,
-            })?;
-            Ok(())
-        })
-        .await?;
+    flush_pending(store, &mut pending)?;
+    // Oldest first for the import below.
+    kept.reverse();
+    let chain = kept;
 
     // The local ref: forward when it has nothing the remote lacks;
     // otherwise its head is kept under a side ref first.
@@ -250,7 +260,7 @@ pub async fn pull(
             method: snapshot.method,
         })
         .collect();
-    let committed = txn.commit(CommitRequest {
+    let committed = store.begin_write()?.commit(CommitRequest {
         ref_update: Some(ref_update),
         extra_ref_updates: extra,
         imported,
@@ -267,6 +277,80 @@ pub async fn pull(
     report.objects_fetched = fetcher.objects;
     report.bytes_fetched = fetcher.bytes;
     Ok(report)
+}
+
+/// Write buffered objects in one short transaction (the store lock
+/// is held only for this commit, never across a fetch).
+fn flush_pending(store: &Store, pending: &mut Vec<StoredEntry>) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let txn = store.begin_write()?;
+    for entry in pending.drain(..) {
+        txn.put_stored(entry)?;
+    }
+    txn.commit(CommitRequest::default())?;
+    Ok(())
+}
+
+/// Fetch every tree and chunk `snapshot` needs that this store (and
+/// the running transaction, tracked by the `seen` sets) lacks.
+/// `RemoteIncomplete` means the remote no longer holds something this
+/// snapshot needs; the caller decides whether that truncates the
+/// chain or fails the pull.
+async fn fetch_closure(
+    store: &Store,
+    fetcher: &mut Fetcher<'_>,
+    sink: &mut dyn FnMut(StoredEntry) -> Result<()>,
+    snapshot: &Snapshot,
+    seen_trees: &mut HashSet<ObjectId>,
+    seen_chunks: &mut HashSet<ObjectId>,
+) -> Result<()> {
+    let mut roots = vec![snapshot.root];
+    if let Some(sessions) = snapshot.sessions {
+        roots.push(sessions);
+    }
+    let mut chunks: Vec<ObjectId> = Vec::new();
+    let mut frontier = absent(store, roots.into_iter().filter(|id| seen_trees.insert(*id)))?;
+    while !frontier.is_empty() {
+        let mut found = Vec::new();
+        fetcher
+            .fetch(&frontier, ObjectKind::Tree, |id, stored, plain| {
+                let tree = Tree::decode(&plain)
+                    .map_err(|error| SyncError::corrupt(format!("tree {id}: {error}")))?;
+                for entry in tree.entries() {
+                    match entry {
+                        Entry::Dir { tree, .. } if seen_trees.insert(*tree) => found.push(*tree),
+                        Entry::File { chunks: ids, .. } => chunks.extend(
+                            ids.iter()
+                                .copied()
+                                .filter(|chunk| seen_chunks.insert(*chunk)),
+                        ),
+                        _ => {}
+                    }
+                }
+                sink(StoredEntry {
+                    id,
+                    kind: ObjectKind::Tree,
+                    stored,
+                })?;
+                Ok(())
+            })
+            .await?;
+        frontier = absent(store, found)?;
+    }
+    let chunks = absent(store, chunks)?;
+    fetcher
+        .fetch(&chunks, ObjectKind::Chunk, |id, stored, _| {
+            sink(StoredEntry {
+                id,
+                kind: ObjectKind::Chunk,
+                stored,
+            })?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
 }
 
 /// The ids this store doesn't hold.

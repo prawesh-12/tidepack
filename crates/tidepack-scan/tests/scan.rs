@@ -298,14 +298,13 @@ fn skips_fifo_and_socket_with_warning() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     write(root, "plain.txt", "x");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        root.join("pipe"),
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    // mkfifo(1) instead of rustix::fs::mknodat, which does not exist
+    // on macOS (the scan test suite must compile there too).
+    let status = std::process::Command::new("mkfifo")
+        .arg(root.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
     let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
     let result = scan(root, &ScanRules::default()).unwrap();
     let paths: Vec<&[u8]> = result

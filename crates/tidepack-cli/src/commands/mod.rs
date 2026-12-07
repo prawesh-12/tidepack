@@ -3,8 +3,12 @@
 mod changes;
 mod doctor;
 mod fork;
+mod gc;
+mod handoff;
+mod hooks;
 mod init;
 pub mod key;
+mod shell_init;
 mod snapshots;
 mod sync;
 mod verify;
@@ -23,7 +27,13 @@ pub fn run(cli: Cli) -> Result<()> {
     let context = Context::new(cli.global);
     match cli.command {
         Command::Init(args) => init::run(&context, args),
-        Command::Snap(args) => snapshots::snap(&context, args),
+        Command::Snap(args) => {
+            if args.hook.is_some() {
+                hooks::hook_snap(&context, &args)
+            } else {
+                snapshots::snap(&context, args)
+            }
+        }
         Command::Log(args) => snapshots::log(&context, args),
         Command::Show(args) => snapshots::show(&context, args),
         Command::Status => snapshots::status(&context),
@@ -32,13 +42,19 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Key(command) => key::run(&context, command),
         Command::Verify(args) => verify::run(&context, args),
         Command::Fork(args) => fork::run(&context, args),
-        Command::Doctor => doctor::run(&context),
+        Command::Doctor(args) => doctor::run(&context, args),
         Command::Remote(command) => sync::remote(&context, command),
         Command::Push(args) => sync::push_command(&context, args),
         Command::Pull(args) => sync::pull_command(&context, args),
         Command::Serve(args) => sync::serve_command(&context, args),
         Command::Take(args) => sync::take_command(&context, args),
         Command::Refs(args) => sync::refs_command(&context, args),
+        Command::Handoff(args) => handoff::handoff_command(&context, args),
+        Command::Resume(args) => handoff::resume_command(&context, args),
+        Command::Hooks(command) => hooks::run(&context, command),
+        Command::Gc(args) => gc::gc_command(&context, args),
+        Command::Rekey(args) => gc::rekey_command(&context, args),
+        Command::ShellInit(args) => shell_init::run(&context, args),
     }
 }
 

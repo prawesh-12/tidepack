@@ -60,12 +60,6 @@ impl IdKey {
         Self(bytes)
     }
 
-    /// Fixed key for tests only, behind the `testkit` feature.
-    #[cfg(any(test, feature = "testkit"))]
-    pub fn for_tests() -> Self {
-        Self([0x42; 32])
-    }
-
     pub fn id(&self, plaintext: &[u8]) -> ObjectId {
         ObjectId(*blake3::keyed_hash(&self.0, plaintext).as_bytes())
     }

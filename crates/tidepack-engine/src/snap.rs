@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use tidepack_chunk::chunk_reader;
@@ -72,6 +72,24 @@ impl Engine {
         options: SnapOptions,
         progress: &dyn Progress,
     ) -> Result<SnapOutcome> {
+        self.snap_with_lock_timeout(
+            checkout,
+            options,
+            progress,
+            tidepack_store::lock::LOCK_TIMEOUT,
+        )
+    }
+
+    /// Like [`Engine::snap`], but a busy store lock is only waited on
+    /// for `lock_timeout` (agent hooks use a short wait and skip the
+    /// turn rather than block the agent).
+    pub fn snap_with_lock_timeout(
+        &self,
+        checkout: &Checkout,
+        options: SnapOptions,
+        progress: &dyn Progress,
+        lock_timeout: Duration,
+    ) -> Result<SnapOutcome> {
         let started = Instant::now();
         let mut dest = self.destination(&checkout.ref_name)?;
 
@@ -79,13 +97,22 @@ impl Engine {
 
         progress.stage(Stage::Scanning);
         let scanned = scan(&checkout.path, &rules)?;
+        if !scanned.warnings.is_empty() {
+            tracing::warn!(
+                warnings = scanned.warnings.len(),
+                "snapshot scan skipped some paths; see the command output"
+            );
+        }
         progress.scanned(scanned.entries.len() as u64);
         let root_perm = fs::metadata(&checkout.path)?.mode() & 0o777;
         let checkout_key = Self::checkout_key(checkout);
         let cache = self.store.db().stat_cache_for(&checkout_key)?;
 
         // The store lock is taken only now, after the walk.
-        let mut txn = self.store.begin_write()?;
+        let mut txn = self.store.begin_write_with(tidepack_store::WriteOptions {
+            lock_timeout,
+            ..tidepack_store::WriteOptions::default()
+        })?;
         let counters = Counters::default();
         let mut capture = Capture {
             entries: scanned.entries,
@@ -248,6 +275,7 @@ impl Engine {
                         id,
                         stats,
                         side_ref: dest.side_ref,
+                        warnings: scanned.warnings,
                     });
                 }
                 CommitOutcome::RefConflict { current } => {

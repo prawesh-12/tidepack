@@ -1,0 +1,64 @@
+{
+  "mode": "padding",
+  "note": "stored vs plaintext for incompressible chunks: sealing + padding (compression ~0)",
+  "plain_bytes": 1334320,
+  "stored_bytes": 1378536,
+  "overhead_pct": 3.3137478266083153,
+  "by_size": [
+    {
+      "size": 1,
+      "stored_per_object": 50,
+      "overhead_pct": 4900.0
+    },
+    {
+      "size": 63,
+      "stored_per_object": 112,
+      "overhead_pct": 77.77777777777777
+    },
+    {
+      "size": 64,
+      "stored_per_object": 120,
+      "overhead_pct": 87.5
+    },
+    {
+      "size": 65,
+      "stored_per_object": 120,
+      "overhead_pct": 84.61538461538463
+    },
+    {
+      "size": 100,
+      "stored_per_object": 152,
+      "overhead_pct": 52.0
+    },
+    {
+      "size": 255,
+      "stored_per_object": 312,
+      "overhead_pct": 22.352941176470598
+    },
+    {
+      "size": 256,
+      "stored_per_object": 312,
+      "overhead_pct": 21.875
+    },
+    {
+      "size": 1000,
+      "stored_per_object": 1064,
+      "overhead_pct": 6.400000000000006
+    },
+    {
+      "size": 4096,
+      "stored_per_object": 4392,
+      "overhead_pct": 7.2265625
+    },
+    {
+      "size": 65536,
+      "stored_per_object": 67624,
+      "overhead_pct": 3.18603515625
+    },
+    {
+      "size": 262144,
+      "stored_per_object": 270376,
+      "overhead_pct": 3.1402587890625
+    }
+  ]
+}

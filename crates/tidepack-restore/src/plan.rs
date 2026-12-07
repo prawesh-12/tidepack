@@ -189,7 +189,7 @@ pub fn plan_restore(
             Entry::Dir { .. } => Kind::Dir,
         };
         // Anything of another type is removed first. A file or symlink of
-        // another type is simply renamed over, unless a folder must go there.
+        // another type is renamed over, unless a folder must go there.
         let existing = match existing {
             Some(found)
                 if found.kind != wanted && (found.kind == Kind::Dir || wanted == Kind::Dir) =>

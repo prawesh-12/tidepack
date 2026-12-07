@@ -197,17 +197,6 @@ impl Phte {
         state.window.push_back(byte);
     }
 
-    #[cfg(test)]
-    fn decide(&self, u: u128) -> bool {
-        let block = u.to_le_bytes();
-        let mut blocks = [aes::Block::default()];
-        blocks[0].copy_from_slice(&block);
-        self.cipher.encrypt_blocks(&mut blocks);
-        let mut word = [0u8; 8];
-        word.copy_from_slice(&blocks[0][..8]);
-        u64::from_le_bytes(word) & self.lambda_mask == 0
-    }
-
     /// Return the first cut position in `data`, or `None` if the chunk should
     /// run to `max_len` (or to the end of a short final buffer).
     fn find_cut(&self, data: &[u8]) -> Option<usize> {
@@ -266,7 +255,15 @@ mod tests {
         let mut state = phte.new_state();
         let mut position = phte.min_len;
         while position < limit {
-            if phte.decide(state.u) {
+            // The cut predicate, written out here (the test module
+            // can see the cipher) instead of via a test-only seam.
+            let block = state.u.to_le_bytes();
+            let mut blocks = [aes::Block::default()];
+            blocks[0].copy_from_slice(&block);
+            phte.cipher.encrypt_blocks(&mut blocks);
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&blocks[0][..8]);
+            if u64::from_le_bytes(word) & phte.lambda_mask == 0 {
                 return Some(position);
             }
             phte.update(&mut state, data[position]);

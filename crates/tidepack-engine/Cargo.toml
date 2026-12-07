@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "Snapshot building for Tidepack: scan, chunk, seal and store in parallel"
+readme = "README.md"
 
 [dependencies]
 tidepack-core = { workspace = true }
@@ -18,6 +20,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tidepack-testkit = { workspace = true }
+tidepack-agents = { workspace = true }
 age = { workspace = true }
 
 [lints]

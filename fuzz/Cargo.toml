@@ -1,0 +1,49 @@
+# Fuzz targets for decoders that read untrusted bytes (plan 25).
+# Deliberately outside the Tidepack workspace: cargo-fuzz needs a
+# nightly toolchain and sanitizer runtimes that must never leak into
+# shipped builds. Run locally with:
+#   cargo +nightly fuzz run <target> -- -max_total_time=60
+# Nightly CI (`.github/workflows/fuzz.yml`) runs each for 10 minutes.
+
+[workspace]
+
+[package]
+name = "tidepack-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tidepack-core = { path = "../crates/tidepack-core" }
+tidepack-store = { path = "../crates/tidepack-store" }
+tidepack-transport = { path = "../crates/tidepack-transport" }
+tidepack-agents = { path = "../crates/tidepack-agents" }
+
+[[bin]]
+name = "decode_tree"
+path = "fuzz_targets/decode_tree.rs"
+
+[[bin]]
+name = "decode_snapshot"
+path = "fuzz_targets/decode_snapshot.rs"
+
+[[bin]]
+name = "frame_read"
+path = "fuzz_targets/frame_read.rs"
+
+[[bin]]
+name = "sealed_object"
+path = "fuzz_targets/sealed_object.rs"
+
+[[bin]]
+name = "pack_footer"
+path = "fuzz_targets/pack_footer.rs"
+
+[[bin]]
+name = "agent_manifest"
+path = "fuzz_targets/agent_manifest.rs"

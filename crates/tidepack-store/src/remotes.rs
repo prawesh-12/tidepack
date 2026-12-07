@@ -13,6 +13,7 @@ use crate::db::{MetaDb, ObjectLocation, blob_id};
 use crate::error::{Result, StoreError};
 use crate::lock::{LOCK_TIMEOUT, StoreLock};
 use crate::pack::{PackEntry, PackId, PackReader};
+use crate::refs::hidden_ref_name;
 use crate::storage::PackInfo;
 use crate::store::Store;
 use crate::writer::MetaChange;
@@ -207,6 +208,18 @@ impl Store {
         })
     }
 
+    /// Set one `meta` row (for example `remote_gc_ms:<remote>`), under
+    /// the store lock like the other index writes.
+    pub fn set_meta(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.write_db(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The side ref this machine's snapshots of `name` go to while another
     /// machine owns it, if one was started.
     pub fn active_side_ref(&self, name: &RefName) -> Result<Option<RefName>> {
@@ -227,6 +240,33 @@ impl Store {
                     })
             })
             .transpose()
+    }
+
+    /// Delete one local ref. Returns whether it existed. Any
+    /// `active_side_ref` bookkeeping naming it (or naming a side ref
+    /// for it) goes with it. Snapshot rows the ref headed stay until
+    /// retention forgets them; nothing here deletes objects.
+    pub fn delete_ref(&self, name: &RefName) -> Result<bool> {
+        let hidden = hidden_ref_name(&self.crypto().keys, name);
+        self.write_db(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM refs WHERE hidden = ?1",
+                params![hidden.as_slice()],
+            )? > 0;
+            if deleted {
+                // Bookkeeping that pointed at the deleted ref: another
+                // ref's active side ref, and the deleted ref's own.
+                tx.execute(
+                    "DELETE FROM meta WHERE key LIKE 'active_side_ref:%' AND value = ?1",
+                    params![name.as_str().as_bytes()],
+                )?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![MetaChange::key(name)],
+                )?;
+            }
+            Ok(deleted)
+        })
     }
 
     /// `<ref>@<machine>-<n>` with the smallest `n` not taken here and
@@ -250,7 +290,10 @@ impl Store {
     /// Run `write` in one immediate transaction on a fresh connection,
     /// under the store lock. Never call it while a [`crate::WriteTxn`] of
     /// this store is open: both take the lock.
-    fn write_db<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(crate) fn write_db<T>(
+        &self,
+        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         self.db().check_writable()?;
         let _lock = StoreLock::acquire(&self.dirs().lock_file(), LOCK_TIMEOUT)?;
         let mut db = MetaDb::open(&self.dirs().meta_db())?;
@@ -319,7 +362,7 @@ fn index_pack(tx: &Transaction<'_>, pack: &PackId, reader: &PackReader) -> Resul
     let mut snapshot_row = tx.prepare_cached(
         "INSERT OR IGNORE INTO snapshots(id, root, first_parent, log_parent, created_at_ms,
            machine_name, message, method)
-         VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for entry in reader.entries() {
         object_row.execute(params![
@@ -334,6 +377,7 @@ fn index_pack(tx: &Transaction<'_>, pack: &PackId, reader: &PackReader) -> Resul
             snapshot_row.execute(params![
                 entry.id.as_bytes().as_slice(),
                 snapshot.root.as_bytes().as_slice(),
+                snapshot.parents.first().map(|id| id.as_bytes().to_vec()),
                 snapshot.parents.first().map(|id| id.as_bytes().to_vec()),
                 snapshot.created_at_ms as i64,
                 snapshot.machine_name,

@@ -63,20 +63,140 @@ pub enum Command {
     /// Make a second working copy for a parallel agent, on its own ref
     Fork(ForkArgs),
     /// Check what this machine supports and how Tidepack is set up
-    Doctor,
+    Doctor(DoctorArgs),
     /// Manage the remotes this workspace syncs with
     #[command(subcommand)]
     Remote(RemoteCommand),
     /// Send a ref's snapshots to a remote
-    Push(SyncArgs),
+    Push(PushArgs),
     /// Fetch a ref's snapshots from a remote (the folder is left as it is)
     Pull(SyncArgs),
     /// Serve this machine's store to one client over stdin and stdout (ssh runs this)
     Serve(ServeArgs),
     /// Make this machine the owner of a ref on a remote
     Take(TakeArgs),
-    /// List refs with their owners: a remote's, or this store's
+    /// List refs with their owners, or delete one with `refs delete <name>`
     Refs(RefsArgs),
+    /// Snapshot, push, and give up ownership of the workspace
+    Handoff(HandoffArgs),
+    /// Pull a handed-off workspace, claim it, restore it, and place its
+    /// agent sessions so the conversation can continue
+    Resume(ResumeArgs),
+    /// Install, remove, or inspect the automatic snapshot hooks
+    #[command(subcommand)]
+    Hooks(HooksCommand),
+    /// Delete what nothing needs, locally or on a remote
+    Gc(GcArgs),
+    /// Rewrite the kept history under a new master key, revoking the old one
+    Rekey(RekeyArgs),
+    /// Print shell code defining the `tp` alias when `tp` is still free
+    ShellInit(ShellInitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ShellInitArgs {
+    /// Shell to target (default: detect from $SHELL)
+    #[arg(value_parser = ["bash", "zsh", "fish"])]
+    pub shell: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct GcArgs {
+    /// Clean this remote instead of the local store
+    #[arg(long, value_name = "NAME")]
+    pub remote: Option<String>,
+    /// Clean every remote in the config, one after another
+    #[arg(long = "all-remotes")]
+    pub all_remotes: bool,
+    /// Show what would happen, change nothing
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Grace period before deletion (for example 24h, 7d; minimum 1h)
+    #[arg(long, value_name = "DURATION")]
+    pub grace: Option<String>,
+    /// Do not repack partly-dead packs
+    #[arg(long = "no-repack")]
+    pub no_repack: bool,
+    /// Delete this old repository from the named remote, respecting grace and leases
+    #[arg(long = "delete-repo", value_name = "ID")]
+    pub delete_repo: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RekeyArgs {
+    /// Keep only this recipient (repeatable); default keeps this
+    /// machine's key and the config's [encryption] recipients
+    #[arg(long, value_name = "RECIPIENT")]
+    pub keep: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksCommand {
+    /// Snapshot at the end of every agent turn, via the agent's hooks
+    Install(HookAgentArgs),
+    /// Remove Tidepack's hook handlers, leaving everything else as it was
+    Uninstall(HookAgentArgs),
+    /// Show, per agent and settings file, whether the hook is installed
+    Status,
+}
+
+#[derive(Debug, Args)]
+pub struct HookAgentArgs {
+    /// The agent: claude or codex
+    pub agent: String,
+    /// Claude: use the shared project settings file instead of the local one
+    #[arg(long)]
+    pub shared: bool,
+    /// Use the agent's user settings file instead of the workspace one
+    #[arg(long)]
+    pub user: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffArgs {
+    /// The remote (may be left out if there is only one)
+    pub remote: Option<String>,
+    /// The ref to hand off (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// Message to record with the snapshot
+    #[arg(short, long)]
+    pub message: Option<String>,
+    /// Let a possible secret at this glob through the push (still reported)
+    #[arg(long = "allow-secret", value_name = "GLOB")]
+    pub allow_secret: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ResumeArgs {
+    /// The workspace to resume, by name or repository id prefix
+    pub workspace: Option<String>,
+    /// Resume from this remote URL (ssh://…, file://…, s3://…)
+    #[arg(long, value_name = "URL")]
+    pub from: Option<String>,
+    /// The folder to restore into
+    #[arg(long, value_name = "DIR")]
+    pub to: Option<PathBuf>,
+    /// The ref to resume (default: main)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// After resuming, replace this process with the agent's resume command
+    #[arg(long)]
+    pub launch: bool,
+    /// Restore the files but do not place agent session files
+    #[arg(long)]
+    pub no_sessions: bool,
+    /// Claim the ref even from a live owner, and back up conflicting session files
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Also check how this workspace's named s3:// remote's bucket should
+    /// be hardened (versioning and Object Lock)
+    #[arg(long, value_name = "NAME")]
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -93,13 +213,15 @@ pub struct TakeArgs {
 
 #[derive(Debug, Args)]
 pub struct RefsArgs {
-    /// The remote to list (default: this store's own refs)
+    /// The remote to list (default: this store's own refs), or `delete`
     pub remote: Option<String>,
+    /// With `delete`: the ref to remove from this store
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum RemoteCommand {
-    /// Add a remote: ssh://[user@]host[:port][/path] or file:///abs/path
+    /// Add a remote: ssh://[user@]host[:port][/path], file:///abs/path or s3://bucket/prefix
     Add {
         name: String,
         url: String,
@@ -111,6 +233,18 @@ pub enum RemoteCommand {
     List,
     /// Remove a remote (nothing on it is deleted)
     Remove { name: String },
+}
+
+#[derive(Debug, Args)]
+pub struct PushArgs {
+    /// The remote (may be left out if there is only one)
+    pub remote: Option<String>,
+    /// The ref to sync (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// Let a possible secret at this glob through this push (still reported)
+    #[arg(long = "allow-secret", value_name = "GLOB")]
+    pub allow_secret: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -168,6 +302,10 @@ pub struct InitArgs {
 
 #[derive(Debug, Args)]
 pub struct SnapArgs {
+    /// Agent hook mode: read the hook's JSON on stdin and snapshot
+    /// silently, always exiting 0 (the agent named, claude or codex)
+    #[arg(long, value_name = "AGENT")]
+    pub hook: Option<String>,
     /// Message to record with the snapshot
     #[arg(short, long)]
     pub message: Option<String>,

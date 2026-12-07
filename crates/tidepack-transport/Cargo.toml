@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+description = "Sync between Tidepack stores over SSH, file and S3 remotes"
+readme = "README.md"
 
 [dependencies]
 tidepack-core = { workspace = true }
@@ -14,12 +16,17 @@ async-trait = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+object_store = { workspace = true }
+futures = { workspace = true }
+getrandom = { workspace = true }
+blake3 = { workspace = true }
 data-encoding = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 tidepack-testkit = { workspace = true }
 tidepack-engine = { workspace = true }
 tidepack-restore = { workspace = true }

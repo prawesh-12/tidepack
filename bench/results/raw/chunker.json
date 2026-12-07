@@ -1,0 +1,35 @@
+{
+  "mode": "chunker",
+  "bytes": 1073741824,
+  "runs": 3,
+  "params": {
+    "small_file_max": 1048576,
+    "min_len": 262144,
+    "max_len": 4194304,
+    "lambda_log2": 19
+  },
+  "phte_ms_per_run": [
+    13376.611455999999,
+    13339.797396,
+    13332.830823
+  ],
+  "phte_chunks_per_run": [
+    256,
+    256,
+    256
+  ],
+  "phte_median_ms": 13339.797396,
+  "phte_mbps_per_core": 76.76278504102702,
+  "fastcdc_ms_per_run": [
+    455.046344,
+    434.594502,
+    434.45445
+  ],
+  "fastcdc_chunks_per_run": [
+    256,
+    256,
+    256
+  ],
+  "fastcdc_median_ms": 434.594502,
+  "fastcdc_mbps_per_core": 2356.2194074880404
+}

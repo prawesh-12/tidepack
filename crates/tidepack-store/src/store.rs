@@ -15,7 +15,7 @@ use crate::db::{DbInit, MetaDb};
 use crate::dirs::{StoreDirs, create_private_dir, fsync_dir};
 use crate::error::{Result, StoreError};
 use crate::keys::{MasterKey, RepoId, RepoKeys, unlock, unlock_master, write_key_file};
-use crate::lock::{LOCK_TIMEOUT, StoreLock};
+use crate::lock::StoreLock;
 use crate::pack::{PackEntry, PackId, PackReader};
 use crate::writer::{WriteOptions, WriteTxn};
 
@@ -278,7 +278,7 @@ impl Store {
 
     pub fn begin_write_with(&self, options: WriteOptions) -> Result<WriteTxn> {
         self.db().check_writable()?;
-        let lock = StoreLock::acquire(&self.dirs.lock_file(), LOCK_TIMEOUT)?;
+        let lock = StoreLock::acquire(&self.dirs.lock_file(), options.lock_timeout)?;
         WriteTxn::start(self.dirs.clone(), self.crypto.clone(), lock, options)
     }
 }

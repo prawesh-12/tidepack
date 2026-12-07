@@ -9,9 +9,9 @@ Status: **implemented**. Parameters below are part of the format.
 ```text
 SMALL_FILE_MAX = 1_048_576 bytes (1 MiB)
 
-size == 0                    → zero chunks
-size <= SMALL_FILE_MAX       → one chunk, the whole file
-size >  SMALL_FILE_MAX       → Chk-PHTE with the parameters below
+size == 0                    gives zero chunks
+size <= SMALL_FILE_MAX       gives one chunk, the whole file
+size >  SMALL_FILE_MAX       gives Chk-PHTE with the parameters below
 ```
 
 A small file costs one keyed hash and no chunker work. The size rule is key-independent, so every store makes the same decision at the 1 MiB boundary.
@@ -38,7 +38,7 @@ The construction is Chk-PHTE from Truong, Merz, Scarlata, Günther and Paterson,
 Field   F = integers mod p, p = 2^127 − 1
 Keys    k_poly ∈ F \ {0}
         k_aes  = 32 bytes (AES-256)
-btof(b) = b + 1                      byte 0..=255 → field element 1..=256
+btof(b) = b + 1                      byte 0..=255 gives field element 1..=256
 ftob(u) = u as 16 bytes little-endian
 K_TOP   = k_poly^(window − 1) mod p
 T[b]    = btof(b) · K_TOP mod p      precomputed for all 256 bytes

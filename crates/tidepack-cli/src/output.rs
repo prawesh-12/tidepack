@@ -52,6 +52,13 @@ impl Out {
     }
 }
 
+/// Text made safe for one terminal line: control characters (which
+/// a crafted snapshot message or machine name could smuggle in) are
+/// dropped. JSON output keeps the raw values, which encoding escapes.
+pub fn one_line(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// One stage name per line on stderr, only when stderr is a terminal.
 pub struct StageLines(pub bool);
 

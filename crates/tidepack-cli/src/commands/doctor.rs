@@ -12,6 +12,9 @@ use anyhow::Result;
 use serde_json::json;
 use tidepack_store::StoreDirs;
 
+use tidepack_transport::RemoteUrl;
+
+use crate::cli::DoctorArgs;
 use crate::commands::key::{key_files, recipient_types};
 use crate::config::{self, Workspace};
 use crate::context::Context;
@@ -57,7 +60,7 @@ impl Check {
     }
 }
 
-pub fn run(context: &Context) -> Result<()> {
+pub fn run(context: &Context, args: DoctorArgs) -> Result<()> {
     let start = context.start_dir()?;
     let workspace = config::discover(&start).ok();
     let home = context.paths.home().to_path_buf();
@@ -65,7 +68,12 @@ pub fn run(context: &Context) -> Result<()> {
         .as_ref()
         .map_or_else(|| start.clone(), |found| found.root.clone());
 
-    let checks = vec![
+    if let Some(name) = &args.remote {
+        // Fail before printing anything when the named remote isn't there.
+        bucket_hardening(workspace.as_ref(), name)?;
+    }
+
+    let mut checks = vec![
         check(
             "version",
             Status::Ok,
@@ -84,8 +92,8 @@ pub fn run(context: &Context) -> Result<()> {
         store_permissions(context, workspace.as_ref()),
         key_wrapping(context, workspace.as_ref()),
         core_dumps(),
-        check("remotes", Status::Ok, "none configured"),
-        check("remote_gc", Status::Ok, "no remotes to clean up"),
+        remotes_check(workspace.as_ref()),
+        remote_gc_check(context, workspace.as_ref()),
         on_path("ssh", "ssh", "needed only for ssh:// remotes"),
         agent(
             "claude_code",
@@ -97,6 +105,11 @@ pub fn run(context: &Context) -> Result<()> {
         check("hooks", Status::Ok, "not installed for this workspace"),
         inotify(),
     ];
+    if let Some(name) = &args.remote {
+        let hardening = bucket_hardening(workspace.as_ref(), name)?;
+        let at = checks.len() - 1;
+        checks.insert(at, hardening);
+    }
 
     let out = &context.out;
     for item in &checks {
@@ -132,6 +145,131 @@ pub fn run(context: &Context) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A remote holds no key, so nothing cleans it unless a client runs
+/// gc there. Warn when a remote that holds packs has had no gc recorded
+/// in the last 30 days.
+fn remote_gc_check(context: &Context, workspace: Option<&Workspace>) -> Check {
+    let Some(found) = workspace else {
+        return check("remote_gc", Status::Ok, "not in a workspace");
+    };
+    if found.config.remotes.is_empty() {
+        return check("remote_gc", Status::Ok, "no remotes to clean up");
+    }
+    let dirs = store_dirs(context, Some(found));
+    let now = tidepack_store::store::now_ms();
+    let mut segments: Vec<String> = Vec::new();
+    let mut worst = Status::Ok;
+    for (name, section) in &found.config.remotes {
+        let url_key = RemoteUrl::parse(&section.url)
+            .map(|url| url.to_string())
+            .unwrap_or_else(|_| section.url.clone());
+        let (packs, last) = match &dirs {
+            Some(dirs) => match tidepack_store::MetaDb::open(&dirs.meta_db()) {
+                Ok(db) => {
+                    // Packs are recorded on the next sync's refresh; a
+                    // seen ref for this remote proves it holds packs too.
+                    let seen = db.seen_remotes().unwrap_or_default().contains(&url_key);
+                    let packs = db.remote_pack_count(&url_key).unwrap_or(0) + usize::from(seen);
+                    let last = db
+                        .meta_get(&format!("remote_gc_ms:{name}"))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            String::from_utf8(bytes).ok()?.trim().parse::<u64>().ok()
+                        });
+                    (packs, last)
+                }
+                Err(_) => (0, None),
+            },
+            None => (0, None),
+        };
+        if packs == 0 {
+            segments.push(format!("{name}: nothing stored"));
+            continue;
+        }
+        match last {
+            None => {
+                worst = Status::Warn;
+                segments.push(format!(
+                    "{name}: never cleaned up (run `tidepack gc --remote {name}`)"
+                ));
+            }
+            Some(at) if now.saturating_sub(at) > 30 * 86_400_000 => {
+                worst = Status::Warn;
+                segments.push(format!(
+                    "{name}: last cleaned {} ago (run `tidepack gc --remote {name}`)",
+                    crate::output::age(at, now)
+                ));
+            }
+            Some(at) => {
+                segments.push(format!(
+                    "{name}: cleaned {} ago",
+                    crate::output::age(at, now)
+                ));
+            }
+        }
+    }
+    let detail = segments.join("; ");
+    if worst == Status::Warn {
+        check("remote_gc", worst, detail).hint(
+            "remotes cannot clean themselves; `tidepack gc --all-remotes` cleans every remote",
+        )
+    } else {
+        check("remote_gc", worst, detail)
+    }
+}
+
+fn remotes_check(workspace: Option<&Workspace>) -> Check {
+    match workspace {
+        Some(found) if !found.config.remotes.is_empty() => {
+            let names: Vec<&str> = found.config.remotes.keys().map(String::as_str).collect();
+            check(
+                "remotes",
+                Status::Ok,
+                format!("{} configured: {}", names.len(), names.join(", ")),
+            )
+        }
+        _ => check("remotes", Status::Ok, "none configured"),
+    }
+}
+
+/// What to check on an `s3://` remote's bucket. Tidepack cannot read
+/// bucket settings through its object-store client, so the check prints
+/// the two `aws` commands a person runs instead of guessing.
+fn bucket_hardening(workspace: Option<&Workspace>, name: &str) -> Result<Check> {
+    let Some(found) = workspace else {
+        return Err(Hinted::error(
+            "not a Tidepack workspace (no .tidepack.toml here or above)",
+            "run `tidepack doctor --remote <name>` inside the workspace",
+        ));
+    };
+    let Some(section) = found.config.remotes.get(name) else {
+        return Err(Hinted::error(
+            format!("there is no remote named '{name}'"),
+            "list them with `tidepack remote list`",
+        ));
+    };
+    let bucket = match RemoteUrl::parse(&section.url) {
+        Ok(RemoteUrl::S3 { bucket, .. }) => bucket,
+        _ => {
+            return Ok(check(
+                "bucket_hardening",
+                Status::Ok,
+                format!("remote {name} is not an s3:// remote"),
+            ));
+        }
+    };
+    Ok(check(
+        "bucket_hardening",
+        Status::Warn,
+        format!(
+            "check bucket {bucket}: aws s3api get-bucket-versioning --bucket {bucket}; \
+             aws s3api get-object-lock-configuration --bucket {bucket}"
+        ),
+    )
+    .hint("turn versioning on and Object Lock (governance) with a retention of at least the gc grace period (24 h), so stolen credentials cannot erase history; MFA on accounts that can change retention"))
 }
 
 /// The path itself, or its nearest folder that exists.

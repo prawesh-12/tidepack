@@ -18,7 +18,7 @@ restrict,command="tidepack serve --stdio --root /srv/tidepack" ssh-ed25519 AAAAâ
 restrict,command="tidepack serve --stdio --root /srv/tidepack --read-only" ssh-ed25519 AAAAâ€¦ ci-runner
 ```
 
-On the client, the remote's URL is then simply `ssh://storage@box` (the root comes from the forced command).
+On the client, the remote's URL is then `ssh://storage@box` (the root comes from the forced command).
 
 ## What `serve` trusts
 

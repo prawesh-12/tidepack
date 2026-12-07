@@ -61,6 +61,148 @@ fn help_lists_commands() {
     insta::assert_snapshot!(help);
 }
 
+/// WHEN `tp` already exists as a command, alias or function THE SYSTEM
+/// SHALL NOT define it in `tidepack shell-init` output.
+#[test]
+fn shell_init_defines_tp_only_if_free() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+
+    // Run `script` in a real shell (when one is installed), optionally
+    // after planting the user's own `tp`, and report what `tp` is after.
+    let eval_in = |shell: &str, script: &str, pre: &str| -> Option<String> {
+        let pre = if shell == "fish" {
+            pre.replace("alias tp=mytool", "alias tp mytool")
+        } else {
+            pre.to_owned()
+        };
+        let command = format!("{pre}eval \"$1\"; alias tp");
+        let output = std::process::Command::new(shell)
+            .args(["-f", "-c", &command, "_", script])
+            .output()
+            .ok()?;
+        Some(text(&output.stdout))
+    };
+
+    for shell in ["bash", "zsh", "fish"] {
+        let script = ok(&env, &ws, &["shell-init", shell]);
+        assert!(script.contains("tp"), "{shell}: {script}");
+        if shell == "fish" {
+            // Shape only: the guard must ask whether tp already exists.
+            assert!(script.contains("type -q tp"), "fish: {script}");
+            continue;
+        }
+        let Some(free) = eval_in(shell, &script, "") else {
+            continue; // shell not installed on this machine
+        };
+        assert!(free.contains("tidepack"), "{shell} free: {free}");
+        let taken = eval_in(shell, &script, "alias tp=mytool; ").unwrap();
+        assert!(taken.contains("mytool"), "{shell} taken: {taken}");
+        assert!(!taken.contains("tidepack"), "{shell} taken: {taken}");
+    }
+
+    // A `tp` binary already on PATH also blocks the alias (bash).
+    let script = ok(&env, &ws, &["shell-init", "bash"]);
+    let bin_dir = env.root().join("pathbin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let tp_bin = bin_dir.join("tp");
+    fs::write(&tp_bin, "#!/bin/sh\necho mine\n").unwrap();
+    fs::set_permissions(&tp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = std::process::Command::new("bash")
+        .args(["-f", "-c", "eval \"$1\"; alias tp", "_", &script])
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let after = text(&output.stdout);
+    assert!(!after.contains("tidepack"), "PATH tp shadowed: {after}");
+}
+
+/// WHEN retention has forgotten snapshots THE SYSTEM SHALL resolve
+/// `@-1` to the nearest kept ancestor, skipping the forgotten ones.
+#[test]
+fn selector_after_forget() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let config_path = ws.join(".tidepack.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    if !config.contains("[retention]") {
+        fs::write(
+            &config_path,
+            format!("{config}\n[retention]\nkeep_last = 2\nkeep_hourly = 0\nkeep_daily = 0\n"),
+        )
+        .unwrap();
+    }
+    let mut ids = Vec::new();
+    for version in 1..=4 {
+        fs::write(
+            ws.join("src/main.rs"),
+            format!("fn main() {{ {version} }}\n"),
+        )
+        .unwrap();
+        let snap = json(&env, &ws, &["snap", "-m", &format!("v{version}")]);
+        ids.push(snap["snapshot"].as_str().unwrap().to_owned());
+    }
+    ok(&env, &ws, &["gc"]);
+    let back_one = json(&env, &ws, &["show", "@-1"]);
+    assert_eq!(
+        back_one["id"], ids[2],
+        "@-1 must land on the newest kept ancestor"
+    );
+    let beyond = run(&env, &ws, &["show", "@-2"]);
+    assert_eq!(beyond.status.code(), Some(1), "{}", text(&beyond.stderr));
+}
+
+/// WHEN a side ref is deleted THE SYSTEM SHALL remove it locally and
+/// its unique snapshots shall become gc-forgettable; the ref this
+/// workspace is on cannot be deleted.
+#[test]
+fn refs_delete_removes_side_ref() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "one"]);
+    let fork_dir = env.root().join("shop-api-exp");
+    let fork_to = fork_dir.to_str().unwrap();
+    ok(&env, &ws, &["fork", "exp", "--to", fork_to]);
+    fs::write(fork_dir.join("src/main.rs"), b"fork change\n").unwrap();
+    ok(&env, &fork_dir, &["snap", "-m", "fork only"]);
+
+    let names = |env: &TestEnv, ws: &Path| -> Vec<String> {
+        json(env, ws, &["refs"])["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let before = names(&env, &ws);
+    assert!(
+        before.iter().any(|n| n == "fork/exp") && before.iter().any(|n| n == "main"),
+        "{before:?}"
+    );
+
+    // The checkout's own ref refuses, as does a ref that does not exist.
+    let denied = run(&env, &ws, &["refs", "delete", "main"]);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(text(&denied.stderr).contains("cannot delete main"));
+    let missing = run(&env, &ws, &["refs", "delete", "nope"]);
+    assert_eq!(missing.status.code(), Some(1));
+
+    let deleted = json(&env, &ws, &["refs", "delete", "fork/exp"]);
+    assert_eq!(deleted["deleted"], "fork/exp");
+    let after = names(&env, &ws);
+    assert!(!after.iter().any(|n| n == "fork/exp"), "{after:?}");
+    assert!(after.iter().any(|n| n == "main"), "{after:?}");
+
+    // The fork-only snapshot is now forgettable by retention.
+    let gc = json(&env, &ws, &["gc", "--dry-run"]);
+    assert!(gc["forgotten"].as_u64().unwrap() >= 1, "{gc}");
+}
+
 #[test]
 fn config_rejects_unknown_key() {
     let env = TestEnv::new();
@@ -95,6 +237,34 @@ fn discovers_from_subfolder() {
     let outside = run(&env, env.root(), &["snap"]);
     assert_eq!(outside.status.code(), Some(1));
     assert!(text(&outside.stderr).contains("not a Tidepack workspace"));
+}
+
+/// WHEN the scan cannot capture a path (special file, unreadable
+/// folder) THE SYSTEM SHALL say so instead of silently omitting it.
+#[test]
+fn snap_warns_about_uncaptured_paths() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let status = std::process::Command::new("mkfifo")
+        .arg(ws.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let locked = ws.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("secret.txt"), b"x\n").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = run(&env, &ws, &["snap", "-m", "with holes"]);
+    // Restore access whatever the snap did, so cleanup cannot fail.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("pipe"), "fifo not reported: {stderr}");
+    assert!(
+        stderr.contains("locked"),
+        "unreadable dir not reported: {stderr}"
+    );
+    assert!(stderr.contains("warning:"), "{stderr}");
 }
 
 #[test]
@@ -436,7 +606,13 @@ fn snap_in_fork_uses_fork_ref() {
     assert_eq!(forked["ref"], "fork/try");
     let start = forked["snapshot"].clone();
     let path = PathBuf::from(forked["path"]["path"].as_str().unwrap());
-    assert_eq!(path, ws.parent().unwrap().join("shop-api-try"));
+    // Fork reports the canonical path; on macOS the workspace sits
+    // under a symlinked TMPDIR (/var vs /private/var), so compare
+    // canonical forms.
+    assert_eq!(
+        fs::canonicalize(&path).unwrap(),
+        fs::canonicalize(ws.parent().unwrap().join("shop-api-try")).unwrap()
+    );
     assert_eq!(read_tree(&path).unwrap(), read_tree(&ws).unwrap());
 
     fs::write(path.join("src/main.rs"), b"fn main() { redis(); }\n").unwrap();
@@ -600,4 +776,486 @@ fn remote_add_list_remove() {
     assert_eq!(listed["remotes"], serde_json::json!([]));
     let after = fs::read_to_string(&config).unwrap();
     assert!(after.starts_with(&before), "{after}");
+}
+
+// ---------------------------------------------------------------------
+// Hooks: install/uninstall merging and the silent hook snapshot.
+
+fn run_stdin(env: &TestEnv, dir: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    env.cmd()
+        .current_dir(dir)
+        .args(args)
+        .write_stdin(stdin.to_vec())
+        .output()
+        .unwrap()
+}
+
+fn hook_json(cwd: &Path, session_id: &str) -> Vec<u8> {
+    format!(
+        "{{\"cwd\":\"{}\",\"session_id\":\"{session_id}\",\"transcript_path\":\"/x\",\"hook_event_name\":\"Stop\"}}",
+        cwd.to_string_lossy()
+    )
+    .into_bytes()
+}
+
+#[test]
+fn install_into_empty() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let out = ok(&env, &ws, &["hooks", "install", "claude"]);
+    assert!(
+        out.contains("installed the Tidepack hook for claude"),
+        "{out}"
+    );
+    let file = ws.join(".claude/settings.local.json");
+    let value: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let handler = &value["hooks"]["Stop"][0]["hooks"][0];
+    assert!(
+        handler["command"]
+            .as_str()
+            .unwrap()
+            .contains("snap --hook claude"),
+        "{handler}"
+    );
+    assert_eq!(handler["timeout"], 60);
+    // A backup of the (absent) original is not needed; status agrees.
+    let status = ok(&env, &ws, &["hooks", "status"]);
+    assert!(
+        status.contains("claude project local: installed"),
+        "{status}"
+    );
+}
+
+#[test]
+fn install_preserves_other_hooks() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let file = ws.join(".claude/settings.local.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let original = serde_json::json!({
+        "model": "opus",
+        "hooks": {
+            "Stop": [{
+                "hooks": [{"type": "command", "command": "echo keep-me", "timeout": 5}]
+            }],
+            "PreToolUse": [{
+                "matcher": "Bash",
+                "hooks": [{"type": "command", "command": "echo also-keep"}]
+            }]
+        }
+    });
+    fs::write(&file, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+    ok(&env, &ws, &["hooks", "install", "claude"]);
+    let merged: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(merged["model"], "opus");
+    assert_eq!(
+        merged["hooks"]["PreToolUse"],
+        original["hooks"]["PreToolUse"]
+    );
+    assert_eq!(merged["hooks"]["Stop"][0], original["hooks"]["Stop"][0]);
+    let ours = &merged["hooks"]["Stop"][1]["hooks"][0];
+    assert!(
+        ours["command"]
+            .as_str()
+            .unwrap()
+            .contains("snap --hook claude"),
+        "{ours}"
+    );
+    // The merged file as a byte contract, with the binary path redacted.
+    let shown = fs::read_to_string(&file).unwrap().replace(
+        std::env::var("CARGO_BIN_EXE_tidepack")
+            .unwrap_or_default()
+            .as_str(),
+        "tidepack",
+    );
+    insta::assert_snapshot!(shown);
+    // The backup holds the original bytes.
+    let backup = ws.join(".claude/settings.local.json.tidepack-bak");
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(backup).unwrap()).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn install_twice_is_noop() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["hooks", "install", "claude"]);
+    let file = ws.join(".claude/settings.local.json");
+    let first = fs::read_to_string(&file).unwrap();
+    let out = ok(&env, &ws, &["hooks", "install", "claude"]);
+    assert!(out.contains("already installed"), "{out}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), first);
+}
+
+#[test]
+fn uninstall_restores_original() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let file = ws.join(".claude/settings.local.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let original = serde_json::json!({
+        "hooks": {
+            "Stop": [{
+                "hooks": [{"type": "command", "command": "echo keep-me"}]
+            }]
+        }
+    });
+    fs::write(&file, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+    ok(&env, &ws, &["hooks", "install", "claude"]);
+    ok(&env, &ws, &["hooks", "uninstall", "claude"]);
+    let after: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(after, original);
+    let status = ok(&env, &ws, &["hooks", "status"]);
+    assert!(
+        status.contains("claude project local: not installed"),
+        "{status}"
+    );
+}
+
+#[test]
+fn invalid_json_refused() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let file = ws.join(".claude/settings.local.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{oops").unwrap();
+    let output = run(&env, &ws, &["hooks", "install", "claude"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("settings.local.json"), "{stderr}");
+    assert!(stderr.contains("not valid JSON"), "{stderr}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{oops");
+}
+
+#[test]
+fn codex_install_prints_trust_hint() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let out = ok(&env, &ws, &["hooks", "install", "codex"]);
+    assert!(
+        out.contains("Open Codex and run /hooks to review and trust the Tidepack hook; Codex skips untrusted hooks."),
+        "{out}"
+    );
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(ws.join(".codex/hooks.json")).unwrap()).unwrap();
+    assert!(
+        value["hooks"]["Stop"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("snap --hook codex"),
+        "{value}"
+    );
+}
+
+#[test]
+fn hook_outside_workspace_is_silent() {
+    let env = TestEnv::new();
+    let output = run_stdin(
+        &env,
+        env.root(),
+        &["snap", "--hook", "claude"],
+        &hook_json(env.root(), "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{:?}", text(&output.stdout));
+}
+
+#[test]
+fn hook_reads_cwd_and_session_id() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    // A Claude session for this workspace, so capture has something to take.
+    let encoded: String = ws
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() {
+                *b as char
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let folder = env
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encoded);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("sid-123456789.jsonl"),
+        format!(
+            "{{\"sessionId\":\"sid-123456789\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"lorem\"}}}}\n",
+            ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { changed(); }\n").unwrap();
+    // Run from outside the workspace: the JSON cwd decides.
+    let output = run_stdin(
+        &env,
+        env.root(),
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws, "sid-123456789"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty());
+    let log = json(&env, &ws, &["log", "-n", "1"]);
+    let snap = &log["snapshots"][0];
+    assert_eq!(snap["method"], "hook");
+    assert_eq!(snap["message"], "turn end (claude, session sid-1234)");
+    let show = json(&env, &ws, &["show", "@"]);
+    assert!(
+        show["sessions"].as_str().is_some_and(|s| !s.is_empty()),
+        "{show}"
+    );
+    let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
+    assert!(hook_log.contains("snapshot"), "{hook_log}");
+}
+
+#[test]
+fn hook_never_fails() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    // Garbage on stdin is ignored; the snapshot still happens.
+    fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
+    let output = run_stdin(&env, &ws, &["snap", "--hook", "claude"], b"not json at all");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    // A broken workspace config: still exit 0, nothing on stdout, one
+    // log line and the single quiet stderr line.
+    let config = ws.join(".tidepack.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{original}bogus = [\n")).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v3(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty(), "{:?}", text(&output.stdout));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("snapshot skipped (see"), "{stderr}");
+    let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
+    assert!(hook_log.contains("error:"), "{hook_log}");
+}
+
+#[test]
+fn hook_skips_when_busy() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    // Hold the store lock the way a long snapshot would.
+    let config_text = fs::read_to_string(ws.join(".tidepack.toml")).unwrap();
+    let repo_id: RepoId = config_text
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("id = ")
+                .and_then(|rest| rest.split('"').nth(1))
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    let lock_path = env
+        .paths()
+        .home()
+        .join(repo_id.to_string())
+        .join("store.lock");
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+    let started = std::time::Instant::now();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws, "sid-1"),
+    );
+    let elapsed = started.elapsed();
+    drop(lock_file);
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    assert!(elapsed >= std::time::Duration::from_secs(9), "{elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+    let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
+    assert!(hook_log.contains("writing to this store"), "{hook_log}");
+}
+
+fn repo_id_of(ws: &Path) -> RepoId {
+    fs::read_to_string(ws.join(".tidepack.toml"))
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("id = ")
+                .and_then(|rest| rest.split('"').nth(1))
+        })
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn open_store(env: &TestEnv, ws: &Path) -> tidepack_store::Store {
+    let identity = tidepack_store::load_or_create_identity(env.paths().config_dir()).unwrap();
+    tidepack_store::Store::open(&env.paths(), repo_id_of(ws), &[Box::new(identity)]).unwrap()
+}
+
+fn doctor_remote_gc_line(env: &TestEnv, ws: &Path) -> String {
+    let out = ok(env, ws, &["doctor"]);
+    out.lines()
+        .find(|line| line.contains("remote_gc"))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn gc_all_remotes_records_time() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    for (name, url) in [
+        ("f1", format!("file://{}", env.root().join("r1").display())),
+        ("f2", format!("file://{}", env.root().join("r2").display())),
+        ("unreachable", "ssh://127.0.0.1:1".to_owned()),
+    ] {
+        ok(&env, &ws, &["remote", "add", name, url.as_str()]);
+    }
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    ok(&env, &ws, &["push", "f1"]);
+    ok(&env, &ws, &["push", "f2"]);
+    let output = run(&env, &ws, &["gc", "--all-remotes"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("unreachable"), "{stderr}");
+    let store = open_store(&env, &ws);
+    for name in ["f1", "f2"] {
+        let recorded = store
+            .db()
+            .meta_get(&format!("remote_gc_ms:{name}"))
+            .unwrap();
+        assert!(recorded.is_some(), "{name} has no gc time recorded");
+    }
+    assert!(
+        store
+            .db()
+            .meta_get("remote_gc_ms:unreachable")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn doctor_warns_on_stale_remote_gc() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &url]);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    ok(&env, &ws, &["push"]);
+    let line = doctor_remote_gc_line(&env, &ws);
+    assert!(line.contains("warn"), "{line}");
+    assert!(line.contains("never cleaned"), "{line}");
+    assert!(line.contains("gc --remote store"), "{line}");
+
+    ok(&env, &ws, &["gc", "--remote", "store"]);
+    let line = doctor_remote_gc_line(&env, &ws);
+    assert!(!line.contains("warn"), "{line}");
+    assert!(line.contains("cleaned"), "{line}");
+
+    // Thirty-one days later, the warning is back.
+    let store = open_store(&env, &ws);
+    let old = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 31 * 86_400_000;
+    store
+        .set_meta("remote_gc_ms:store", old.to_string().as_bytes())
+        .unwrap();
+    let line = doctor_remote_gc_line(&env, &ws);
+    assert!(line.contains("warn"), "{line}");
+    assert!(line.contains("last cleaned"), "{line}");
+}
+
+#[test]
+fn rekey_keeps_every_kept_snapshot() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    fs::write(ws.join("src/main.rs"), b"fn main() { v1(); }\n").unwrap();
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
+    ok(&env, &ws, &["snap", "-m", "second"]);
+    let url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &url]);
+    ok(&env, &ws, &["push"]);
+    let old_id = repo_id_of(&ws);
+
+    let report = json(&env, &ws, &["rekey"]);
+    assert_eq!(report["snapshots_copied"], 2);
+    assert_eq!(report["old_repository"], old_id.to_string());
+    assert_ne!(report["new_repository"], old_id.to_string());
+    assert_eq!(report["remotes_pushed"], serde_json::json!(["store"]));
+    assert_eq!(repo_id_of(&ws).to_string(), report["new_repository"]);
+
+    let log = json(&env, &ws, &["log", "-n", "2"]);
+    let messages: Vec<&str> = log["snapshots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["message"].as_str())
+        .collect();
+    assert_eq!(messages, ["second", "first"]);
+    ok(&env, &ws, &["restore", "@-1"]);
+    assert_eq!(
+        fs::read(ws.join("src/main.rs")).unwrap(),
+        b"fn main() { v1(); }\n"
+    );
+    let verify = run(&env, &ws, &["verify", "--read-data"]);
+    assert!(verify.status.success(), "{}", text(&verify.stderr));
+}
+
+#[test]
+fn rekey_old_key_cannot_open_new() {
+    let env = TestEnv::new();
+    let ws = env.workspace("shop-api");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    // An extra recipient the rekey will not keep.
+    let extra = age::pq::Identity::generate();
+    let extra_public = extra.to_public().to_string();
+    let mut cmd = env.cmd();
+    cmd.current_dir(&ws)
+        .args(["init", "--recipient", &extra_public]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    // Sanity: the extra identity opens the original store.
+    let old_id = repo_id_of(&ws);
+    let old_dirs = tidepack_store::StoreDirs::new(&env.paths(), old_id);
+    assert!(tidepack_store::unlock(&old_dirs.keys(), old_id, &[Box::new(extra.clone())]).is_ok());
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    let mine = ok(&env, &ws, &["key", "show"]);
+    let report = json(&env, &ws, &["rekey", "--keep", mine.trim()]);
+    let new_id: RepoId = report["new_repository"].as_str().unwrap().parse().unwrap();
+    let new_dirs = tidepack_store::StoreDirs::new(&env.paths(), new_id);
+    let unlocked = tidepack_store::unlock(
+        &new_dirs.keys(),
+        new_id,
+        &[Box::new(extra) as Box<dyn age::Identity>],
+    );
+    assert!(
+        unlocked.is_err(),
+        "the dropped recipient still opens the new store"
+    );
 }

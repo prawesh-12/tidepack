@@ -1,0 +1,88 @@
+{
+  "mode": "engine",
+  "chunks": 60000,
+  "plaintext_bytes": 399925565,
+  "avg_chunk_bytes": 6665.426083333334,
+  "seed": 42,
+  "runs": 5,
+  "a_sqlite_blobs": {
+    "runs_detail": [
+      {
+        "write_ms": 57808.861803,
+        "random_read_ms": 1100.6426709999998,
+        "sequential_read_ms": 1081.901681,
+        "disk_bytes": 511696896
+      },
+      {
+        "write_ms": 73289.96689,
+        "random_read_ms": 1124.4279749999998,
+        "sequential_read_ms": 1093.246411,
+        "disk_bytes": 511696896
+      },
+      {
+        "write_ms": 27293.112381,
+        "random_read_ms": 1104.756941,
+        "sequential_read_ms": 1087.601728,
+        "disk_bytes": 511696896
+      },
+      {
+        "write_ms": 32087.694169000002,
+        "random_read_ms": 1255.438334,
+        "sequential_read_ms": 1206.101396,
+        "disk_bytes": 511696896
+      },
+      {
+        "write_ms": 31728.903347,
+        "random_read_ms": 1128.531757,
+        "sequential_read_ms": 1105.5907009999999,
+        "disk_bytes": 511696896
+      }
+    ],
+    "median": {
+      "write_ms": 32087.694169000002,
+      "random_read_ms": 1124.4279749999998,
+      "sequential_read_ms": 1093.246411,
+      "disk_bytes": 511696896.0
+    }
+  },
+  "b_packs": {
+    "runs_detail": [
+      {
+        "write_ms": 9564.473316000001,
+        "random_read_ms": 498.787064,
+        "sequential_read_ms": 470.272605,
+        "disk_bytes": 29377592
+      },
+      {
+        "write_ms": 9838.411495,
+        "random_read_ms": 487.456051,
+        "sequential_read_ms": 464.306469,
+        "disk_bytes": 29294969
+      },
+      {
+        "write_ms": 9390.507509000001,
+        "random_read_ms": 492.18120799999997,
+        "sequential_read_ms": 470.954836,
+        "disk_bytes": 28982863
+      },
+      {
+        "write_ms": 9555.572879,
+        "random_read_ms": 489.67528500000003,
+        "sequential_read_ms": 467.359931,
+        "disk_bytes": 29303498
+      },
+      {
+        "write_ms": 1364.2488070000002,
+        "random_read_ms": 488.806891,
+        "sequential_read_ms": 468.37287100000003,
+        "disk_bytes": 29270254
+      }
+    ],
+    "median": {
+      "write_ms": 9555.572879,
+      "random_read_ms": 489.67528500000003,
+      "sequential_read_ms": 468.37287100000003,
+      "disk_bytes": 29294969.0
+    }
+  }
+}

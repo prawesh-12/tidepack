@@ -1,0 +1,1128 @@
+//! `tidepack handoff` and `tidepack resume`: move a workspace and its
+//! agent session to another machine. Handoff releases ownership on
+//! the way out. Resume claims it on arrival.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcCommand;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use serde_json::{Value, json};
+use tidepack_agents::{AgentKind, CapturedFile, ImportOpts, Manifest, adapters};
+use tidepack_core::{Entry, ObjectId, RefName, Snapshot};
+use tidepack_engine::{
+    Checkout, Engine, Machine, NoProgress, SnapMethod, SnapOptions, SnapOutcome,
+};
+use tidepack_restore::{RestoreOptions, apply_restore, plan_restore};
+use tidepack_store::refs::DEFAULT_LEASE_MS;
+use tidepack_store::{
+    CheckoutRow, CommitOutcome, CommitRequest, HiddenRef, Ownership, RefUpdate, RepoCrypto, RepoId,
+    StorageSide, Store, StoreDirs, hidden_ref_name,
+};
+use tidepack_transport::url::ConnectOptions;
+use tidepack_transport::{
+    PushOptions, Remote, RemoteUrl, S3Remote, SyncTarget, change_owner, connect, pull, push,
+};
+
+use super::snapshots;
+use super::sync;
+use crate::cli::{HandoffArgs, ResumeArgs};
+use crate::config;
+use crate::context::Context;
+use crate::exit::Hinted;
+use crate::output;
+
+/// `tidepack handoff <remote>`: warn about a just-touched session file,
+/// snapshot, scan, push with the release riding on the push's own
+/// compare-and-swap, and print how to resume on the other side.
+pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
+    let runtime = sync::runtime()?;
+    let _entered = runtime.enter();
+    let sync_args = crate::cli::SyncArgs {
+        remote: args.remote.clone(),
+        ref_name: args.ref_name.clone(),
+    };
+    let session = sync::start(context, &sync_args)?;
+    let opened = &session.opened;
+    warn_recent_session_writes(context, opened);
+
+    let sessions = snapshots::sessions_tree(
+        context,
+        opened,
+        None,
+        tidepack_store::WriteOptions::default().lock_timeout,
+    )?;
+    let outcome = opened.engine.snap(
+        &opened.checkout,
+        SnapOptions {
+            message: args.message.unwrap_or_default(),
+            method: SnapMethod::Manual,
+            sessions,
+            allow_empty: false,
+        },
+        &output::StageLines(context.out.progress),
+    )?;
+    let mut side_ref_name: Option<String> = None;
+    let head = match outcome {
+        SnapOutcome::Created { id, side_ref, .. } => {
+            if let Some(side) = &side_ref {
+                side_ref_name = Some(side.name.to_string());
+                context.out.warn(format!(
+                    "this workspace was handed off already; saved as {}",
+                    side.name.as_str()
+                ));
+            }
+            id
+        }
+        SnapOutcome::NoChanges { head } => head,
+        SnapOutcome::RefMoved { .. } => {
+            return Err(Hinted::conflict(
+                "the workspace kept changing while saving it for handoff; nothing was handed off",
+                "another tidepack process is snapshotting this workspace; run `tidepack handoff` again",
+            ));
+        }
+    };
+
+    let key = session.url.to_string();
+    let mut allow = session.secrets_allow.clone();
+    allow.extend(args.allow_secret.iter().cloned());
+    let (_scan, scanned_head) = sync::scan_before_push(
+        opened.engine.store(),
+        &key,
+        &session.ref_name,
+        &allow,
+        &context.out,
+    )?;
+
+    let engine = &opened.engine;
+    let target = SyncTarget {
+        remote_name: &key,
+        ref_name: &session.ref_name,
+        machine_id: &engine.machine().id,
+        machine_name: &engine.machine().name,
+    };
+    let report = runtime.block_on(async {
+        let result = push(
+            engine.store(),
+            session.remote.clone(),
+            &target,
+            PushOptions {
+                release: true,
+                expected_head: scanned_head,
+                ..PushOptions::default()
+            },
+        )
+        .await;
+        let _ = session.remote.close().await;
+        result
+    })?;
+
+    let name = workspace_display_name(opened);
+    let snapshot_id = report.snapshot.unwrap_or(head);
+    let resume_hint = match &session.url {
+        RemoteUrl::S3 { .. } => format!("tidepack resume {name} --from {key}"),
+        _ => format!("tidepack resume {name}"),
+    };
+    let out = &context.out;
+    out.line(format!(
+        "handed off '{name}' to {} (snapshot {}, {} sent)",
+        session.remote_name,
+        output::short(&snapshot_id),
+        output::bytes(report.bytes_sent)
+    ));
+    out.line(format!("on {} run:", session.remote_name));
+    out.line(format!("    {resume_hint}"));
+    if let Some(side) = &side_ref_name {
+        out.line(format!("this machine's own snapshot is kept as {side}"));
+    }
+    out.json(&json!({
+        "remote": session.remote_name,
+        "url": key,
+        "ref": session.ref_name.as_str(),
+        "snapshot": snapshot_id.to_string(),
+        "bytes_sent": report.bytes_sent,
+        "released": report.released,
+        "fence": report.fence,
+        "side_ref": side_ref_name,
+        "resume_command": resume_hint,
+    }));
+    Ok(())
+}
+
+fn workspace_display_name(opened: &crate::context::Opened) -> String {
+    opened.config.workspace.name.clone().unwrap_or_else(|| {
+        opened
+            .checkout
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    })
+}
+
+/// Warn when a captured session file changed moments ago: the agent may
+/// still be writing it, and the snapshot holds only complete lines.
+fn warn_recent_session_writes(context: &Context, opened: &crate::context::Opened) {
+    let all = adapters(&context.paths);
+    for adapter in &all {
+        let enabled = match adapter.agent() {
+            AgentKind::Claude => opened.config.agents.claude,
+            AgentKind::Codex => opened.config.agents.codex,
+        };
+        if !enabled {
+            continue;
+        }
+        let Ok(groups) = adapter.discover(&opened.checkout.path) else {
+            continue;
+        };
+        for group in &groups {
+            for rel in &group.files {
+                let path = group.root.join(OsStr::from_bytes(rel));
+                let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
+                    continue;
+                };
+                if std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age < Duration::from_secs(10))
+                {
+                    context.out.warn(
+                        "an agent session file changed in the last 10 seconds; the \
+                         agent may still be running, and the handoff snapshot \
+                         holds only complete lines so far",
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Resume
+
+struct ResumeOutcome {
+    name: String,
+    folder: PathBuf,
+    snapshot: ObjectId,
+    commands: Vec<Vec<String>>,
+    warnings: Vec<String>,
+    json: Value,
+}
+
+pub fn resume_command(context: &Context, args: ResumeArgs) -> Result<()> {
+    let outcome = resume_inner(context, &args)?;
+    let out = &context.out;
+    out.line(format!(
+        "resumed '{}' at {} (snapshot {})",
+        outcome.name,
+        outcome.folder.display(),
+        output::short(&outcome.snapshot)
+    ));
+    for command in &outcome.commands {
+        out.line(format!(
+            "cd {} && {}",
+            shell_word(&outcome.folder.to_string_lossy()),
+            command
+                .iter()
+                .map(|word| shell_word(word))
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    out.json(&outcome.json);
+    for warning in &outcome.warnings {
+        out.warn(warning.clone());
+    }
+    if args.launch
+        && let Some(command) = outcome.commands.first()
+    {
+        use std::os::unix::process::CommandExt;
+        let mut proc = ProcCommand::new(&command[0]);
+        proc.args(&command[1..]).current_dir(&outcome.folder);
+        // Every store handle is closed by now (the inner work returned
+        // only paths and words), so replacing this process cannot strand
+        // a lock with the agent.
+        let error = proc.exec();
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn shell_word(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        text.to_owned()
+    } else {
+        tidepack_transport::url::shell_quote(text)
+    }
+}
+
+fn identity_path(context: &Context) -> PathBuf {
+    context.paths.config_dir().join("identity.txt")
+}
+
+fn identity_guidance(
+    context: &Context,
+    repo_id: RepoId,
+    error: impl std::fmt::Display,
+) -> anyhow::Error {
+    Hinted::error(
+        format!(
+            "this machine's identity ({}) cannot open the store for repository {repo_id}: {error}",
+            identity_path(context).display()
+        ),
+        "copy the identity file from a machine that can open it, unlock with the recovery \
+         key, or run `tidepack key add --passphrase` on a machine that can open the store first",
+    )
+}
+
+fn open_store_hinted(
+    context: &Context,
+    repo_id: RepoId,
+    identity: &age::pq::Identity,
+) -> Result<Store> {
+    Store::open(&context.paths, repo_id, &[Box::new(identity.clone())])
+        .map_err(|error| identity_guidance(context, repo_id, error))
+}
+
+struct FoundStore {
+    repo_id: RepoId,
+    name: String,
+}
+
+/// Every store under this machine's home that the identity can open,
+/// plus the ids of those it cannot.
+fn scan_local_stores(
+    context: &Context,
+    identity: &age::pq::Identity,
+) -> (Vec<FoundStore>, Vec<RepoId>) {
+    let mut found = Vec::new();
+    let mut unopenable = Vec::new();
+    let Ok(entries) = fs::read_dir(context.paths.home()) else {
+        return (found, unopenable);
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(repo_id) = name.parse::<RepoId>() else {
+            continue;
+        };
+        match Store::open(&context.paths, repo_id, &[Box::new(identity.clone())]) {
+            Ok(store) => found.push(FoundStore {
+                repo_id,
+                name: store.config().workspace_name.clone(),
+            }),
+            Err(_) => unopenable.push(repo_id),
+        }
+    }
+    (found, unopenable)
+}
+
+fn list_choices(found: &[FoundStore], unopenable: &[RepoId]) -> String {
+    let mut lines: Vec<String> = found
+        .iter()
+        .map(|store| format!("  {} ({})", store.name, store.repo_id))
+        .collect();
+    lines.extend(
+        unopenable
+            .iter()
+            .map(|id| format!("  a store this key cannot open ({id})")),
+    );
+    if lines.is_empty() {
+        "  (none)".to_owned()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn find_local_store(
+    context: &Context,
+    identity: &age::pq::Identity,
+    query: Option<&str>,
+) -> Result<FoundStore> {
+    let (found, unopenable) = scan_local_stores(context, identity);
+    let matches: Vec<&FoundStore> = found
+        .iter()
+        .filter(|store| match query {
+            None => true,
+            Some(q) => store.name == q || store.repo_id.to_string().starts_with(q),
+        })
+        .collect();
+    if matches.len() == 1 && (query.is_some() || found.len() == 1) {
+        return Ok(FoundStore {
+            repo_id: matches[0].repo_id,
+            name: matches[0].name.clone(),
+        });
+    }
+    if matches.len() > 1 {
+        let listing = list_choices(
+            &matches
+                .iter()
+                .map(|m| FoundStore {
+                    repo_id: m.repo_id,
+                    name: m.name.clone(),
+                })
+                .collect::<Vec<_>>(),
+            &[],
+        );
+        return Err(Hinted::error(
+            format!(
+                "several stores on this machine match{}:\n{listing}",
+                query.map_or_else(String::new, |q| format!(" '{q}'"))
+            ),
+            "say which with `tidepack resume <workspace>` or the repository id",
+        ));
+    }
+    // No match.
+    if let Some(q) = query {
+        if let Some(id) = unopenable.iter().find(|id| id.to_string().starts_with(q)) {
+            return Err(identity_guidance(
+                context,
+                *id,
+                "no key file here opens with this identity",
+            ));
+        }
+        return Err(Hinted::error(
+            format!(
+                "no store on this machine matches '{q}':\n{}",
+                list_choices(&found, &unopenable)
+            ),
+            "pull it first with `tidepack resume <name> --from <url>`, or check the name",
+        ));
+    }
+    if found.is_empty() && unopenable.len() == 1 {
+        return Err(identity_guidance(
+            context,
+            unopenable[0],
+            "no key file here opens with this identity",
+        ));
+    }
+    Err(Hinted::error(
+        format!("no store to resume:\n{}", list_choices(&found, &unopenable)),
+        "pull one first with `tidepack resume <name> --from <url>`",
+    ))
+}
+
+pub(crate) fn connect_remote(
+    url: &RemoteUrl,
+    crypto: Option<Arc<RepoCrypto>>,
+    remote_bin: Option<String>,
+) -> Result<Arc<dyn Remote>> {
+    let options = ConnectOptions {
+        ssh_command: std::env::var("TIDEPACK_SSH_COMMAND")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+        remote_bin,
+        local_bin: Some(std::env::current_exe().context("cannot find this tidepack binary")?),
+        crypto,
+    };
+    Ok(connect(url, &options)?)
+}
+
+/// How `resume --from` learns which repository a remote holds: from the
+/// bucket config object, from a folder listing, or from a repository id
+/// given as the workspace argument (an ssh remote cannot be listed).
+fn discover_repo_id(
+    context: &Context,
+    url: &RemoteUrl,
+    query: Option<&str>,
+    identity: &age::pq::Identity,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<RepoId> {
+    match url {
+        RemoteUrl::S3 { .. } => {
+            let remote = S3Remote::from_url(url, None)?;
+            runtime
+                .block_on(remote.repo_id_at_prefix())?
+                .ok_or_else(|| {
+                    Hinted::error(
+                        "no Tidepack repository config in that bucket prefix",
+                        "push a workspace there first, or check the bucket and prefix",
+                    )
+                })
+        }
+        RemoteUrl::File { root } => {
+            let mut candidates: Vec<RepoId> = Vec::new();
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir()
+                        && let Some(name) = entry.file_name().to_str()
+                        && let Ok(id) = name.parse::<RepoId>()
+                    {
+                        candidates.push(id);
+                    }
+                }
+            }
+            candidates.sort_by_key(|id| id.to_string());
+            if let Some(q) = query {
+                for id in &candidates {
+                    if let Ok(store) =
+                        Store::open(&context.paths, *id, &[Box::new(identity.clone())])
+                        && (store.config().workspace_name == q || id.to_string().starts_with(q))
+                    {
+                        return Ok(*id);
+                    }
+                }
+                if let Some(id) = candidates.iter().find(|id| id.to_string().starts_with(q)) {
+                    return Ok(*id);
+                }
+            }
+            match candidates.as_slice() {
+                [one] => Ok(*one),
+                [] => Err(Hinted::error(
+                    format!("no repository under {}", root.display()),
+                    "push a workspace there first, or check the path",
+                )),
+                many => Err(Hinted::error(
+                    format!(
+                        "several repositories under {}:\n{}",
+                        root.display(),
+                        many.iter()
+                            .map(|id| format!("  {id}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
+                    "give the repository id: `tidepack resume <id> --from <url>`",
+                )),
+            }
+        }
+        RemoteUrl::Ssh { .. } => match query.and_then(|q| q.parse::<RepoId>().ok()) {
+            Some(id) => Ok(id),
+            None => Err(Hinted::error(
+                "the repository id on an ssh remote cannot be listed from here",
+                "run `tidepack resume <workspace>` on that machine, or give the \
+                 repository id from `tidepack log` on a machine that has the store",
+            )),
+        },
+    }
+}
+
+/// Open the local store for `repo_id`, creating it from the remote's
+/// sealed config and key files first when this machine has none.
+fn open_or_create_store(
+    context: &Context,
+    url: &RemoteUrl,
+    repo_id: RepoId,
+    identity: &age::pq::Identity,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<Store> {
+    let dirs = StoreDirs::new(&context.paths, repo_id);
+    let existed = dirs.root().is_dir();
+    if existed {
+        // A key file added on another machine since this store was made
+        // reaches this machine from the remote before opening.
+        if let Ok(remote) = connect_remote(url, None, None) {
+            let fetched = runtime.block_on(async {
+                let result: tidepack_transport::Result<Vec<tidepack_store::KeyFile>> = async {
+                    let info = remote.hello(repo_id).await?;
+                    if info.exists {
+                        Ok(remote.key_files().await?)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
+                .await;
+                let _ = remote.close().await;
+                result
+            });
+            if let Ok(key_files) = fetched {
+                let _ = fs::create_dir_all(dirs.keys());
+                for key_file in key_files {
+                    let dest = dirs.keys().join(&key_file.name);
+                    if dest.exists() {
+                        continue;
+                    }
+                    // Temp file + rename, like the storage side: a
+                    // failed or partial write must never leave a
+                    // truncated key file at `dest`, which the exists
+                    // check above would then skip forever.
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let temp = dirs.keys().join(format!(".{}.tmp", key_file.name));
+                    let written = (|| -> std::io::Result<()> {
+                        let mut file = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&temp)?;
+                        file.write_all(&key_file.bytes)?;
+                        file.sync_all()?;
+                        drop(file);
+                        fs::rename(&temp, &dest)
+                    })();
+                    if written.is_err() {
+                        let _ = fs::remove_file(&temp);
+                    }
+                }
+            }
+        }
+    }
+    if !existed {
+        let remote = connect_remote(url, None, None)?;
+        let (sealed_config, key_files) = runtime.block_on(async {
+            let fetched = async {
+                let info = remote.hello(repo_id).await?;
+                if !info.exists {
+                    return Err(Hinted::error(
+                        "that remote holds no copy of this repository",
+                        "push it there first with `tidepack push`",
+                    ));
+                }
+                let sealed = remote.sealed_config().await?;
+                let keys = remote.key_files().await?;
+                Ok::<_, anyhow::Error>((sealed, keys))
+            }
+            .await;
+            let _ = remote.close().await;
+            fetched
+        })?;
+        StorageSide::init(dirs, repo_id, &sealed_config, &key_files).map_err(|error| {
+            Hinted::error(
+                format!("cannot create the local store from the remote: {error}"),
+                "check the store folder is writable",
+            )
+        })?;
+    }
+    open_store_hinted(context, repo_id, identity)
+}
+
+/// With no `--from`: a source remote is any remote this workspace's
+/// config names (or this store has synced with) that currently holds the
+/// ref. `None` means this local store itself is the source of truth.
+fn discover_source_url(
+    context: &Context,
+    store: &Store,
+    repo_id: RepoId,
+    ref_name: &RefName,
+    runtime: &tokio::runtime::Runtime,
+) -> Option<(RemoteUrl, Option<String>)> {
+    let mut candidates: Vec<(RemoteUrl, Option<String>)> = Vec::new();
+    if let Ok(workspace) = config::discover(&context.start_dir().ok()?)
+        && workspace.config.repo_id().ok() == Some(repo_id)
+    {
+        for section in workspace.config.remotes.values() {
+            if let Ok(url) = RemoteUrl::parse(&section.url) {
+                candidates.push((url, section.remote_bin.clone()));
+            }
+        }
+    }
+    if let Ok(seen) = store.db().seen_remotes() {
+        for text in seen {
+            if let Ok(url) = RemoteUrl::parse(&text)
+                && !candidates
+                    .iter()
+                    .any(|(have, _)| have.to_string() == url.to_string())
+            {
+                candidates.push((url, None));
+            }
+        }
+    }
+    let hidden = HiddenRef(hidden_ref_name(&store.crypto().keys, ref_name));
+    for (url, remote_bin) in candidates {
+        let Ok(remote) = connect_remote(&url, Some(store.crypto().clone()), remote_bin.clone())
+        else {
+            continue;
+        };
+        let holds = runtime.block_on(async {
+            let found = async {
+                let info = remote.hello(repo_id).await?;
+                if !info.exists {
+                    return Ok::<bool, tidepack_transport::SyncError>(false);
+                }
+                Ok(remote.read_ref(&hidden).await?.is_some())
+            }
+            .await;
+            let _ = remote.close().await;
+            found.unwrap_or(false)
+        });
+        if holds {
+            return Some((url, remote_bin));
+        }
+    }
+    None
+}
+
+/// Claim a ref whose truth lives in this store (the ssh-remote case):
+/// the same fence bump and lease a remote claim would do.
+fn claim_local(store: &Store, name: &RefName, machine: &Machine, force: bool) -> Result<ObjectId> {
+    let state = store.db().read_ref(name, store.crypto())?.ok_or_else(|| {
+        Hinted::error(
+            format!("ref '{name}' is not in this store yet"),
+            "pull it from a remote first, or take a snapshot here",
+        )
+    })?;
+    let expires = store
+        .db()
+        .ref_lease_expires_ms(name, store.crypto())?
+        .unwrap_or_default();
+    let live_other = state.owner.is_some()
+        && state.owner.as_deref() != Some(machine.id.as_str())
+        && expires.is_some_and(|at| at > tidepack_store::store::now_ms());
+    if live_other && !force {
+        return Err(Hinted::conflict(
+            format!(
+                "{} is owned by {}, whose lease has not run out",
+                name.as_str(),
+                state.owner_name.as_deref().unwrap_or("another machine")
+            ),
+            "`tidepack resume --force` takes it anyway, and that machine's later \
+             pushes go to a side ref",
+        ));
+    }
+    let ownership = Ownership {
+        fence: state.fence + 1,
+        owner: Some(machine.id.clone()),
+        owner_name: Some(machine.name.clone()),
+        lease_ms: DEFAULT_LEASE_MS,
+    };
+    let outcome = store.begin_write()?.commit(CommitRequest {
+        ref_update: Some(RefUpdate {
+            name: name.clone(),
+            expect_version: Some(state.version),
+            new_snapshot: state.snapshot,
+            ownership: Some(ownership),
+        }),
+        ..CommitRequest::default()
+    })?;
+    match outcome {
+        CommitOutcome::Committed { .. } => Ok(state.snapshot),
+        CommitOutcome::RefConflict { .. } => Err(Hinted::conflict(
+            format!("ref '{name}' moved while it was being claimed"),
+            "run `tidepack resume` again",
+        )),
+    }
+}
+
+/// Where a resume restores into: `--to`, else this repo's existing
+/// checkout, else the snapshot's recorded folder when it is usable.
+fn choose_folder(
+    to: Option<PathBuf>,
+    checkout: Option<PathBuf>,
+    snapshot_ws: &Path,
+    usable: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf> {
+    if let Some(to) = to {
+        return Ok(to);
+    }
+    if let Some(checkout) = checkout {
+        return Ok(checkout);
+    }
+    if usable(snapshot_ws) {
+        return Ok(snapshot_ws.to_path_buf());
+    }
+    Err(Hinted::error(
+        format!(
+            "no folder to resume into: {} exists and is not empty",
+            snapshot_ws.display()
+        ),
+        "choose one with --to <dir>",
+    ))
+}
+
+fn folder_usable(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => !path.exists(),
+    }
+}
+
+fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
+    let runtime = sync::runtime()?;
+    let _entered = runtime.enter();
+    let ref_name = match &args.ref_name {
+        Some(text) => RefName::parse(text).map_err(|error| {
+            Hinted::error(
+                format!("'{text}' is not a ref name: {error}"),
+                "use lower-case letters, digits, '.', '_', '-' and '/'",
+            )
+        })?,
+        None => RefName::parse("main")?,
+    };
+    let identity = context.identity()?;
+    let source: Option<(RemoteUrl, Option<String>)>;
+    let store: Store;
+    let repo_id: RepoId;
+    if let Some(from) = &args.from {
+        let url = RemoteUrl::parse(from).map_err(|error| {
+            Hinted::error(
+                format!("{from:?} is not a remote URL: {error}"),
+                "write ssh://[user@]host[:port][/path], file:///abs/path or s3://bucket/prefix",
+            )
+        })?;
+        repo_id = discover_repo_id(
+            context,
+            &url,
+            args.workspace.as_deref(),
+            &identity,
+            &runtime,
+        )?;
+        store = open_or_create_store(context, &url, repo_id, &identity, &runtime)?;
+        source = Some((url, None));
+    } else {
+        let found = find_local_store(context, &identity, args.workspace.as_deref())?;
+        repo_id = found.repo_id;
+        store = open_store_hinted(context, repo_id, &identity)?;
+        source = discover_source_url(context, &store, repo_id, &ref_name, &runtime);
+    }
+    let machine_file = config::machine(context.paths.config_dir())?;
+    let machine = Machine {
+        id: machine_file.id,
+        name: machine_file.name,
+    };
+    let store = Arc::new(store);
+    let engine = Engine::new(store.clone(), machine.clone());
+
+    if let Some((url, remote_bin)) = &source {
+        let remote = connect_remote(url, Some(store.crypto().clone()), remote_bin.clone())?;
+        let key = url.to_string();
+        let target = SyncTarget {
+            remote_name: &key,
+            ref_name: &ref_name,
+            machine_id: &machine.id,
+            machine_name: &machine.name,
+        };
+        let pulled = runtime.block_on(async {
+            let result = pull(&store, remote.as_ref(), &target).await;
+            let _ = remote.close().await;
+            result
+        })?;
+        let _ = pulled;
+    }
+
+    if let Some((url, remote_bin)) = &source {
+        let remote = connect_remote(url, Some(store.crypto().clone()), remote_bin.clone())?;
+        let key = url.to_string();
+        let target = SyncTarget {
+            remote_name: &key,
+            ref_name: &ref_name,
+            machine_id: &machine.id,
+            machine_name: &machine.name,
+        };
+        let claimed = runtime.block_on(async {
+            let result = change_owner(
+                &store,
+                remote.as_ref(),
+                &target,
+                tidepack_store::OwnerChange::Claim {
+                    lease_ms: DEFAULT_LEASE_MS,
+                },
+                args.force,
+            )
+            .await;
+            let _ = remote.close().await;
+            result
+        })?;
+        let _ = claimed;
+    } else {
+        claim_local(&store, &ref_name, &machine, args.force)?;
+    }
+
+    let state = store
+        .db()
+        .read_ref(&ref_name, store.crypto())?
+        .ok_or_else(|| {
+            Hinted::error(
+                format!("ref '{ref_name}' has no snapshot to resume"),
+                "push it from a machine that has it first",
+            )
+        })?;
+    let snapshot = store.get_snapshot(&state.snapshot)?;
+    let checkout_rows = store.db().list_checkouts()?;
+    let existing_checkout = checkout_rows
+        .iter()
+        .find(|row| row.ref_name == ref_name)
+        .or_else(|| checkout_rows.first())
+        .map(|row| PathBuf::from(OsStr::from_bytes(&row.path)));
+    let snapshot_ws = PathBuf::from(OsStr::from_bytes(&snapshot.workspace_path));
+    let to_abs = args.to.as_ref().map(|to| {
+        if to.is_absolute() {
+            to.clone()
+        } else {
+            context.start_dir().unwrap_or_default().join(to)
+        }
+    });
+    let folder = choose_folder(
+        to_abs,
+        existing_checkout.clone(),
+        &snapshot_ws,
+        &folder_usable,
+    )?;
+    let is_checkout = existing_checkout.as_ref() == Some(&folder)
+        || checkout_rows
+            .iter()
+            .any(|row| row.path == folder.as_os_str().as_encoded_bytes());
+    validate_target_folder(&folder, is_checkout)?;
+
+    let rules = config::discover(&folder)
+        .map(|found| found.config.scan_rules())
+        .unwrap_or_default();
+    let checkout = Checkout {
+        path: folder.clone(),
+        ref_name: ref_name.clone(),
+        rules,
+    };
+    if is_checkout {
+        let agents_section = config::discover(&folder)
+            .map(|found| found.config.agents)
+            .unwrap_or_default();
+        let sessions = snapshots::capture_sessions_tree(
+            context,
+            &store,
+            &folder,
+            &agents_section,
+            None,
+            tidepack_store::WriteOptions::default().lock_timeout,
+        )?;
+        match engine.snap(
+            &checkout,
+            SnapOptions {
+                message: format!("auto: before resume to {}", output::short(&state.snapshot)),
+                method: SnapMethod::Manual,
+                sessions,
+                allow_empty: false,
+            },
+            &NoProgress,
+        )? {
+            SnapOutcome::Created { .. } | SnapOutcome::NoChanges { .. } => {}
+            SnapOutcome::RefMoved { .. } => {
+                return Err(Hinted::conflict(
+                    "the folder kept changing while it was saved before the resume; nothing was restored",
+                    "run `tidepack resume` again",
+                ));
+            }
+        }
+    } else if !folder.exists() {
+        fs::create_dir_all(&folder)?;
+    }
+    let plan = plan_restore(&engine, &checkout, snapshot.root)?;
+    apply_restore(
+        &engine,
+        &checkout,
+        &plan,
+        &RestoreOptions {
+            force: false,
+            durable: false,
+        },
+    )?;
+    if !is_checkout {
+        let outcome = store.begin_write()?.commit(CommitRequest {
+            checkout: Some(CheckoutRow {
+                path: folder.as_os_str().as_encoded_bytes().to_vec(),
+                ref_name: ref_name.clone(),
+                created_at: tidepack_store::store::now_ms(),
+            }),
+            ..CommitRequest::default()
+        })?;
+        if matches!(outcome, CommitOutcome::RefConflict { .. }) {
+            return Err(Hinted::conflict(
+                "the store moved while recording the resumed folder",
+                "run `tidepack resume` again",
+            ));
+        }
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut commands: Vec<Vec<String>> = Vec::new();
+    let mut written_sessions: Vec<Vec<u8>> = Vec::new();
+    if !args.no_sessions {
+        let imported = import_sessions(context, &engine, &store, &snapshot, &folder, args.force)?;
+        commands = imported.commands;
+        warnings = imported.warnings;
+        written_sessions = imported.written;
+    }
+
+    let name = snapshot_workspace_name(&snapshot);
+    let json = json!({
+        "workspace": name,
+        "repository": repo_id.to_string(),
+        "ref": ref_name.as_str(),
+        "snapshot": state.snapshot.to_string(),
+        "folder": output::path_json(folder.as_os_str().as_encoded_bytes()),
+        "commands": commands
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|word| shell_word(word))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>(),
+        "sessions_written": written_sessions.iter().map(|p| output::path_json(p)).collect::<Vec<_>>(),
+        "warnings": warnings,
+    });
+    Ok(ResumeOutcome {
+        name,
+        folder,
+        snapshot: state.snapshot,
+        commands,
+        warnings,
+        json,
+    })
+}
+
+fn snapshot_workspace_name(snapshot: &Snapshot) -> String {
+    Path::new(OsStr::from_bytes(&snapshot.workspace_path))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn validate_target_folder(folder: &Path, is_checkout: bool) -> Result<()> {
+    match fs::symlink_metadata(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(meta) if !meta.is_dir() => Err(Hinted::error(
+            format!("{} exists and is not a folder", folder.display()),
+            "choose a folder with --to <dir>",
+        )),
+        Ok(_) if is_checkout => Ok(()),
+        Ok(_) => {
+            let empty = fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none());
+            if empty {
+                Ok(())
+            } else {
+                Err(Hinted::error(
+                    format!(
+                        "{} is not empty and is not a checkout of this repository",
+                        folder.display()
+                    ),
+                    "choose an empty folder with --to <dir>, or remove the folder first",
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImportOutcome {
+    commands: Vec<Vec<String>>,
+    warnings: Vec<String>,
+    written: Vec<Vec<u8>>,
+}
+
+fn import_sessions(
+    context: &Context,
+    engine: &Engine,
+    store: &Store,
+    snapshot: &Snapshot,
+    folder: &Path,
+    force: bool,
+) -> Result<ImportOutcome> {
+    let Some(sessions_root) = snapshot.sessions else {
+        return Ok(ImportOutcome::default());
+    };
+    let mut captured: Vec<CapturedFile> = Vec::new();
+    for item in engine.walk_tree(sessions_root) {
+        let (path, entry) = item?;
+        if let Entry::File { chunks, .. } = entry {
+            let mut bytes = Vec::new();
+            for chunk in &chunks {
+                bytes.extend_from_slice(&store.get(chunk)?);
+            }
+            captured.push(CapturedFile { path, bytes });
+        }
+    }
+    let manifest = captured
+        .iter()
+        .find(|file| file.path == b"manifest.json")
+        .and_then(|file| Manifest::from_bytes(&file.bytes).ok());
+    if manifest.is_none() {
+        // Sessions without a manifest can still be placed by prefix.
+    }
+    let all = adapters(&context.paths);
+    let mut commands = Vec::new();
+    let mut warnings = Vec::new();
+    let mut written: Vec<Vec<u8>> = Vec::new();
+    for adapter in &all {
+        let kind = adapter.agent();
+        let prefix: &[u8] = match kind {
+            AgentKind::Claude => b"claude/",
+            AgentKind::Codex => b"codex/",
+        };
+        let files: Vec<CapturedFile> = captured
+            .iter()
+            .filter(|file| file.path.starts_with(prefix))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        let report = adapter.import(
+            &files,
+            &snapshot.workspace_path,
+            folder,
+            &ImportOpts { force },
+        )?;
+        warnings.extend(report.warnings);
+        written.extend(report.written);
+        if let Some(entry) = manifest.as_ref().and_then(|m| m.agent(kind))
+            && entry.format == "known"
+            && let Some(id) = &entry.last_session_id
+        {
+            commands.push(adapter.resume_command(id));
+        }
+    }
+    Ok(ImportOutcome {
+        commands,
+        warnings,
+        written,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_folder_choice_table() {
+        let usable = |path: &Path| path == Path::new("/home/alice/ws");
+        type FolderRow<'a> = (
+            Option<PathBuf>,
+            Option<PathBuf>,
+            &'a Path,
+            Result<PathBuf, ()>,
+        );
+        let rows: Vec<FolderRow> = vec![
+            (
+                Some(PathBuf::from("/chosen")),
+                Some(PathBuf::from("/checkout")),
+                Path::new("/home/alice/ws"),
+                Ok(PathBuf::from("/chosen")),
+            ),
+            (
+                None,
+                Some(PathBuf::from("/checkout")),
+                Path::new("/home/alice/ws"),
+                Ok(PathBuf::from("/checkout")),
+            ),
+            (
+                None,
+                None,
+                Path::new("/home/alice/ws"),
+                Ok(PathBuf::from("/home/alice/ws")),
+            ),
+        ];
+        for (to, checkout, snapshot_ws, expected) in rows {
+            assert_eq!(
+                choose_folder(to, checkout, snapshot_ws, &usable).map_err(|_| ()),
+                expected
+            );
+        }
+        // The recorded folder exists and is not usable, with no checkout:
+        // the user must choose.
+        assert!(choose_folder(None, None, Path::new("/home/alice/busy"), &usable).is_err());
+    }
+}

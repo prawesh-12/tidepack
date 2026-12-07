@@ -34,12 +34,15 @@ const LOOKUP_EVERY: usize = 256;
 pub struct WriteOptions {
     /// Seal a pack when the next entry would take it past this many bytes.
     pub pack_target: u64,
+    /// How long to wait for the store lock before giving up.
+    pub lock_timeout: std::time::Duration,
 }
 
 impl Default for WriteOptions {
     fn default() -> Self {
         Self {
             pack_target: PACK_TARGET,
+            lock_timeout: crate::lock::LOCK_TIMEOUT,
         }
     }
 }
@@ -109,6 +112,10 @@ pub enum CommitOutcome {
 
 enum Message {
     Put(StoredEntry),
+    /// Move an object already stored elsewhere into this transaction's
+    /// packs (gc repacking), recording its old pack for the commit-time
+    /// location update.
+    Relocate(StoredEntry, PackId),
     /// The flag keeps the transaction open after a ref conflict.
     Commit(Box<CommitRequest>, bool, Sender<Result<CommitOutcome>>),
     Abort(Sender<Result<()>>),
@@ -145,6 +152,7 @@ impl WriteTxn {
             options,
             pending: HashSet::new(),
             queue: Vec::new(),
+            relocations: Vec::new(),
             data: None,
             trees: None,
             sealed: Vec::new(),
@@ -195,6 +203,14 @@ impl WriteTxn {
     /// opened and checked them against `entry.id`.
     pub fn put_stored(&self, entry: StoredEntry) -> Result<()> {
         self.send(Message::Put(entry))
+    }
+
+    /// Move `entry` (already indexed in `from`) into this transaction's
+    /// packs: its stored bytes are appended like a put, but the commit
+    /// updates the existing object row's location instead of inserting
+    /// a new one. Used by gc repacking.
+    pub fn relocate(&self, entry: StoredEntry, from: PackId) -> Result<()> {
+        self.send(Message::Relocate(entry, from))
     }
 
     /// Seal packs, then one SQLite transaction. Returns after COMMIT.
@@ -252,8 +268,11 @@ struct Writer {
     options: WriteOptions,
     /// Ids appended in this transaction.
     pending: HashSet<ObjectId>,
-    /// Puts waiting for one batched dedupe lookup.
-    queue: Vec<StoredEntry>,
+    /// Puts waiting for one batched dedupe lookup, tagged with the pack
+    /// to relocate from when it is a relocation rather than a put.
+    queue: Vec<(StoredEntry, Option<PackId>)>,
+    /// Objects moved by this transaction: (id, pack it moves from).
+    relocations: Vec<(ObjectId, PackId)>,
     data: Option<PackWriter>,
     trees: Option<PackWriter>,
     sealed: Vec<SealedPack>,
@@ -267,7 +286,17 @@ impl Writer {
             match message {
                 Message::Put(entry) => {
                     if self.failed.is_none() {
-                        self.queue.push(entry);
+                        self.queue.push((entry, None));
+                        if self.queue.len() >= LOOKUP_EVERY
+                            && let Err(error) = self.drain_queue()
+                        {
+                            self.failed = Some(error);
+                        }
+                    }
+                }
+                Message::Relocate(entry, from) => {
+                    if self.failed.is_none() {
+                        self.queue.push((entry, Some(from)));
                         if self.queue.len() >= LOOKUP_EVERY
                             && let Err(error) = self.drain_queue()
                         {
@@ -301,13 +330,27 @@ impl Writer {
     /// Dedupe the queued puts and append the new ones to packs.
     fn drain_queue(&mut self) -> Result<()> {
         let queue = std::mem::take(&mut self.queue);
-        let ids: Vec<ObjectId> = queue.iter().map(|entry| entry.id).collect();
+        let ids: Vec<ObjectId> = queue.iter().map(|(entry, _)| entry.id).collect();
         let stored = self.db.lookup_many(&ids)?;
-        for (entry, location) in queue.into_iter().zip(stored) {
-            if location.is_some() || !self.pending.insert(entry.id) {
-                continue;
+        for ((entry, from), location) in queue.into_iter().zip(stored) {
+            match from {
+                Some(old_pack) => {
+                    // Already indexed (in `old_pack`): append its stored
+                    // bytes to the new packs and remember the move. The
+                    // commit updates the row; the dedupe lookup must not
+                    // skip it.
+                    if self.pending.insert(entry.id) {
+                        self.append(&entry)?;
+                        self.relocations.push((entry.id, old_pack));
+                    }
+                }
+                None => {
+                    if location.is_some() || !self.pending.insert(entry.id) {
+                        continue;
+                    }
+                    self.append(&entry)?;
+                }
             }
-            self.append(&entry)?;
         }
         Ok(())
     }
@@ -427,17 +470,47 @@ impl Writer {
             tx.execute(
                 "INSERT OR IGNORE INTO snapshots(id, root, first_parent, log_parent, created_at_ms,
                    machine_name, message, method)
-                 VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     snapshot.id.as_bytes().as_slice(),
                     snapshot.root.as_bytes().as_slice(),
                     snapshot.first_parent.map(|id| id.0.to_vec()),
+                    snapshot.log_parent.map(|id| id.0.to_vec()),
                     snapshot.created_at_ms as i64,
                     snapshot.machine_name,
                     snapshot.message,
                     snapshot.method as u8
                 ],
             )?;
+        }
+
+        // Relocated objects keep their id and kind; only their location
+        // moves to the new packs sealed above.
+        if !self.relocations.is_empty() {
+            for (id, old_pack) in &self.relocations {
+                // Find this object's new entry by id (its new pack is the
+                // one sealed in this transaction holding it).
+                let found = self.sealed.iter().find_map(|pack| {
+                    pack.entries
+                        .iter()
+                        .find(|entry| entry.id == *id)
+                        .map(|entry| (pack.id, *entry))
+                });
+                let Some((new_pack, entry)) = found else {
+                    continue;
+                };
+                tx.execute(
+                    "UPDATE objects SET pack_id = ?1, pack_offset = ?2, stored_len = ?3
+                     WHERE id = ?4 AND pack_id = ?5",
+                    params![
+                        new_pack.0.as_slice(),
+                        entry.offset as i64,
+                        entry.stored_len,
+                        id.as_bytes().as_slice(),
+                        old_pack.0.as_slice(),
+                    ],
+                )?;
+            }
         }
 
         // 6. Ref compare-and-swap; a conflict rolls everything back.
@@ -518,6 +591,7 @@ impl Writer {
         tx.commit()?;
         failpoint("commit.after_commit_before_reply");
         self.sealed.clear();
+        self.relocations.clear();
         Ok(CommitOutcome::Committed { new_ref_version })
     }
 

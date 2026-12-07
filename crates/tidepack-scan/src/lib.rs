@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod read;
 pub mod rules;
+pub mod secrets;
 pub mod settle;
 pub mod walk;
 
@@ -15,6 +16,10 @@ use thiserror::Error;
 pub use cache::{RACY_MARGIN_NS, cache_reusable};
 pub use read::{MAX_READ_ATTEMPTS, ReadOutcome, read_stable};
 pub use rules::{DEFAULT_EXCLUDES, ExcludeReason, Matchers, ScanRules};
+pub use secrets::{
+    AllowList, FileToScan, Finding, ScanOutcome, SecretsError, changed_files, scan_bytes,
+    scan_files, scan_snapshots, tree_files,
+};
 pub use settle::{Consistency, MAX_ROUNDS, settle};
 pub use walk::{EntryKind, Excluded, FileStat, ScanEntry, ScanResult, ScanWarning, now_ns, scan};
 
