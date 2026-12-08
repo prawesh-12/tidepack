@@ -1,0 +1,8 @@
+flowchart LR
+    WS[workspace folder] -->|scan + stat cache| SCAN[tidepack-scan]
+    SCAN --> ENG[tidepack-engine<br/>snapshot builder]
+    ENG -->|chunk, compress, seal| STORE[(tidepack-store<br/>packs + meta.db)]
+    STORE --> REST[tidepack-restore<br/>SafeRoot writes]
+    REST --> WS
+    STORE <--> TR[tidepack-transport]
+    TR <-->|SSH, file or S3| REMOTE[(remote store<br/>untrusted)]

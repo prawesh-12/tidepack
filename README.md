@@ -1,171 +1,176 @@
-# Tidepack
+<p align="center">
+  <img src="docs/assets/tidepack-logo.png" width="180" alt="Tidepack logo" />
+</p>
 
-Tidepack snapshots your workspace files, the build folders you choose, and your Claude Code or Codex sessions. Use the `tidepack` CLI to restore a snapshot, fork it for a second agent, or hand it off through an SSH host, a mounted disk, or an S3-compatible bucket.
+<h1 align="center">Tidepack</h1>
 
-Think of it as an undo button and a suitcase for agent work. Snapshot before the agent starts, roll back any turn in one command, give a second agent its own copy, and push the whole thing to another machine, all without the storage ever seeing your files.
+<p align="center">
+  <strong>Snapshot your coding agent's workspace. Undo any turn. Move the work to any machine.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0"><img src="https://img.shields.io/github/v/release/prawesh-12/tidepack?label=release" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey" alt="Platform: Linux and macOS" />
+  <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg" alt="License: Apache 2.0 or MIT" />
+</p>
+
+<p align="center">
+  Tidepack snapshots your workspace files, the build folders you choose, and your Claude Code or Codex sessions.
+  Restore a snapshot to undo an agent's turn, fork the workspace so a second agent gets its own copy, or hand the
+  whole thing off to another machine over SSH, a mounted disk, or an S3 bucket. Storage never sees your files'
+  names or contents.
+</p>
+
+<p align="center">
+  <a href="https://www.youtube.com/watch?v=8hbaqNB7o7I">
+    <img src="docs/assets/tidepack-demo-play.jpg" width="720" alt="Watch the Tidepack demo on YouTube" />
+  </a>
+</p>
+
+<p align="center">
+  <em>Watch the demo (90 seconds)</em>
+</p>
+
+**Status: pre-alpha.** Tidepack v0.1.0 is available for Linux (x86_64, arm64) and macOS (arm64). The local engine, hooks, transports, handoff, and garbage collection work and are tested. See [limitations](#limitations) for what it does not do yet.
 
 ```sh
-tidepack init                         # make this folder a workspace, with an encrypted store
+cd ~/code/shop-api
+tidepack init
 tidepack snap -m "before the refactor"
 # … the agent works …
-tidepack status                       # what changed since the newest snapshot
-tidepack restore @                    # put everything back (the current state is saved first)
-tidepack push devbox                  # send the snapshots to another machine
+tidepack restore @    # put everything back (the current state is saved first)
+tidepack push devbox  # send the snapshots to another machine
 ```
 
-For agents that stay running, install the per-turn hook instead of snapshotting by hand:
+---
 
-```sh
-tidepack hooks install claude         # or: tidepack hooks install codex
-# … the agent works …
-tidepack restore @-1                  # undo its last turn, shell edits included
-```
+## Features
 
-> **Status: pre-alpha.** The local engine, restore, fork, verification, push/pull over `ssh://`, `file://` and `s3://`, the secret scan, agent session capture, handoff and resume, ownership between machines, and garbage collection work and are tested (see [What works today](#what-works-today)). [Tidepack v0.1.0](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0) is available for Linux and macOS.
+### Snapshots and undo
 
-## What Tidepack promises
+- Snapshots cover tracked and untracked files, `.git/`, and any ignored folders you list in `.tidepack.toml` (such as `node_modules`), plus the agent's own session files for the workspace.
+- Restore is byte-identical, modes and symlinks included, and every restore saves the current folder first, so it can itself be undone.
+- Once `snap` returns, the snapshot survives a crash or power loss. Packs are written and fsynced before the one transaction that makes a snapshot exist.
+- Secrets such as `.env` files and private keys are always left out. `tidepack snap --show-excluded` lists what was left out and why.
 
-1. **Durable.** Once `snap` returns, the snapshot survives a crash or power loss.
-2. **Exact.** A restore gives back byte-identical files, modes and symlinks.
-3. **Checked.** Every object is authenticated and checked against its id when read. Corruption or tampering is reported, never used silently.
-4. **No silent overwrites.** A push never moves a ref that someone else moved since you last read it. Conflicts end up on side refs, never merged.
-5. **Safe to clean up.** `gc` never deletes data that a snapshot, or a push in progress, still needs.
-6. **Private.** Everything stored is encrypted with your key. Storage can't read your files, their names or your folder layout, and can't change or roll back your data without Tidepack noticing.
+### Agent hooks
 
-What it doesn't do:
+- Install a per-turn hook once (`tidepack hooks install claude` or `codex`) and every finished agent turn is snapshotted automatically, shell edits included.
+- The hook always exits 0 and stays quiet. Skipped turns are logged to `hook.log`, where you can see why.
 
-- capture running processes, open ports or databases
-- merge concurrent edits
-- run on Windows (Linux and macOS only, for now)
-- stop storage from deleting your data (it notices; keep a versioned bucket or a second remote)
-- understand agent session formats it hasn't seen (it copies them untouched and warns)
+### Several agents, several machines
 
-## What works today
+- `tidepack fork experiment` gives a second agent its own copy of the workspace, sharing disk blocks on filesystems that support clones (btrfs, XFS with `reflink=1`, bcachefs).
+- One machine owns a ref at a time. Ownership is enforced by a fence number and a lease, not by clocks, so a stale machine cannot overwrite the owner's work. Conflicts land on side refs and are never merged.
+- `tidepack handoff devbox` plus `tidepack resume` moves the files and the agent conversation to another machine and picks up where you left off.
 
-| Area | Commands | State |
-|---|---|---|
-| Workspaces and snapshots | `init`, `snap`, `log`, `show`, `status`, `diff` | Works |
-| Restore | `restore` (`--dry-run`, `--force`, `--durable`) | Works; saves the folder first so every restore can be undone |
-| Keys | `key show`, `key add` (age recipient, `--recovery`, `--passphrase`), `key list`, `key remove` | Works |
-| Checking a store | `verify` (`--read-data`, `--rebuild-index`) | Works; crash and power-loss tested |
-| Parallel agents | `fork`, `doctor` | Works; uses copy-on-write clones where the filesystem has them |
-| Remotes | `remote add/list/remove`, `push`, `pull`, `serve --stdio` over `ssh://` and `file://` | Works; interrupted pushes resume |
-| Ownership between machines | `take`, `refs`; fencing, leases and side refs | Works; a stale machine can't overwrite the owner's work |
-| Secret scan before a push | `push --allow-secret <glob>`, `[secrets] allow` in `.tidepack.toml` | Works; blocks the push (exit 5), sends nothing, never prints the secret |
-| `s3://` remotes | `remote add`, `push`, `pull`, `doctor --remote` over HTTPS | Conditional writes verified on AWS S3 (`ap-south-1`, 2026-12-08) and MinIO. Cloudflare R2 check pending. |
-| Agent sessions (Claude Code, Codex) | captured by every `snap` (disable per agent in `[agents]`), imported with working-folder fields rewritten | Works; capture and placement are tested per recorded version |
-| Hand-off and resume on another machine | `handoff`, `resume [--from] [--to] [--launch]` | Works over `ssh://`, `file://` and `s3://`; sessions placed and paths rewritten |
-| Automatic snapshots from agent hooks | `hooks install/uninstall/status`, `snap --hook` | Works for Claude Code and Codex; always exits 0, logs to `hook.log` |
-| Garbage collection and rekey | `gc`, `gc --remote`, `gc --all-remotes`, `rekey` | Works; retention keeps the newest 50 snapshots, one per hour for 48 hours and one per day for 30 days, packs wait out a 24 h grace period before deletion |
-| Release binaries | Linux x86_64 and arm64, macOS arm64 | Platform archives have SHA-256 checksums and GitHub build attestations. |
+### Transports
+
+- `ssh://` remotes run your own `ssh` with `BatchMode=yes` and host-key checking on. The remote side (`tidepack serve --stdio`) never loads a key.
+- `s3://` remotes need no Tidepack server anywhere. Ref updates are conditional writes, verified on AWS S3 and MinIO. Cloudflare R2 checks are still pending.
+- `file://` remotes work on a mounted disk.
+- Interrupted pushes resume. Pulls never overwrite your line: if both machines moved, yours is kept on a side ref.
+
+### Safety and upkeep
+
+- Everything stored is sealed with XChaCha20-Poly1305, Padmé-padded, and wrapped for each allowed key with [age](https://age-encryption.org). Object ids are keyed BLAKE3, so storage cannot confirm a known file is in your store.
+- Every object read is hashed and checked against its id. Corruption or tampering is reported, never used silently.
+- A push scans what is about to leave for credential shapes and blocks (exit 5) if it finds one. It sends nothing and never prints the secret.
+- `tidepack verify` checks packs, trees, and refs. `--read-data` also re-reads every object.
+- `gc` deletes packs only after a grace period, a fresh re-check, and no push in flight. `tidepack rekey` rewrites the kept history under a new master key.
+
+---
+
+## Limitations
+
+- No capture of running processes, open ports, or databases.
+- No merging of concurrent edits. Conflicting lines are kept apart on side refs for you to choose between.
+- Linux and macOS only. There is no Windows build for now.
+- Storage can delete your data. Tidepack notices tampering and rollback, but keep a versioned bucket or a second remote if that matters to you.
+- Agent session formats Tidepack has not seen are copied untouched, with a warning.
+
+---
 
 ## Install
 
-Download the archive for your platform and its checksum from the [v0.1.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0). On Linux x86_64, verify the archive before extracting it.
-
-```sh
-sha256sum -c tidepack-cli-x86_64-unknown-linux-gnu.tar.xz.sha256
-gh attestation verify tidepack-cli-x86_64-unknown-linux-gnu.tar.xz --repo prawesh-12/tidepack
-tar -xJf tidepack-cli-x86_64-unknown-linux-gnu.tar.xz
-install -Dm755 tidepack-cli-x86_64-unknown-linux-gnu/tidepack "$HOME/.local/bin/tidepack"
-```
-
-Add `$HOME/.local/bin` to your `PATH` if needed. The release also includes a CycloneDX software bill of materials and a shell installer. Read the installer before running it.
-
-Install with Cargo using the published lockfile.
-
-```sh
-cargo install tidepack-cli --locked
-```
-
-Or install from the Homebrew tap.
+With Homebrew:
 
 ```sh
 brew install prawesh-12/tap/tidepack-cli
 ```
 
-To build from a checkout, run `cargo install --locked --path crates/tidepack-cli` at the repository root.
+Or with Cargo, using the published lockfile:
 
-Run `tidepack doctor` to check your installation. For an SSH handoff, install Tidepack on both machines so the remote can run `tidepack serve --stdio`.
+```sh
+cargo install tidepack-cli --locked
+```
+
+Or download the archive for your platform from the [v0.1.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0) and verify it before extracting:
+
+```sh
+tarball=tidepack-cli-x86_64-unknown-linux-gnu.tar.xz
+sha256sum -c $tarball.sha256
+gh attestation verify $tarball --repo prawesh-12/tidepack
+tar -xJf $tarball
+install -Dm755 tidepack-cli-x86_64-unknown-linux-gnu/tidepack "$HOME/.local/bin/tidepack"
+```
+
+The release also carries a CycloneDX software bill of materials and a shell installer. Read the installer before running it.
+
+To build from a checkout, run `cargo install --locked --path crates/tidepack-cli` at the repository root. Run `tidepack doctor` to check your installation. For an SSH handoff, install Tidepack on both machines so the remote can run `tidepack serve --stdio`.
+
+---
 
 ## A short tour
 
 ### Snapshot and undo
 
 ```sh
-cd ~/code/shop-api
 tidepack init
-tidepack key add --recovery          # a recovery key, shown once; keep it somewhere safe
-
+tidepack key add --recovery   # a recovery key, shown once; keep it somewhere safe
 tidepack snap -m "before the refactor"
-tidepack log                         # newest first
-tidepack diff @                      # what changed since the newest snapshot, one line per path
-tidepack restore @ --dry-run         # what a restore would change
-tidepack restore @                   # do it
+tidepack log                  # newest first
+tidepack diff @               # what changed since the newest snapshot
+tidepack restore @ --dry-run  # what a restore would change
+tidepack restore @            # do it
 ```
 
-`init` creates an encrypted store under `~/.local/share/tidepack/` and a key for this machine at `~/.config/tidepack/identity.txt` if there isn't one. It also writes `.tidepack.toml`, which holds no secrets.
+`init` creates an encrypted store under `~/.local/share/tidepack/`, a key for this machine at `~/.config/tidepack/identity.txt` if there isn't one, and a `.tidepack.toml` that holds no secrets. To capture ignored folders such as `node_modules` or `target`, list them under `[include] ignored` in that file. Snapshots are named by `@` (newest), `@-N`, a ref name such as `main`, or the first 6 or more hex digits of an id. A snapshot also carries the agent's session files, trimmed to the last complete line so the conversation can be placed on another machine later. Tidepack never writes an agent's own databases. See [agent sessions](docs/formats/agent-sessions.md).
 
-By default a snapshot holds what git would track, untracked files, and `.git/` itself. To also capture ignored folders such as `node_modules` or `target`, list them in `.tidepack.toml`:
+### Automatic snapshots from hooks
 
-```toml
-[include]
-ignored = ["node_modules", "target", ".venv"]
+```sh
+tidepack hooks install claude   # or: tidepack hooks install codex
+# … the agent works …
+tidepack restore @-1            # undo its last turn
 ```
-
-Secrets such as `.env` files and private keys are always left out. `tidepack snap --show-excluded` lists what was left out and why.
-
-A snapshot also carries the agent's own session files for this workspace. Tidepack reads Claude Code's transcript folder or Codex's rollout files stably, trimmed to the last complete line, so the conversation can be placed on another machine later. Tidepack never writes an agent's own databases, and on import it rewrites only the recorded working-folder fields, never message text. Turn either adapter off in `.tidepack.toml` with `[agents] claude = false` or `codex = false`. See [agent sessions](docs/formats/agent-sessions.md).
-
-Snapshots are named by `@` (the newest), `@-N` (N before it), a ref name such as `main`, or the first 6 or more hex digits of an id.
 
 ### A second agent in parallel
 
 ```sh
-tidepack fork experiment             # ../shop-api-experiment, on ref fork/experiment
+tidepack fork experiment        # ../shop-api-experiment, on ref fork/experiment
 ```
 
-The fork shares disk blocks with the original wherever the filesystem can clone files (btrfs, XFS with `reflink=1`, bcachefs), so it is fast and small. Elsewhere files are copied.
+Where the filesystem can clone files, the fork shares disk blocks with the original and is fast and small. Elsewhere files are copied. See [parallel agents](docs/guides/parallel-agents.md).
 
 ### Another machine
 
 ```sh
 tidepack remote add devbox ssh://devbox
-tidepack push                        # only what's new is sent; an interrupted push resumes
-# on devbox, or on a third machine that was given access with `tidepack key add age1…`:
+tidepack push   # only what is new is sent; an interrupted push resumes
 tidepack pull
 tidepack restore main
 ```
 
-Before anything leaves, a push scans what's new for credential shapes (API keys, private keys, passwords embedded in URLs, including inside captured agent transcripts) and blocks with exit code 5 if it finds one. It sends nothing and never prints the secret, only its first four characters and length. Built-in excludes keep files such as `.env` out of snapshots. The scan catches the token pasted into a normal file. A false positive can be let through for one push with `tidepack push --allow-secret 'path/glob'`, or for good in `.tidepack.toml`:
+Remote URLs look like `ssh://[user@]host[:port][/path]`, `file:///abs/path` for a mounted disk, or `s3://bucket/prefix` for a bucket. Before anything leaves, a push scans for credential shapes, including inside captured agent transcripts, and blocks with exit code 5 if it finds one. It prints only a secret's first four characters and its length, and an allowed finding is still reported, so nothing passes silently. Let a false positive through for one push with `tidepack push --allow-secret 'path/glob'`, or for good under `[secrets] allow` in `.tidepack.toml`. See the [secret scan](docs/formats/secret-scan.md), [remotes](docs/guides/remotes.md), and [bucket layout](docs/formats/s3-layout.md).
 
-```toml
-[secrets]
-allow = ["test/fixtures/**"]
-```
+Bucket credentials come from the usual `AWS_*` environment, never from `.tidepack.toml`. Plain-HTTP endpoints are refused except loopback test servers with `TIDEPACK_ALLOW_HTTP=1`. `tidepack doctor --remote <name>` prints the bucket hardening checks. Harden the bucket with versioning and Object Lock.
 
-An allowed finding is still reported, so nothing passes silently. Anything allowed through is still stored encrypted; the scan stops secrets travelling to every machine holding a key for the workspace. See [secret scan](docs/formats/secret-scan.md).
+If both machines made snapshots since they last synced, `pull` keeps this machine's line on a side ref such as `main@laptop-1` and moves `main` to the remote's. Nothing is lost and nothing is merged. `tidepack diff main@laptop-1 main` shows the two lines, and you choose which to keep.
 
-Remote URLs look like `ssh://[user@]host[:port][/path]` (`/~/path` is under your home there), `file:///abs/path` for a mounted disk, or `s3://bucket/prefix` for a bucket (AWS S3, Cloudflare R2, MinIO). A bucket remote runs no Tidepack server anywhere: ref updates are conditional writes, so two machines pushing at once can't overwrite each other. Credentials come from the usual `AWS_*` environment, never from `.tidepack.toml`; plain-HTTP endpoints are refused except loopback test servers with `TIDEPACK_ALLOW_HTTP=1`. Harden the bucket with versioning and Object Lock. `tidepack doctor --remote <name>` prints the checks. See [bucket layout](docs/formats/s3-layout.md) and [remotes](docs/guides/remotes.md). Tidepack runs your own `ssh` with `BatchMode=yes`, so `~/.ssh/config` applies and host-key checking is never turned off. Set `TIDEPACK_SSH_COMMAND` to use a different command, as you would `GIT_SSH_COMMAND`.
-
-If both machines made snapshots since they last synced, `pull` keeps this machine's line on a side ref such as `main@laptop-1` and moves `main` to the remote's. Nothing is lost.
-
-### Using two machines
-
-When you move between a laptop and a devbox, one machine at a time is in charge of the workspace. Run `tidepack take` on the machine you're moving to:
-
-```sh
-tidepack take devbox                 # this machine now owns main on devbox
-tidepack refs devbox                 # who owns what, with every record checked
-```
-
-Every change of owner raises a number on the ref, its **fence**. A machine that was in charge before (say, an agent still running on the laptop you left) still carries the old fence, so its push is refused by that number, not by anyone's clock. Its snapshot isn't thrown away: it's kept under a side ref such as `main@laptop-1`, the command exits with code 3, and from then on that machine's snapshots go to the side ref too, with a warning. The owner's `main` never moves underneath it.
-
-Nothing is merged. `tidepack diff main@laptop-1 main` shows the two lines, and you choose which to keep. `take` refuses to take a ref from a machine whose lease (7 days, renewed by its pushes) is still live unless you add `--force`, and it names that machine. See [two machines, one workspace](docs/guides/two-machines.md).
+When you move between machines, one at a time owns the workspace. Run `tidepack take devbox` on the machine you are moving to, and `tidepack refs devbox` to see who owns what. Every change of owner raises the ref's fence number, so a machine you left behind is refused by that number, not by anyone's clock. Its snapshots are kept on a side ref, and the command exits 3. `take` refuses a live lease (7 days, renewed by pushes) unless you add `--force`. See [two machines, one workspace](docs/guides/two-machines.md).
 
 ### First handoff in 5 minutes
-
-[Watch Codex resume a laptop conversation on EC2 and recall the build result (23-second video).](docs/media/codex-resume-on-ec2.mp4)
 
 ```sh
 # on the devbox, once:
@@ -188,29 +193,25 @@ tidepack resume shop-api
 claude --resume 3b5f…                    # or: tidepack resume shop-api --launch
 ```
 
-The handoff snaps (with the agent's session), secret-scans, pushes only what's new, and releases ownership in the same compare-and-swap that moves the ref. Resuming pulls, claims the ref, restores the folder at whatever path this machine uses, and places the session with its recorded paths rewritten. The printed command continues the same conversation. With a bucket instead of a machine, the remote is `s3://bucket/prefix` and the resume line gains `--from s3://bucket/prefix` when the other side has no store yet. Coming back is the same two commands in reverse. See [handoff](docs/guides/handoff.md).
+The handoff snaps (with the agent's session), secret-scans, pushes only what is new, and releases ownership in the same compare-and-swap that moves the ref. Resuming pulls, claims the ref, restores the folder at whatever path this machine uses, and places the session with its recorded paths rewritten. With a bucket instead of a machine, the remote is `s3://bucket/prefix` and the resume line gains `--from s3://bucket/prefix` when the other side has no store yet. See [handoff](docs/guides/handoff.md).
 
-### Cleaning up
-
-```sh
-tidepack gc                  # forget old snapshots, delete what nothing uses
-tidepack gc --dry-run        # show what would happen first
-tidepack gc --remote devbox  # clean a remote from here (the remote never holds a key)
-```
-
-Retention keeps every ref head, the newest 50 snapshots, the newest in each of the last 48 hours and each of the last 30 days (tune under `[retention]` in `.tidepack.toml`). A pack nothing uses is only deleted after a 24 h grace period, a fresh re-check in the same run, and no push still in flight that might reference it. Gc is therefore safe to run while other machines push and hook snapshots land. Run it again after the grace period to actually free the space. A remote is cleaned from any machine holding a key with `tidepack gc --remote <name>` (run it twice, one run to mark and a later one to sweep), or all of them with `--all-remotes`; `tidepack doctor` warns when a remote hasn't been cleaned in 30 days. To revoke a key that someone knew, `tidepack rekey` rewrites the kept history under a new master key. See [gc and retention](docs/guides/gc-and-retention.md) and [rekey](docs/guides/rekey.md).
-
-### Checking a store
+### Cleaning up and checking a store
 
 ```sh
-tidepack verify                      # quick: index, refs and every tree
-tidepack verify --read-data          # also re-reads and checks every byte
-tidepack verify --rebuild-index      # rebuild meta.db from the packs, then check
+tidepack verify                       # quick: index, refs, and every tree
+tidepack verify --read-data           # also re-reads and checks every byte
+tidepack gc --dry-run                 # show what cleanup would do
+tidepack gc                           # forget old snapshots, delete what nothing uses
+tidepack gc --remote devbox           # clean a remote from here (run again after grace to sweep)
 ```
 
-### Performance, honestly
+Retention keeps every ref head, the newest 50 snapshots, the newest in each of the last 48 hours and each of the last 30 days (tune under `[retention]` in `.tidepack.toml`). A pack nothing uses is deleted only after a 24 h grace period, a fresh re-check in the same run, and no push still in flight, so `gc` is safe to run while other machines push and hook snapshots land. `tidepack doctor` warns when a remote has not been cleaned in 30 days. To revoke a key someone knew, `tidepack rekey` rewrites the kept history under a new master key. See [gc and retention](docs/guides/gc-and-retention.md), [rekey](docs/guides/rekey.md), and [checking and repairing a store](docs/guides/check-and-repair.md).
 
-Measured on the reference laptop (i5-12450H, 15 GiB, NVMe ext4, AC power) with `bench/run.sh`; full tables, competitor runs and raw JSON are in [bench/results](bench/results/2026-12-06-prawesh-asus-vivobook.md):
+---
+
+## Performance, honestly
+
+Measured on the reference laptop (i5-12450H, 15 GiB, NVMe ext4, AC power) with `bench/run.sh`. Full tables, competitor runs, and raw JSON are in [bench/results](bench/results/2026-12-06-prawesh-asus-vivobook.md).
 
 | Workspace | First snap | Next snap (1 file) | Store / folder | Second push | Restore to empty | Fork (vs `git worktree`) |
 |---|---|---|---|---|---|---|
@@ -218,9 +219,13 @@ Measured on the reference laptop (i5-12450H, 15 GiB, NVMe ext4, AC power) with `
 | Rust project + `target/` | 1.4 s | 75 ms | 0.29× | 0.010% | 252 ms | 103 ms (vs 19 ms) |
 | Python + `.venv` | 0.9 s | 118 ms | 0.69× | 0.021% | 177 ms | 2.8 s (vs 26 ms) |
 
-Where Tidepack loses, in one breath: chunking big files runs at 77 MB/s per core against FastCDC's ~2,356 MB/s (keyed boundaries are the price; a hook snap after a 100 MB binary rewrite takes 9.5 s), first snaps trail rsync's raw first transfer, and on filesystems without reflinks a fork is a full copy while `git worktree` shares its object store. Where it wins: second pushes send kilobytes where rsync resends tens to hundreds of KiB, keyed ids cost nothing measurable over plain BLAKE3, and sealing plus padding adds 3.3% against a 12% bound. The [results file](bench/results/2026-12-06-prawesh-asus-vivobook.md) has the details, including exactly those losses.
+Where Tidepack loses: chunking big files runs at 77 MB/s per core against FastCDC's ~2,356 MB/s, because the boundaries are keyed. A hook snap after a 100 MB binary rewrite takes 9.5 s. First snaps trail rsync's raw first transfer, and on filesystems without reflinks a fork is a full copy while `git worktree` shares its object store.
 
-### For scripts
+Where it wins: second pushes send kilobytes where rsync resends tens to hundreds of KiB, keyed ids cost nothing measurable over plain BLAKE3, and sealing plus padding adds 3.3% against a 12% bound. The [results file](bench/results/2026-12-06-prawesh-asus-vivobook.md) has the details, including exactly those losses.
+
+---
+
+## For scripts
 
 Every command takes `--json` and then prints exactly one JSON object on stdout. Logs go to stderr. Exit codes are fixed:
 
@@ -236,54 +241,45 @@ Every command takes `--json` and then prints exactly one JSON object on stdout. 
 
 The full contract is in [CLI exit codes and JSON output](docs/formats/cli-exit-codes.md).
 
+---
+
 ## Security model
 
-Tidepack treats SSH hosts, mounted disks and S3-compatible buckets as **untrusted storage**.
+Tidepack treats SSH hosts, mounted disks, and S3-compatible buckets as **untrusted storage**.
 
-- **Always encrypted.** Objects, trees, pack footers and ref names are sealed with XChaCha20-Poly1305, and their lengths are Padmé-padded. The repository key is wrapped for each allowed key with [age](https://age-encryption.org), so machines, recovery keys and passphrases are just age recipients.
+- **Always encrypted.** Objects, trees, pack footers, and ref names are sealed with XChaCha20-Poly1305 and Padmé-padded. The repository key is wrapped for each allowed key with [age](https://age-encryption.org), so machines, recovery keys, and passphrases are just age recipients.
 - **Keyed ids.** Object ids are keyed BLAKE3. Someone without the key can't confirm that a known file is in your store, and large files are split with a keyed content-defined chunker so chunk boundaries don't leak content either.
 - **Checked on every read.** Every object is hashed and compared with its id. Refs from a remote are authenticated and checked for rollback against what this machine saw last.
-- **`serve` never sees a key.** The remote side only stores and returns sealed bytes. It reaches files only through no-follow descriptors, can run `--read-only`, and can be locked to one command in `authorized_keys` ([storage box guide](docs/guides/storage-box.md)).
+- **`serve` never loads a key.** The remote side only stores and returns sealed bytes. It reaches files only through no-follow descriptors, can run `--read-only`, and can be locked to one command in `authorized_keys`. See the [storage box guide](docs/guides/storage-box.md).
 - **Restore stays inside the workspace.** Every restore write goes through an `openat`-style root that never follows symlinks.
-- **Secrets stay out of the open.** Keys and passphrases never appear in arguments, environment variables, logs, errors or debug output.
+- **Secrets stay out of the open.** Keys and passphrases never appear in arguments, environment variables, logs, errors, or debug output.
 
 Read [docs/security.md](docs/security.md) for the threat model. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
+---
+
 ## How it works
 
-```mermaid
-flowchart LR
-    WS[workspace folder] -->|scan + stat cache| SCAN[tidepack-scan]
-    SCAN --> ENG[tidepack-engine<br/>snapshot builder]
-    ENG -->|chunk, compress, seal| STORE[(tidepack-store<br/>packs + meta.db)]
-    STORE --> REST[tidepack-restore<br/>SafeRoot writes]
-    REST --> WS
-    STORE <--> TR[tidepack-transport]
-    TR <-->|SSH, file or S3| REMOTE[(remote store<br/>untrusted)]
-```
+<p align="center">
+  <img src="docs/assets/architecture.png" width="820" alt="Tidepack architecture: workspace folder scanned by tidepack-scan, built by tidepack-engine, stored as sealed packs in tidepack-store, restored by tidepack-restore; tidepack-transport syncs with a remote store over SSH, file, or S3" />
+</p>
 
-- File contents are chunked, compressed with zstd, sealed and written into **pack files**. Metadata (refs, the object index, the stat cache) lives in one SQLite database per store, `meta.db`.
+- File contents are chunked, compressed with zstd, sealed, and written into **pack files**. Metadata (refs, the object index, the stat cache) lives in one SQLite database per store, `meta.db`.
 - A snapshot becomes real in **one SQLite transaction**, and only after its packs are fsynced and renamed into place. Data goes first and the pointer last, so a crash leaves either the old state or the new one, never half of each.
 - Refs move only by **compare-and-swap**. When two machines race, the loser's work goes to a side ref instead of being overwritten.
 - Push and pull plan with trees first. They send whole packs when most of a pack is needed and single objects otherwise, and resume from what already landed.
 
 [docs/architecture.md](docs/architecture.md) has the full picture, and [docs/adr/](docs/adr/README.md) records each decision and why it was made.
 
-## Repository layout
+---
 
-| Crate | What it does |
-|---|---|
-| `tidepack-core` | The object model and its hand-written canonical byte encoding |
-| `tidepack-chunk` | Keyed content-defined chunking, hashing and compression |
-| `tidepack-store` | Keys and sealing, the pack format, `meta.db`, the single writer, verify |
-| `tidepack-scan` | The workspace walk, include and exclude rules, the stat cache |
-| `tidepack-engine` | Builds snapshots with parallel reads and bottom-up trees |
-| `tidepack-restore` | Safe restore, plan-then-apply, diff, fork |
-| `tidepack-transport` | Push and pull over `ssh://`, `file://` and `s3://`, plus the `serve` protocol (the only async crate) |
-| `tidepack-agents` | Captures and imports Claude Code transcripts and Codex rollout files |
-| `tidepack-cli` | The `tidepack` binary |
-| `tidepack-testkit` | The shared test harness (`TestEnv`, fixtures, fixed test keys) |
-| `tests/` | End-to-end tests that run the real binary, including fake and real (Docker) SSH |
+## Documentation
+
+- [Architecture](docs/architecture.md), [security](docs/security.md), and [decisions (ADRs)](docs/adr/README.md)
+- [Formats](docs/formats/README.md): object encoding, chunking, encryption, packs, `meta.db`, the wire protocol, restore, verify, workspace config, exit codes
+- Guides: [your first undo](docs/guides/first-undo.md), [parallel agents](docs/guides/parallel-agents.md), [remotes](docs/guides/remotes.md), [two machines, one workspace](docs/guides/two-machines.md), [a locked-down storage box](docs/guides/storage-box.md), [checking and repairing a store](docs/guides/check-and-repair.md), [gc and retention](docs/guides/gc-and-retention.md), [rekey](docs/guides/rekey.md)
+
+---
 
 ## Development
 
@@ -302,19 +298,31 @@ After cloning, run `git config core.hooksPath .githooks` once. Some ground rules
 
 - `#![forbid(unsafe_code)]` everywhere. `thiserror` in libraries and `anyhow` only in the CLI.
 - Paths and file names are raw bytes, never `String`.
-- Byte formats, the SQL schema, protocol messages and exit codes are pinned in [docs/formats/](docs/formats/README.md). Change the spec first, then the code.
-- Tests never touch your real `~/.local/share/tidepack`, `~/.claude`, `~/.codex` or identity file. Every test that touches a store goes through `TestEnv`.
+- Byte formats, the SQL schema, protocol messages, and exit codes are pinned in [docs/formats/](docs/formats/README.md). Change the spec first, then the code.
+- Tests never touch your real `~/.local/share/tidepack`, `~/.claude`, `~/.codex`, or identity file. Every test that touches a store goes through `TestEnv`.
 - A new dependency needs a reason and a licence check (no GPL or AGPL).
 
 [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md) hold the full working rules for contributors, human or agent.
 
-## Documentation
+### Repository layout
 
-- [Architecture](docs/architecture.md), [security](docs/security.md) and [decisions (ADRs)](docs/adr/README.md)
-- [Formats](docs/formats/README.md): object encoding, chunking, encryption, packs, `meta.db`, the wire protocol, restore, verify, workspace config, exit codes
-- Guides: [your first undo](docs/guides/first-undo.md), [parallel agents](docs/guides/parallel-agents.md), [remotes](docs/guides/remotes.md), [two machines, one workspace](docs/guides/two-machines.md), [a locked-down storage box](docs/guides/storage-box.md), [checking and repairing a store](docs/guides/check-and-repair.md), [gc and retention](docs/guides/gc-and-retention.md), [rekey](docs/guides/rekey.md)
+| Crate | What it does |
+|---|---|
+| `tidepack-core` | The object model and its hand-written canonical byte encoding |
+| `tidepack-chunk` | Keyed content-defined chunking, hashing, and compression |
+| `tidepack-store` | Keys and sealing, the pack format, `meta.db`, the single writer, verify |
+| `tidepack-scan` | The workspace walk, include and exclude rules, the stat cache |
+| `tidepack-engine` | Builds snapshots with parallel reads and bottom-up trees |
+| `tidepack-restore` | Safe restore, plan-then-apply, diff, fork |
+| `tidepack-transport` | Push and pull over `ssh://`, `file://`, and `s3://`, plus the `serve` protocol (the only async crate) |
+| `tidepack-agents` | Captures and imports Claude Code transcripts and Codex rollout files |
+| `tidepack-cli` | The `tidepack` binary |
+| `tidepack-testkit` | The shared test harness (`TestEnv`, fixtures, fixed test keys) |
+| `tests/` | End-to-end tests that run the real binary, including fake and real (Docker) SSH |
 
-## Licence
+---
+
+## License
 
 Maintained by [prawesh-12](https://github.com/prawesh-12).
 
