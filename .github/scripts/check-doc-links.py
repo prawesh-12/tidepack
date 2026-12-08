@@ -27,7 +27,7 @@ if __name__ == "__main__":
     parser = MarkdownIt("commonmark").enable("table")
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "*.md"])
     errors = []
-    # Each publishable crate symlinks its README to the workspace README.
+    # Resolve symlinks so each distinct file is checked once.
     sources = {
         Path(os.fsdecode(name)).resolve().relative_to(Path.cwd())
         for name in tracked.split(b"\0")
