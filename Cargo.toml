@@ -4,7 +4,7 @@ members = ["crates/*", "tests"]
 default-members = ["crates/*", "tests"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -12,12 +12,12 @@ authors = ["prawesh-12", "The Tidepack contributors"]
 repository = "https://github.com/prawesh-12/tidepack"
 
 [workspace.dependencies]
-tidepack-core = { version = "0.1.0", path = "crates/tidepack-core" }
-tidepack-chunk = { version = "0.1.0", path = "crates/tidepack-chunk" }
+tidepack-core = { version = "0.2.0", path = "crates/tidepack-core" }
+tidepack-chunk = { version = "0.2.0", path = "crates/tidepack-chunk" }
 tidepack-testkit = { path = "crates/tidepack-testkit" }
-tidepack-store = { version = "0.1.0", path = "crates/tidepack-store" }
-tidepack-scan = { version = "0.1.0", path = "crates/tidepack-scan" }
-tidepack-engine = { version = "0.1.0", path = "crates/tidepack-engine" }
+tidepack-store = { version = "0.2.0", path = "crates/tidepack-store" }
+tidepack-scan = { version = "0.2.0", path = "crates/tidepack-scan" }
+tidepack-engine = { version = "0.2.0", path = "crates/tidepack-engine" }
 blake3 = "1.8"
 aes = "0.9"
 age = "0.13"
@@ -48,9 +48,9 @@ rayon = "1.11"
 crossbeam-channel = "0.5"
 lru = "0.19"
 rusqlite = { version = "0.43", features = ["bundled"] }
-tidepack-restore = { version = "0.1.0", path = "crates/tidepack-restore" }
-tidepack-agents = { version = "0.1.0", path = "crates/tidepack-agents" }
-tidepack-transport = { version = "0.1.0", path = "crates/tidepack-transport" }
+tidepack-restore = { version = "0.2.0", path = "crates/tidepack-restore" }
+tidepack-agents = { version = "0.2.0", path = "crates/tidepack-agents" }
+tidepack-transport = { version = "0.2.0", path = "crates/tidepack-transport" }
 tokio = { version = "1.53", default-features = false }
 async-trait = "0.1.89"
 clap = { version = "4.6", features = ["derive"] }

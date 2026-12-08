@@ -3172,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-agents"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.4.3",
  "hex",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-chunk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "criterion",
@@ -3208,7 +3208,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "anyhow",
@@ -3241,7 +3241,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hex",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-e2e"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "object_store",
@@ -3274,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "rayon",
@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-restore"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "getrandom 0.4.3",
@@ -3313,7 +3313,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-scan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "blake3",
@@ -3332,7 +3332,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "age-core",
@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "proptest",
@@ -3374,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "tidepack-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "async-trait",

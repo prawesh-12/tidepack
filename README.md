@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0"><img src="https://img.shields.io/github/v/release/prawesh-12/tidepack?label=release" alt="Release" /></a>
+  <a href="https://github.com/prawesh-12/tidepack/releases/tag/v0.2.0"><img src="https://img.shields.io/github/v/release/prawesh-12/tidepack?label=release" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey" alt="Platform: Linux and macOS" />
   <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg" alt="License: Apache 2.0 or MIT" />
 </p>
@@ -31,7 +31,7 @@
   <em>Watch the demo (90 seconds)</em>
 </p>
 
-**Status: pre-alpha.** Tidepack v0.1.0 is available for Linux (x86_64, arm64) and macOS (arm64). The local engine, hooks, transports, handoff, and garbage collection work and are tested. See [limitations](#limitations) for what it does not do yet.
+**Status: pre-alpha.** Tidepack v0.2.0 is available for Linux (x86_64, arm64) and macOS (arm64). The local engine, hooks, transports, handoff, and garbage collection work and are tested. See [limitations](#limitations) for what it does not do yet.
 
 ```sh
 cd ~/code/shop-api
@@ -148,7 +148,7 @@ Or with Cargo, using the published lockfile:
 cargo install tidepack-cli --locked
 ```
 
-Or download the archive for your platform from the [v0.1.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0) and verify it before extracting:
+Or download the archive for your platform from the [v0.2.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.2.0) and verify it before extracting:
 
 ```sh
 tarball=tidepack-cli-x86_64-unknown-linux-gnu.tar.xz
