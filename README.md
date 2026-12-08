@@ -44,6 +44,34 @@ tidepack push devbox  # send the snapshots to another machine
 
 ---
 
+## Table of contents
+
+- [Features](#features)
+  - [Snapshots and undo](#snapshots-and-undo)
+  - [Agent hooks](#agent-hooks)
+  - [Several agents, several machines](#several-agents-several-machines)
+  - [Transports](#transports)
+  - [Safety and upkeep](#safety-and-upkeep)
+- [How it works](#how-it-works)
+- [Limitations](#limitations)
+- [Install](#install)
+- [A short tour](#a-short-tour)
+  - [Snapshot and undo](#snapshot-and-undo)
+  - [Automatic snapshots from hooks](#automatic-snapshots-from-hooks)
+  - [A second agent in parallel](#a-second-agent-in-parallel)
+  - [Another machine](#another-machine)
+  - [First handoff in 5 minutes](#first-handoff-in-5-minutes)
+  - [Cleaning up and checking a store](#cleaning-up-and-checking-a-store)
+- [Performance, honestly](#performance-honestly)
+- [For scripts](#for-scripts)
+- [Security model](#security-model)
+- [Documentation](#documentation)
+- [Development](#development)
+- [Contributing](#contributing)
+- [License](#license)
+
+---
+
 ## Features
 
 ### Snapshots and undo
@@ -78,6 +106,21 @@ tidepack push devbox  # send the snapshots to another machine
 - A push scans what is about to leave for credential shapes and blocks (exit 5) if it finds one. It sends nothing and never prints the secret.
 - `tidepack verify` checks packs, trees, and refs. `--read-data` also re-reads every object.
 - `gc` deletes packs only after a grace period, a fresh re-check, and no push in flight. `tidepack rekey` rewrites the kept history under a new master key.
+
+---
+
+## How it works
+
+<p align="center">
+  <img src="docs/assets/architecture.png" width="820" alt="Tidepack architecture: workspace folder scanned by tidepack-scan, built by tidepack-engine, stored as sealed packs in tidepack-store, restored by tidepack-restore; tidepack-transport syncs with a remote store over SSH, file, or S3" />
+</p>
+
+- File contents are chunked, compressed with zstd, sealed, and written into **pack files**. Large files are split with Chk-PHTE, the keyed content-defined chunker from Truong et al., *Breaking and Fixing Content-Defined Chunking* (CCS 2025, [ePrint 2025/558](https://eprint.iacr.org/2025/558)), with parameters stored per repository. See [chunking format](docs/formats/chunking.md). Metadata (refs, the object index, the stat cache) lives in one SQLite database per store, `meta.db`.
+- A snapshot becomes real in **one SQLite transaction**, and only after its packs are fsynced and renamed into place. Data goes first and the pointer last, so a crash leaves either the old state or the new one, never half of each.
+- Refs move only by **compare-and-swap**. When two machines race, the loser's work goes to a side ref instead of being overwritten.
+- Push and pull plan with trees first. They send whole packs when most of a pack is needed and single objects otherwise, and resume from what already landed.
+
+[docs/architecture.md](docs/architecture.md) has the full picture, and [docs/adr/](docs/adr/README.md) records each decision and why it was made.
 
 ---
 
@@ -249,27 +292,13 @@ Tidepack treats SSH hosts, mounted disks, and S3-compatible buckets as **untrust
 
 - **Always encrypted.** Objects, trees, pack footers, and ref names are sealed with XChaCha20-Poly1305 and Padmé-padded. The repository key is wrapped for each allowed key with [age](https://age-encryption.org), so machines, recovery keys, and passphrases are just age recipients.
 - **Keyed ids.** Object ids are keyed BLAKE3. Someone without the key can't confirm that a known file is in your store, and large files are split with a keyed content-defined chunker so chunk boundaries don't leak content either.
+- **Post-quantum wraps.** Data keys are 256-bit symmetric, considered safe against quantum computers. New machine identities are hybrid post-quantum by default (ML-KEM-768 with X25519, `age1pq…`), and recovery keys and passphrases use scrypt, which is already post-quantum safe. Legacy X25519 wraps still open, so rekey to add a post-quantum wrap. See [encryption format](docs/formats/encryption.md#post-quantum).
 - **Checked on every read.** Every object is hashed and compared with its id. Refs from a remote are authenticated and checked for rollback against what this machine saw last.
 - **`serve` never loads a key.** The remote side only stores and returns sealed bytes. It reaches files only through no-follow descriptors, can run `--read-only`, and can be locked to one command in `authorized_keys`. See the [storage box guide](docs/guides/storage-box.md).
 - **Restore stays inside the workspace.** Every restore write goes through an `openat`-style root that never follows symlinks.
 - **Secrets stay out of the open.** Keys and passphrases never appear in arguments, environment variables, logs, errors, or debug output.
 
 Read [docs/security.md](docs/security.md) for the threat model. To report a vulnerability, see [SECURITY.md](SECURITY.md).
-
----
-
-## How it works
-
-<p align="center">
-  <img src="docs/assets/architecture.png" width="820" alt="Tidepack architecture: workspace folder scanned by tidepack-scan, built by tidepack-engine, stored as sealed packs in tidepack-store, restored by tidepack-restore; tidepack-transport syncs with a remote store over SSH, file, or S3" />
-</p>
-
-- File contents are chunked, compressed with zstd, sealed, and written into **pack files**. Metadata (refs, the object index, the stat cache) lives in one SQLite database per store, `meta.db`.
-- A snapshot becomes real in **one SQLite transaction**, and only after its packs are fsynced and renamed into place. Data goes first and the pointer last, so a crash leaves either the old state or the new one, never half of each.
-- Refs move only by **compare-and-swap**. When two machines race, the loser's work goes to a side ref instead of being overwritten.
-- Push and pull plan with trees first. They send whole packs when most of a pack is needed and single objects otherwise, and resume from what already landed.
-
-[docs/architecture.md](docs/architecture.md) has the full picture, and [docs/adr/](docs/adr/README.md) records each decision and why it was made.
 
 ---
 
@@ -319,6 +348,12 @@ After cloning, run `git config core.hooksPath .githooks` once. Some ground rules
 | `tidepack-cli` | The `tidepack` binary |
 | `tidepack-testkit` | The shared test harness (`TestEnv`, fixtures, fixed test keys) |
 | `tests/` | End-to-end tests that run the real binary, including fake and real (Docker) SSH |
+
+---
+
+## Contributing
+
+Contributions are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md): setup, checks, testing rules, commit conventions, and how to work with AI agents on this repo. The full rulebook is [CLAUDE.md](CLAUDE.md). For security vulnerabilities, report privately via [SECURITY.md](SECURITY.md) instead of opening an issue.
 
 ---
 
