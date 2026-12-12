@@ -1,0 +1,275 @@
+{
+  "date": "2026-12-12",
+  "machine": "runnervm5g69j",
+  "machine_details": {
+    "CPU": "AMD EPYC 9V74 80-Core Processor (4 threads)",
+    "RAM": "15.6 GiB",
+    "Disk": "",
+    "Filesystem (repo)": "ext4",
+    "OS": "Ubuntu 26.04.1 LTS",
+    "Kernel": "7.0.0-1020-azure",
+    "Power": "unknown"
+  },
+  "versions": {
+    "tidepack_version": "tidepack 0.2.0",
+    "tidepack_commit": "fd06e23dd56402d3e208b9b7d1f4471357fb0767",
+    "hyperfine": "hyperfine 2.0.0",
+    "rsync": "rsync  version 3.4.1  protocol version 32",
+    "restic": "restic 0.18.1 compiled with go1.25.0 on linux/amd64",
+    "git": "git version 2.56.1",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "python": "3.14.4"
+  },
+  "workloads": {
+    "rust": {
+      "workload": "rust",
+      "touch_file": "crates/core/main.rs",
+      "push_first_bytes": 54977046,
+      "push_second_bytes": 9392,
+      "push_second_pct": 0.017083493354662964,
+      "store_bytes": 55508559,
+      "workspace_bytes": 223049358,
+      "rsync_first_bytes": 271635960,
+      "rsync_second_bytes": 43701,
+      "fork_target_bytes": 271519069,
+      "cp_target_bytes": 271519069,
+      "restic_repo_bytes": 56977987
+    }
+  },
+  "medians_ms": {
+    "rust": {
+      "first-snap": 2031.3935181599998,
+      "next-snap": 32.97526576,
+      "hook-snap": 24.25714738,
+      "restore": 250.09862568000003,
+      "fork": 109.77594076,
+      "worktree": 24.005016,
+      "cp": 92.53558840000001,
+      "rsync-first": 237.3795303,
+      "rsync-second": 53.148131320000005,
+      "restic-first": 1573.2101827,
+      "restic-second": 720.3813192800001
+    },
+    "python": {
+      "first-snap": 870.9828810200001,
+      "next-snap": 118.07060102,
+      "hook-snap": 143.65257428,
+      "restore": 176.93794524,
+      "fork": 2807.5740993,
+      "worktree": 25.99435622,
+      "cp": 26.6964373,
+      "rsync-first": 86.38944302000002,
+      "rsync-second": 56.41195786,
+      "restic-first": 5223.348378900001,
+      "restic-second": 759.5823379000001
+    },
+    "nextjs": {
+      "first-snap": 2681.68582074,
+      "next-snap": 234.72850222000002,
+      "hook-snap": 171.82977449999998,
+      "restore": 1272.5899437,
+      "fork": 1172.77926524,
+      "worktree": 19.240597920000003,
+      "cp": 325.76646334,
+      "rsync-first": 854.85033546,
+      "rsync-second": 127.64275756000002,
+      "restic-first": 10025.559067639999,
+      "restic-second": 1117.5754175999998
+    }
+  },
+  "rescan_ms": 1112.74666238,
+  "engine": {
+    "mode": "engine",
+    "chunks": 60000,
+    "plaintext_bytes": 399925565,
+    "avg_chunk_bytes": 6665.426083333334,
+    "seed": 42,
+    "runs": 5,
+    "a_sqlite_blobs": {
+      "runs_detail": [
+        {
+          "write_ms": 57808.861803,
+          "random_read_ms": 1100.6426709999998,
+          "sequential_read_ms": 1081.901681,
+          "disk_bytes": 511696896
+        },
+        {
+          "write_ms": 73289.96689,
+          "random_read_ms": 1124.4279749999998,
+          "sequential_read_ms": 1093.246411,
+          "disk_bytes": 511696896
+        },
+        {
+          "write_ms": 27293.112381,
+          "random_read_ms": 1104.756941,
+          "sequential_read_ms": 1087.601728,
+          "disk_bytes": 511696896
+        },
+        {
+          "write_ms": 32087.694169000002,
+          "random_read_ms": 1255.438334,
+          "sequential_read_ms": 1206.101396,
+          "disk_bytes": 511696896
+        },
+        {
+          "write_ms": 31728.903347,
+          "random_read_ms": 1128.531757,
+          "sequential_read_ms": 1105.5907009999999,
+          "disk_bytes": 511696896
+        }
+      ],
+      "median": {
+        "write_ms": 32087.694169000002,
+        "random_read_ms": 1124.4279749999998,
+        "sequential_read_ms": 1093.246411,
+        "disk_bytes": 511696896.0
+      }
+    },
+    "b_packs": {
+      "runs_detail": [
+        {
+          "write_ms": 9564.473316000001,
+          "random_read_ms": 498.787064,
+          "sequential_read_ms": 470.272605,
+          "disk_bytes": 29377592
+        },
+        {
+          "write_ms": 9838.411495,
+          "random_read_ms": 487.456051,
+          "sequential_read_ms": 464.306469,
+          "disk_bytes": 29294969
+        },
+        {
+          "write_ms": 9390.507509000001,
+          "random_read_ms": 492.18120799999997,
+          "sequential_read_ms": 470.954836,
+          "disk_bytes": 28982863
+        },
+        {
+          "write_ms": 9555.572879,
+          "random_read_ms": 489.67528500000003,
+          "sequential_read_ms": 467.359931,
+          "disk_bytes": 29303498
+        },
+        {
+          "write_ms": 1364.2488070000002,
+          "random_read_ms": 488.806891,
+          "sequential_read_ms": 468.37287100000003,
+          "disk_bytes": 29270254
+        }
+      ],
+      "median": {
+        "write_ms": 9555.572879,
+        "random_read_ms": 489.67528500000003,
+        "sequential_read_ms": 468.37287100000003,
+        "disk_bytes": 29294969.0
+      }
+    }
+  },
+  "chunker": {
+    "mode": "chunker",
+    "bytes": 1073741824,
+    "runs": 3,
+    "params": {
+      "small_file_max": 1048576,
+      "min_len": 262144,
+      "max_len": 4194304,
+      "lambda_log2": 19
+    },
+    "phte_ms_per_run": [
+      13376.611455999999,
+      13339.797396,
+      13332.830823
+    ],
+    "phte_chunks_per_run": [
+      256,
+      256,
+      256
+    ],
+    "phte_median_ms": 13339.797396,
+    "phte_mbps_per_core": 76.76278504102702,
+    "fastcdc_ms_per_run": [
+      455.046344,
+      434.594502,
+      434.45445
+    ],
+    "fastcdc_chunks_per_run": [
+      256,
+      256,
+      256
+    ],
+    "fastcdc_median_ms": 434.594502,
+    "fastcdc_mbps_per_core": 2356.2194074880404
+  },
+  "padding": {
+    "mode": "padding",
+    "note": "stored vs plaintext for incompressible chunks: sealing + padding (compression ~0)",
+    "plain_bytes": 1334320,
+    "stored_bytes": 1378536,
+    "overhead_pct": 3.3137478266083153,
+    "by_size": [
+      {
+        "size": 1,
+        "stored_per_object": 50,
+        "overhead_pct": 4900.0
+      },
+      {
+        "size": 63,
+        "stored_per_object": 112,
+        "overhead_pct": 77.77777777777777
+      },
+      {
+        "size": 64,
+        "stored_per_object": 120,
+        "overhead_pct": 87.5
+      },
+      {
+        "size": 65,
+        "stored_per_object": 120,
+        "overhead_pct": 84.61538461538463
+      },
+      {
+        "size": 100,
+        "stored_per_object": 152,
+        "overhead_pct": 52.0
+      },
+      {
+        "size": 255,
+        "stored_per_object": 312,
+        "overhead_pct": 22.352941176470598
+      },
+      {
+        "size": 256,
+        "stored_per_object": 312,
+        "overhead_pct": 21.875
+      },
+      {
+        "size": 1000,
+        "stored_per_object": 1064,
+        "overhead_pct": 6.400000000000006
+      },
+      {
+        "size": 4096,
+        "stored_per_object": 4392,
+        "overhead_pct": 7.2265625
+      },
+      {
+        "size": 65536,
+        "stored_per_object": 67624,
+        "overhead_pct": 3.18603515625
+      },
+      {
+        "size": 262144,
+        "stored_per_object": 270376,
+        "overhead_pct": 3.1402587890625
+      }
+    ]
+  },
+  "keyed_id": {
+    "mode": "keyed-id",
+    "size_bytes": 6656,
+    "iters": 1000000,
+    "keyed_ns_per_op": 2479.303415,
+    "plain_ns_per_op": 2482.092198
+  }
+}
