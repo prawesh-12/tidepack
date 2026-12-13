@@ -11,7 +11,39 @@ use rustix::fs::{
 use rustix::io::Errno;
 use tidepack_scan::beneath;
 
-use super::{AgentsError, ImportOpts, ImportReport, Result, io_at, os_str};
+use super::{AgentsError, ImportOpts, ImportReport, Result, Verdict, io_at, os_str};
+
+/// Classify each `(relative path, bytes)` pair at its destination under
+/// `home/subdir`, exactly as `import_into` would treat it, without
+/// writing anything.
+pub(super) fn verdicts(
+    home: &Path,
+    subdir: &Path,
+    files: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<(Vec<u8>, Verdict)> {
+    files
+        .iter()
+        .map(|(rel, bytes)| {
+            let relative = Path::new(os_str(rel));
+            let valid = relative.components().next().is_some()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !valid {
+                return (rel.clone(), Verdict::Unsupported);
+            }
+            let path = subdir.join(relative);
+            let verdict = match existing(home, &path) {
+                Ok(None) => Verdict::Create,
+                Ok(Some(before)) if before == *bytes => Verdict::Identical,
+                Ok(Some(before)) if bytes.starts_with(&before) => Verdict::PrefixGrowth,
+                Ok(Some(_)) => Verdict::Conflict,
+                Err(_) => Verdict::Unsupported,
+            };
+            (rel.clone(), verdict)
+        })
+        .collect()
+}
 
 fn existing(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> {
     let result = (|| {

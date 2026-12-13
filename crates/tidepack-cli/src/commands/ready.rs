@@ -3,11 +3,15 @@
 //! read-only and connect nowhere; a named remote is read with
 //! authentication checks only.
 
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::json;
+use tidepack_agents::{AgentKind, adapters};
 use tidepack_core::{ObjectId, RefName};
 use tidepack_restore::{DiffOptions, GitLayout, diff_with_folder, live_layout};
 use tidepack_store::{RefState, Store, store::now_ms};
@@ -79,6 +83,8 @@ struct LocalFacts {
     created_at_ms: Option<u64>,
     changed_files: Option<usize>,
     session_newer: Option<usize>,
+    settling: bool,
+    partial_tail: bool,
     git: GitLayout,
 }
 
@@ -96,6 +102,11 @@ pub fn run(context: &Context, args: ReadyArgs) -> Result<()> {
     };
     let observed_at_ms = now_ms();
     let remote_names: Vec<String> = workspace.config.remotes.keys().cloned().collect();
+
+    if args.list_sessions {
+        let opened = context.open_workspace(workspace, true)?;
+        return list_sessions(context, &opened, args.cursor.as_deref());
+    }
 
     if let Some(remote_name) = &args.remote {
         let remote_name = remote_name.clone();
@@ -157,6 +168,150 @@ struct Readiness {
     configured_remotes: Vec<String>,
     stale: bool,
     observed_at_ms: u64,
+}
+
+struct ListRow {
+    agent: AgentKind,
+    id: String,
+    last_write_ms: Option<u64>,
+    state: &'static str,
+}
+
+fn parse_cursor(text: Option<&str>) -> Result<Option<(usize, AgentKind, String)>> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let usage = || {
+        Hinted::usage(
+            "invalid --cursor value",
+            "run `tidepack ready --list-sessions` without --cursor",
+        )
+    };
+    let mut parts = text.splitn(3, ':');
+    let offset: usize = parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(usage)?;
+    let agent = parts.next().and_then(AgentKind::parse).ok_or_else(usage)?;
+    let id = parts.next().filter(|id| !id.is_empty()).ok_or_else(usage)?;
+    if parts.next().is_some() {
+        return Err(usage());
+    }
+    Ok(Some((offset, agent, id.to_string())))
+}
+
+/// Local candidate listing for explicit selection: exact ids, last
+/// write, and usability per session — no titles, paths, or excerpts.
+fn list_sessions(context: &Context, opened: &Opened, cursor: Option<&str>) -> Result<()> {
+    let mut rows: Vec<ListRow> = Vec::new();
+    let since = std::time::SystemTime::now() - Duration::from_secs(10);
+    for adapter in adapters(&context.paths) {
+        let enabled = match adapter.agent() {
+            AgentKind::Claude => opened.config.agents.claude,
+            AgentKind::Codex => opened.config.agents.codex,
+        };
+        if !enabled {
+            continue;
+        }
+        for group in adapter.discover(&opened.checkout.path)? {
+            for id in &group.session_ids {
+                let mut last_write_ms: Option<u64> = None;
+                let mut settling = false;
+                let mut attributed = false;
+                for rel in &group.files {
+                    if !String::from_utf8_lossy(rel).contains(id.as_str()) {
+                        continue;
+                    }
+                    attributed = true;
+                    let path = group.root.join(std::ffi::OsStr::from_bytes(rel));
+                    let Ok(meta) = fs::metadata(&path) else {
+                        continue;
+                    };
+                    if let Ok(modified) = meta.modified() {
+                        if modified > since {
+                            settling = true;
+                        }
+                        if let Ok(elapsed) = modified.duration_since(UNIX_EPOCH) {
+                            let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                            last_write_ms = Some(last_write_ms.map_or(ms, |old| old.max(ms)));
+                        }
+                    }
+                }
+                let state = if !attributed {
+                    "unknown_format"
+                } else if settling {
+                    "settling"
+                } else {
+                    "usable"
+                };
+                rows.push(ListRow {
+                    agent: adapter.agent(),
+                    id: id.clone(),
+                    last_write_ms,
+                    state,
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| (a.agent.as_str(), a.id.as_str()).cmp(&(b.agent.as_str(), b.id.as_str())));
+
+    let offset = match parse_cursor(cursor)? {
+        Some((offset, agent, id)) => {
+            let valid = offset >= 1
+                && rows
+                    .get(offset - 1)
+                    .is_some_and(|row| row.agent == agent && row.id == id);
+            if !valid {
+                return Err(Hinted::error(
+                    "the session list changed since that cursor",
+                    "run `tidepack ready --list-sessions` without --cursor",
+                ));
+            }
+            offset
+        }
+        None => 0,
+    };
+    let page: Vec<&ListRow> = rows.iter().skip(offset).take(20).collect();
+    let next_cursor = if offset + page.len() < rows.len() {
+        page.last()
+            .map(|row| format!("{}:{}:{}", offset + page.len(), row.agent.as_str(), row.id))
+    } else {
+        None
+    };
+
+    let out = &context.out;
+    for row in &page {
+        let when = match row.last_write_ms {
+            Some(ms) => output::utc(ms)[11..16].to_string(),
+            None => "unknown".to_string(),
+        };
+        out.line(format!(
+            "{}  {}  last write {when}  {}",
+            row.agent.as_str(),
+            row.id,
+            row.state
+        ));
+    }
+    if let Some(next) = &next_cursor {
+        out.line(format!(
+            "{} more: tidepack ready --list-sessions --cursor {next}",
+            rows.len() - offset - page.len()
+        ));
+    }
+    out.json(&json!({
+        "schema_version": 1,
+        "sessions": page
+            .iter()
+            .map(|row| json!({
+                "agent": row.agent.as_str(),
+                "id": row.id,
+                "last_write_ms": row.last_write_ms,
+                "state": row.state,
+            }))
+            .collect::<Vec<_>>(),
+        "next_cursor": next_cursor,
+    }));
+    Ok(())
 }
 
 fn read_head(opened: &Opened, ref_name: &RefName) -> Result<Option<ObjectId>> {
@@ -394,14 +549,58 @@ fn classify_remote(
     }
 }
 
+/// Whether any enabled agent's candidate file changed within ten
+/// seconds, and whether any does not end with a newline.
+fn session_observations(context: &Context, opened: &Opened) -> (bool, bool) {
+    let mut settling = false;
+    let mut partial_tail = false;
+    let since = std::time::SystemTime::now() - Duration::from_secs(10);
+    for adapter in adapters(&context.paths) {
+        let enabled = match adapter.agent() {
+            AgentKind::Claude => opened.config.agents.claude,
+            AgentKind::Codex => opened.config.agents.codex,
+        };
+        if !enabled {
+            continue;
+        }
+        let Ok(groups) = adapter.discover(&opened.checkout.path) else {
+            continue;
+        };
+        for group in &groups {
+            for rel in &group.files {
+                let path = group.root.join(std::ffi::OsStr::from_bytes(rel));
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.modified().is_ok_and(|modified| modified > since) {
+                    settling = true;
+                }
+                if meta.len() > 0
+                    && let Ok(mut file) = fs::File::open(&path)
+                    && file.seek(SeekFrom::End(-1)).is_ok()
+                {
+                    let mut last = [0u8; 1];
+                    if file.read_exact(&mut last).is_ok() && last[0] != b'\n' {
+                        partial_tail = true;
+                    }
+                }
+            }
+        }
+    }
+    (settling, partial_tail)
+}
+
 fn facts_at(context: &Context, opened: &Opened, head: Option<ObjectId>) -> Result<LocalFacts> {
     let git = live_layout(&opened.checkout.path).unwrap_or(GitLayout::Unsupported);
+    let (settling, partial_tail) = session_observations(context, opened);
     let Some(head) = head else {
         return Ok(LocalFacts {
             head: None,
             created_at_ms: None,
             changed_files: None,
             session_newer: None,
+            settling,
+            partial_tail,
             git,
         });
     };
@@ -427,6 +626,8 @@ fn facts_at(context: &Context, opened: &Opened, head: Option<ObjectId>) -> Resul
         created_at_ms,
         changed_files: Some(changed_files),
         session_newer,
+        settling,
+        partial_tail,
         git,
     })
 }
@@ -680,6 +881,8 @@ impl Readiness {
             },
             "session": {
                 "files_newer_than_snapshot": self.local.session_newer,
+                "settling": self.local.settling,
+                "partial_tail": self.local.partial_tail,
             },
             "remote": remote,
             "observed_at_ms": self.observed_at_ms,

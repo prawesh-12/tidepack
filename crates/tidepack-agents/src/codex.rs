@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use super::{
     AgentInstall, AgentKind, CapturedFile, ImportOpts, ImportReport, Result, SessionAdapter,
-    SessionFiles, detect, import_into, os_str, read_session_file, rel_string, walk_files,
+    SessionFiles, Verdict, detect, import_into, os_str, read_session_file, rel_string, verdicts,
+    walk_files,
 };
 use crate::codex_id_from_name;
 use crate::rewrite::{codex_format_known, rewrite_codex};
@@ -38,6 +39,27 @@ impl CodexAdapter {
 
     fn sessions_root(&self) -> PathBuf {
         self.home.join("sessions")
+    }
+
+    /// The `(relative path, rewritten bytes)` pairs `import` would place.
+    fn placed(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let new_bytes: Vec<u8> = new_ws.as_os_str().as_encoded_bytes().to_vec();
+        let mut placed = Vec::new();
+        for file in files.iter().filter(|file| file.path.starts_with(b"codex/")) {
+            let rel = &file.path[b"codex/".len()..];
+            let bytes = if file.path.ends_with(b".jsonl") && codex_format_known(&file.bytes) {
+                rewrite_codex(&file.bytes, old_ws, &new_bytes)
+            } else {
+                file.bytes.clone()
+            };
+            placed.push((rel.to_vec(), bytes));
+        }
+        placed
     }
 }
 
@@ -167,17 +189,7 @@ impl SessionAdapter for CodexAdapter {
                 "untested Codex version {version}; session paths were rewritten"
             ));
         }
-        let new_bytes: Vec<u8> = new_ws.as_os_str().as_encoded_bytes().to_vec();
-        let mut placed: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rel_files.len());
-        for file in &rel_files {
-            let rel = &file.path[b"codex/".len()..];
-            let bytes = if file.path.ends_with(b".jsonl") && codex_format_known(&file.bytes) {
-                rewrite_codex(&file.bytes, old_ws, &new_bytes)
-            } else {
-                file.bytes.clone()
-            };
-            placed.push((rel.to_vec(), bytes));
-        }
+        let placed = self.placed(files, old_ws, new_ws);
         let mut report = import_into(
             &self.home,
             Path::new("sessions"),
@@ -189,6 +201,19 @@ impl SessionAdapter for CodexAdapter {
         all_warnings.append(&mut report.warnings);
         report.warnings = all_warnings;
         Ok(report)
+    }
+
+    fn preflight(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Result<Vec<(Vec<u8>, Verdict)>> {
+        Ok(verdicts(
+            &self.home,
+            Path::new("sessions"),
+            &self.placed(files, old_ws, new_ws),
+        ))
     }
 
     fn resume_command(&self, session_id: &str) -> Vec<String> {

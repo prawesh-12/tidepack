@@ -51,6 +51,8 @@ cd /home/bob/shop-api && claude --resume 3b5f…
 
 `--launch` replaces the Tidepack process with that command (all stores closed first). Without a known-format session there is nothing to launch.
 
+To choose exactly which conversation continues, first list this machine's candidates with `tidepack ready --list-sessions`, then pass the pair on both sides: `tidepack handoff devbox --agent codex --session <id>` prints pickup arguments carrying the choice, and `tidepack resume <repo> --agent codex --session <id>` launches only that conversation. Selecting a session does not limit what the receiver can read: the whole sessions tree (every enabled agent's history and project memory) still travels, and every enrolled key can still decrypt it. With several known-format sessions and no choice, `--launch` refuses as ambiguous before claiming anything; drop `--launch` to restore the files and choose later.
+
 ### Checkouts that cannot stand alone
 
 A linked Git worktree keeps its Git metadata in the main repository: its root `.git` is a file pointing outside the checkout. Handing that off (or forking it, or resuming an older snapshot that recorded it) would deliver files whose Git immediately breaks once the original machine is gone, so `handoff`, `fork` and `resume` refuse it with exit 1 before anything is sent, claimed, or created:

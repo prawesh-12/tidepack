@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use super::{
     AgentInstall, AgentKind, CapturedFile, ImportOpts, ImportReport, Result, SessionAdapter,
-    SessionFiles, detect, import_into, read_session_file, rel_string, walk_files,
+    SessionFiles, Verdict, detect, import_into, read_session_file, rel_string, verdicts,
+    walk_files,
 };
 use crate::rewrite::{claude_format_known, rewrite_claude};
 
@@ -60,6 +61,30 @@ impl ClaudeAdapter {
             files,
             session_ids,
         })
+    }
+
+    /// The `(relative path, rewritten bytes)` pairs `import` would place.
+    fn placed(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let new_bytes: Vec<u8> = new_ws.as_os_str().as_encoded_bytes().to_vec();
+        let mut placed = Vec::new();
+        for file in files
+            .iter()
+            .filter(|file| file.path.starts_with(b"claude/"))
+        {
+            let rel = &file.path[b"claude/".len()..];
+            let bytes = if file.path.ends_with(b".jsonl") && claude_format_known(&file.bytes) {
+                rewrite_claude(&file.bytes, old_ws, &new_bytes)
+            } else {
+                file.bytes.clone()
+            };
+            placed.push((rel.to_vec(), bytes));
+        }
+        placed
     }
 }
 
@@ -192,17 +217,7 @@ impl SessionAdapter for ClaudeAdapter {
                 "untested Claude Code version {version}; session paths were rewritten"
             ));
         }
-        let new_bytes: Vec<u8> = new_ws.as_os_str().as_encoded_bytes().to_vec();
-        let mut placed: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rel_files.len());
-        for file in &rel_files {
-            let rel = &file.path[b"claude/".len()..];
-            let bytes = if file.path.ends_with(b".jsonl") && claude_format_known(&file.bytes) {
-                rewrite_claude(&file.bytes, old_ws, &new_bytes)
-            } else {
-                file.bytes.clone()
-            };
-            placed.push((rel.to_vec(), bytes));
-        }
+        let placed = self.placed(files, old_ws, new_ws);
         let subdir = Path::new("projects").join(encode_workspace_path(new_ws));
         let mut report = import_into(
             &self.home,
@@ -215,6 +230,20 @@ impl SessionAdapter for ClaudeAdapter {
         all_warnings.append(&mut report.warnings);
         report.warnings = all_warnings;
         Ok(report)
+    }
+
+    fn preflight(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Result<Vec<(Vec<u8>, Verdict)>> {
+        let subdir = Path::new("projects").join(encode_workspace_path(new_ws));
+        Ok(verdicts(
+            &self.home,
+            &subdir,
+            &self.placed(files, old_ws, new_ws),
+        ))
     }
 
     fn resume_command(&self, session_id: &str) -> Vec<String> {

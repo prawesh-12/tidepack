@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
-use tidepack_agents::{AgentKind, CapturedFile, ImportOpts, Manifest, adapters};
+use tidepack_agents::{
+    AgentKind, CapturedFile, ImportOpts, LaunchPlan, Manifest, SelectError, SessionAdapter,
+    SessionChoice, Verdict, adapters, launch_plan,
+};
 use tidepack_core::{Entry, ObjectId, RefName, Snapshot};
 use tidepack_engine::{Checkout, Engine, Machine, SnapMethod, SnapOptions, SnapOutcome};
 use tidepack_restore::{
@@ -36,9 +39,6 @@ use crate::context::Context;
 use crate::exit::{Hinted, portable_refusal};
 use crate::output;
 
-/// `tidepack handoff <remote>`: warn about a just-touched session file,
-/// snapshot, scan, push with the release riding on the push's own
-/// compare-and-swap, and print how to resume on the other side.
 /// Refuse a checkout whose Git metadata is outside it. Unreadable live
 /// metadata is refused as an unsupported layout, never treated as plain
 /// files.
@@ -62,6 +62,201 @@ fn guard_snapshot(store: &Store, head: ObjectId) -> Result<()> {
     guard_portable(snapshot_layout(store, root)?)
 }
 
+fn read_captured_files(
+    engine: &Engine,
+    store: &Store,
+    sessions_root: ObjectId,
+) -> Result<Vec<CapturedFile>> {
+    let mut captured = Vec::new();
+    for item in engine.walk_tree(sessions_root) {
+        let (path, entry) = item?;
+        if let Entry::File { chunks, .. } = entry {
+            let mut bytes = Vec::new();
+            for chunk in &chunks {
+                bytes.extend_from_slice(&store.get(chunk)?);
+            }
+            captured.push(CapturedFile { path, bytes });
+        }
+    }
+    Ok(captured)
+}
+
+fn captured_manifest(captured: &[CapturedFile]) -> Option<Manifest> {
+    captured
+        .iter()
+        .find(|file| file.path == b"manifest.json")
+        .and_then(|file| Manifest::from_bytes(&file.bytes).ok())
+}
+
+/// Re-validate a handoff choice against the manifest actually captured
+/// in the snapshot being pushed, before anything is scanned or sent.
+fn validate_captured_choice(
+    context: &Context,
+    opened: &crate::context::Opened,
+    head: ObjectId,
+    choice: &SessionChoice,
+) -> Result<()> {
+    let hint =
+        "list this workspace's sessions with `tidepack ready --list-sessions`; nothing was pushed"
+            .to_string();
+    let store = opened.engine.store();
+    let snapshot = store.get_snapshot(&head)?;
+    let Some(root) = snapshot.sessions else {
+        return Err(selection_error(
+            SelectError::NotInSnapshot {
+                agent: choice.agent,
+                id: choice.id.clone(),
+            },
+            hint,
+        ));
+    };
+    let captured = read_captured_files(&opened.engine, store, root)?;
+    let Some(manifest) = captured_manifest(&captured) else {
+        return Err(selection_error(
+            SelectError::NotInSnapshot {
+                agent: choice.agent,
+                id: choice.id.clone(),
+            },
+            hint,
+        ));
+    };
+    let owned = adapters(&context.paths);
+    let enabled: Vec<&dyn SessionAdapter> = owned
+        .iter()
+        .filter_map(|adapter| {
+            let on = match adapter.agent() {
+                AgentKind::Claude => opened.config.agents.claude,
+                AgentKind::Codex => opened.config.agents.codex,
+            };
+            on.then(|| adapter.as_ref())
+        })
+        .collect();
+    launch_plan(&manifest, Some(choice), &enabled).map_err(|error| selection_error(error, hint))?;
+    Ok(())
+}
+
+/// The explicit agent/session pair from the flags, validated as a
+/// choice. Clap enforces that both flags arrive together and that the
+/// id alphabet is closed; this resolves the agent name.
+fn session_choice(
+    agent: &Option<String>,
+    session: &Option<String>,
+) -> Result<Option<SessionChoice>> {
+    match (agent, session) {
+        (None, None) => Ok(None),
+        (Some(agent), Some(session)) => {
+            let kind = AgentKind::parse(agent).ok_or_else(|| {
+                Hinted::usage(
+                    format!("'{agent}' is not an agent"),
+                    "use --agent claude or --agent codex",
+                )
+            })?;
+            Ok(SessionChoice::new(kind, session))
+        }
+        _ => Err(Hinted::usage(
+            "--agent and --session come as a pair",
+            "pass both, or neither",
+        )),
+    }
+}
+
+fn mask_id(id: &str) -> String {
+    if id.chars().count() <= 8 {
+        id.to_string()
+    } else {
+        format!("{}…", id.chars().take(8).collect::<String>())
+    }
+}
+
+fn selection_error(error: SelectError, hint: String) -> anyhow::Error {
+    let message = match &error {
+        SelectError::NotInSnapshot { agent, id } => {
+            format!(
+                "session {} is not in this snapshot's {agent} sessions",
+                mask_id(id)
+            )
+        }
+        SelectError::AgentDisabled { agent } => {
+            format!("the {agent} adapter is not enabled for this workspace")
+        }
+        SelectError::UnknownFormat { agent } => format!(
+            "the selected {agent} session's format is not recognised; it cannot be launched"
+        ),
+        SelectError::Duplicate { agent, id } => format!(
+            "session {} appears more than once in this snapshot's {agent} sessions",
+            mask_id(id)
+        ),
+    };
+    Hinted::error(message, hint)
+}
+
+fn pair_list(plan: &LaunchPlan) -> String {
+    plan.pairs
+        .iter()
+        .map(|(agent, id)| format!("{agent} ({})", mask_id(id)))
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+fn ambiguous_launch_error(plan: &LaunchPlan) -> anyhow::Error {
+    let hint = match plan.pairs.first() {
+        Some((agent, id)) => format!(
+            "add --agent {agent} --session {id}, or drop --launch to restore files and choose later"
+        ),
+        None => "drop --launch to restore files and choose later".to_string(),
+    };
+    Hinted::error(
+        format!(
+            "--launch is ambiguous: this snapshot has sessions for {}",
+            pair_list(plan)
+        ),
+        hint,
+    )
+}
+
+fn ambiguous_warning(plan: &LaunchPlan) -> String {
+    format!(
+        "this snapshot has sessions for {}; choose with --agent/--session to launch one",
+        pair_list(plan)
+    )
+}
+
+fn preflight_conflicts(
+    adapters_list: &[&dyn SessionAdapter],
+    captured: &[CapturedFile],
+    snapshot: &Snapshot,
+    folder: &Path,
+) -> Result<Vec<String>> {
+    let mut conflicts = Vec::new();
+    for adapter in adapters_list {
+        let prefix: &[u8] = match adapter.agent() {
+            AgentKind::Claude => b"claude/",
+            AgentKind::Codex => b"codex/",
+        };
+        let files: Vec<CapturedFile> = captured
+            .iter()
+            .filter(|file| file.path.starts_with(prefix))
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        for (rel, verdict) in adapter.preflight(&files, &snapshot.workspace_path, folder)? {
+            if verdict == Verdict::Conflict {
+                conflicts.push(format!(
+                    "{}{}",
+                    String::from_utf8_lossy(prefix),
+                    String::from_utf8_lossy(&rel)
+                ));
+            }
+        }
+    }
+    Ok(conflicts)
+}
+
+/// `tidepack handoff <remote>`: warn about a just-touched session file,
+/// snapshot, scan, push with the release riding on the push's own
+/// compare-and-swap, and print how to resume on the other side.
 pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
     let workspace = config::discover(&context.start_dir()?)?;
     guard_live(&workspace.root)?;
@@ -73,12 +268,29 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
     };
     let session = sync::start(context, &sync_args)?;
     let opened = &session.opened;
+    let choice = session_choice(&args.agent, &args.session)?;
+    if let Some(choice) = &choice {
+        let enabled = match choice.agent {
+            AgentKind::Claude => opened.config.agents.claude,
+            AgentKind::Codex => opened.config.agents.codex,
+        };
+        if !enabled {
+            return Err(selection_error(
+                SelectError::AgentDisabled {
+                    agent: choice.agent,
+                },
+                "enable it or choose another session; nothing was handed off".to_string(),
+            ));
+        }
+    }
     warn_recent_session_writes(context, opened);
 
     let sessions = snapshots::sessions_tree(
         context,
         opened,
-        None,
+        choice
+            .as_ref()
+            .map(|choice| (choice.agent, choice.id.clone())),
         tidepack_store::WriteOptions::default().lock_timeout,
     )?;
     let outcome = opened.engine.snap(
@@ -113,6 +325,9 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
     };
 
     guard_snapshot(opened.engine.store(), head)?;
+    if let Some(choice) = &choice {
+        validate_captured_choice(context, opened, head, choice)?;
+    }
 
     let key = session.url.to_string();
     let mut allow = session.secrets_allow.clone();
@@ -151,7 +366,7 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
     let name = workspace_display_name(opened);
     let snapshot_id = report.snapshot.unwrap_or(head);
     let repository = opened.engine.store().repo_id();
-    let pickup = pickup_args(repository, &session.ref_name, &session.url);
+    let pickup = pickup_args(repository, &session.ref_name, &session.url, choice.as_ref());
     let out = &context.out;
     out.line(format!(
         "handed off '{name}' to {} (snapshot {}, {} sent)",
@@ -211,7 +426,12 @@ struct Pickup {
 /// S3 location repeats the sender's URL; custom SSH storage has no
 /// known receiver route, so the vector is `None` and the display line
 /// is a template holding `RECEIVER_URL`, never an executable command.
-fn pickup_args(repo_id: RepoId, ref_name: &RefName, url: &RemoteUrl) -> Pickup {
+fn pickup_args(
+    repo_id: RepoId,
+    ref_name: &RefName,
+    url: &RemoteUrl,
+    choice: Option<&SessionChoice>,
+) -> Pickup {
     let render = |words: &[String]| {
         std::iter::once("tidepack".to_string())
             .chain(words.iter().cloned())
@@ -219,12 +439,18 @@ fn pickup_args(repo_id: RepoId, ref_name: &RefName, url: &RemoteUrl) -> Pickup {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let base = vec![
+    let mut base = vec![
         "resume".to_string(),
         repo_id.to_string(),
         "--ref".to_string(),
         ref_name.as_str().to_owned(),
     ];
+    if let Some(choice) = choice {
+        base.push("--agent".to_string());
+        base.push(choice.agent.as_str().to_string());
+        base.push("--session".to_string());
+        base.push(choice.id.clone());
+    }
     match url {
         RemoteUrl::Ssh { root: None, .. } => {
             let display = render(&base);
@@ -327,6 +553,7 @@ struct ResumeOutcome {
     commands: Vec<Vec<String>>,
     warnings: Vec<String>,
     json: Value,
+    launch_argv: Option<Vec<String>>,
 }
 
 pub fn resume_command(context: &Context, args: ResumeArgs) -> Result<()> {
@@ -354,7 +581,7 @@ pub fn resume_command(context: &Context, args: ResumeArgs) -> Result<()> {
         out.warn(warning.clone());
     }
     if args.launch
-        && let Some(command) = outcome.commands.first()
+        && let Some(command) = &outcome.launch_argv
     {
         use std::os::unix::process::CommandExt;
         let mut proc = ProcCommand::new(&command[0]);
@@ -362,8 +589,16 @@ pub fn resume_command(context: &Context, args: ResumeArgs) -> Result<()> {
         // Every store handle is closed by now (the inner work returned
         // only paths and words), so replacing this process cannot strand
         // a lock with the agent.
-        let error = proc.exec();
-        return Err(error.into());
+        let _error = proc.exec();
+        let line = command
+            .iter()
+            .map(|word| shell_word(word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Err(Hinted::error(
+            format!("could not launch `{line}`"),
+            "the workspace was restored; run that command in the folder yourself",
+        ));
     }
     Ok(())
 }
@@ -984,6 +1219,96 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         guard_snapshot(&store, snapshot_id)?;
     }
 
+    // Decide the launch and classify session destinations before
+    // either claim branch: an invalid choice, an ambiguous --launch,
+    // or a known import conflict leaves ownership untouched.
+    let choice = session_choice(&args.agent, &args.session)?;
+    let mut session_plan = LaunchPlan::default();
+    let mut captured_files: Vec<CapturedFile> = Vec::new();
+    let mut session_manifest: Option<Manifest> = None;
+    let mut session_warnings: Vec<String> = Vec::new();
+    let mut resume_folder: Option<PathBuf> = None;
+    if let Some(snapshot_id) = selected {
+        let incoming = store.get_snapshot(&snapshot_id)?;
+        let snapshot_ws = PathBuf::from(OsStr::from_bytes(&incoming.workspace_path));
+        let folder = choose_folder(
+            to_abs.clone(),
+            existing_checkout.clone(),
+            &snapshot_ws,
+            &folder_usable,
+        )?;
+        resume_folder = Some(folder.clone());
+        if !args.no_sessions {
+            if let Some(root) = incoming.sessions {
+                captured_files = read_captured_files(&engine, &store, root)?;
+            }
+            session_manifest = captured_manifest(&captured_files);
+            let owned = adapters(&context.paths);
+            let adapter_refs: Vec<&dyn SessionAdapter> =
+                owned.iter().map(|adapter| adapter.as_ref()).collect();
+            match &session_manifest {
+                Some(manifest) => {
+                    let hint = format!(
+                        "list what it has with `tidepack show {}`; nothing was claimed",
+                        output::short(&snapshot_id)
+                    );
+                    session_plan = launch_plan(manifest, choice.as_ref(), &adapter_refs)
+                        .map_err(|error| selection_error(error, hint))?;
+                    if args.launch
+                        && choice.is_none()
+                        && session_plan.argv.is_none()
+                        && session_plan.candidates > 1
+                    {
+                        return Err(ambiguous_launch_error(&session_plan));
+                    }
+                    if choice.is_none() && session_plan.candidates > 1 {
+                        session_warnings.push(ambiguous_warning(&session_plan));
+                    }
+                    if !args.force {
+                        let conflicts = preflight_conflicts(
+                            &adapter_refs,
+                            &captured_files,
+                            &incoming,
+                            &folder,
+                        )?;
+                        if !conflicts.is_empty() {
+                            return Err(Hinted::conflict(
+                                format!(
+                                    "existing session files differ from the imported ones: {}",
+                                    conflicts.join(", ")
+                                ),
+                                "nothing was claimed or overwritten; resume with --force \
+                                 to back them up, or move them away",
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    if let Some(choice) = &choice {
+                        return Err(selection_error(
+                            SelectError::NotInSnapshot {
+                                agent: choice.agent,
+                                id: choice.id.clone(),
+                            },
+                            format!(
+                                "list what it has with `tidepack show {}`; nothing was claimed",
+                                output::short(&snapshot_id)
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    } else if let Some(choice) = &choice {
+        return Err(selection_error(
+            SelectError::NotInSnapshot {
+                agent: choice.agent,
+                id: choice.id.clone(),
+            },
+            "push a snapshot to resume first; nothing was claimed".to_string(),
+        ));
+    }
+
     if let Some((url, remote_bin)) = &source {
         let remote = connect_remote(url, Some(store.crypto().clone()), remote_bin.clone())?;
         let key = url.to_string();
@@ -1034,12 +1359,15 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
     );
     let snapshot = store.get_snapshot(&state.snapshot)?;
     let snapshot_ws = PathBuf::from(OsStr::from_bytes(&snapshot.workspace_path));
-    let folder = choose_folder(
-        to_abs,
-        existing_checkout.clone(),
-        &snapshot_ws,
-        &folder_usable,
-    )?;
+    let folder = match &resume_folder {
+        Some(folder) => folder.clone(),
+        None => choose_folder(
+            to_abs,
+            existing_checkout.clone(),
+            &snapshot_ws,
+            &folder_usable,
+        )?,
+    };
     let is_checkout = existing_checkout.as_ref() == Some(&folder)
         || checkout_rows
             .iter()
@@ -1099,11 +1427,24 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
     let mut warnings: Vec<String> = Vec::new();
     let mut commands: Vec<Vec<String>> = Vec::new();
     let mut written_sessions: Vec<Vec<u8>> = Vec::new();
+    let mut launch_argv: Option<Vec<String>> = None;
     if !args.no_sessions {
-        let imported = import_sessions(context, &engine, &store, &snapshot, &folder, args.force)?;
+        let imported = import_sessions(
+            context,
+            &snapshot,
+            &folder,
+            args.force,
+            &SessionImport {
+                captured: &captured_files,
+                manifest: &session_manifest,
+                plan: &session_plan,
+                warnings: &session_warnings,
+            },
+        )?;
         commands = imported.commands;
         warnings = imported.warnings;
         written_sessions = imported.written;
+        launch_argv = imported.launch_argv;
     }
 
     let name = snapshot_workspace_name(&snapshot);
@@ -1125,6 +1466,10 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
             .collect::<Vec<_>>(),
         "sessions_written": written_sessions.iter().map(|p| output::path_json(p)).collect::<Vec<_>>(),
         "warnings": warnings,
+        "launch_argv": launch_argv,
+        "session_choice": choice
+            .as_ref()
+            .map(|choice| json!({ "agent": choice.agent.as_str(), "id": choice.id })),
     });
     Ok(ResumeOutcome {
         name,
@@ -1133,6 +1478,7 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         commands,
         warnings,
         json,
+        launch_argv,
     })
 }
 
@@ -1219,40 +1565,29 @@ struct ImportOutcome {
     commands: Vec<Vec<String>>,
     warnings: Vec<String>,
     written: Vec<Vec<u8>>,
+    launch_argv: Option<Vec<String>>,
+}
+
+struct SessionImport<'a> {
+    captured: &'a [CapturedFile],
+    manifest: &'a Option<Manifest>,
+    plan: &'a LaunchPlan,
+    warnings: &'a [String],
 }
 
 fn import_sessions(
     context: &Context,
-    engine: &Engine,
-    store: &Store,
     snapshot: &Snapshot,
     folder: &Path,
     force: bool,
+    import: &SessionImport<'_>,
 ) -> Result<ImportOutcome> {
-    let Some(sessions_root) = snapshot.sessions else {
-        return Ok(ImportOutcome::default());
-    };
-    let mut captured: Vec<CapturedFile> = Vec::new();
-    for item in engine.walk_tree(sessions_root) {
-        let (path, entry) = item?;
-        if let Entry::File { chunks, .. } = entry {
-            let mut bytes = Vec::new();
-            for chunk in &chunks {
-                bytes.extend_from_slice(&store.get(chunk)?);
-            }
-            captured.push(CapturedFile { path, bytes });
-        }
-    }
-    let manifest = captured
-        .iter()
-        .find(|file| file.path == b"manifest.json")
-        .and_then(|file| Manifest::from_bytes(&file.bytes).ok());
-    if manifest.is_none() {
-        // Sessions without a manifest can still be placed by prefix.
-    }
+    let captured = import.captured;
+    let manifest = import.manifest;
+    let plan = import.plan;
     let all = adapters(&context.paths);
     let mut commands = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = import.warnings.to_vec();
     let mut written: Vec<Vec<u8>> = Vec::new();
     for adapter in &all {
         let kind = adapter.agent();
@@ -1287,6 +1622,7 @@ fn import_sessions(
         commands,
         warnings,
         written,
+        launch_argv: plan.argv.clone(),
     })
 }
 
@@ -1399,10 +1735,28 @@ mod tests {
             ),
         ];
         for (url, argv, needs_location, display) in rows {
-            let pickup = pickup_args(repo, &reference, &url);
+            let pickup = pickup_args(repo, &reference, &url, None);
             assert_eq!(pickup.argv, argv, "{url}");
             assert_eq!(pickup.needs_location, needs_location, "{url}");
             assert_eq!(pickup.display, display, "{url}");
         }
+
+        // A choice rides along after --ref on every route.
+        let choice = SessionChoice::new(AgentKind::Codex, "cx-1").unwrap();
+        let url = RemoteUrl::Ssh {
+            user: None,
+            host: "devbox".to_string(),
+            port: None,
+            root: Some("/srv/store".to_string()),
+        };
+        let pickup = pickup_args(repo, &reference, &url, Some(&choice));
+        assert_eq!(pickup.argv, None);
+        assert!(pickup.needs_location);
+        assert_eq!(
+            pickup.display,
+            format!(
+                "tidepack resume {repo} --ref main --agent codex --session cx-1 --from RECEIVER_URL"
+            )
+        );
     }
 }

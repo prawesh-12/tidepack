@@ -845,6 +845,368 @@ fn ready_remote_table() {
     );
 }
 
+fn codex_session(env: &TestEnv, ws: &Path, uuid: &str) -> PathBuf {
+    let rel = format!("sessions/2026/01/01/rollout-2026-01-01T00-00-00-{uuid}.jsonl");
+    write_file(
+        env.paths().codex_home(),
+        &rel,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{uuid}\",\"cwd\":\"{}\"}}}}\n{{\"type\":\"turn_context\",\"payload\":{{\"cwd\":\"{}\"}}}}\n",
+            ws.to_string_lossy(),
+            ws.to_string_lossy()
+        )
+        .as_bytes(),
+    )
+}
+
+fn set_mtime(path: &Path, when: SystemTime) {
+    fs::File::open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(when))
+        .unwrap();
+}
+
+/// Selection rows: an explicit older choice launches only that
+/// conversation, ambiguity refuses before claiming, invalid and absent
+/// ids fail cleanly, a missing agent binary leaves a restored folder,
+/// an unknown format is copied but never launched, and listing pages
+/// stably by (agent, id).
+#[test]
+fn session_selection_table() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let laptop = TestEnv::new();
+    let desk = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    set_machine_name(&desk, "desk");
+    let ws = laptop.workspace("shop-api");
+    write_file(&ws, "a.txt", b"one\n");
+    let older = "11111111-1111-1111-1111-111111111111";
+    let newer = "22222222-2222-2222-2222-222222222222";
+    let codex_id = "33333333-3333-3333-3333-333333333333";
+    let older_file = claude_session(&laptop, &ws, older);
+    let newer_file = claude_session(&laptop, &ws, newer);
+    let codex_file = codex_session(&laptop, &ws, codex_id);
+    let past = SystemTime::now() - std::time::Duration::from_secs(3600);
+    set_mtime(&older_file, past);
+
+    let started = json(&laptop, &ws, &["init"]);
+    let _repo_id = started["repository"].as_str().unwrap().to_owned();
+    let desk_key = ok(&desk, desk.root(), &["key", "show"]);
+    ok(&laptop, &ws, &["key", "add", desk_key.trim()]);
+    let url = format!("file://{}", laptop.root().join("remote").display());
+    ok(&laptop, &ws, &["remote", "add", "store", &url]);
+
+    // Listing: sorted by (agent, id), states from write times.
+    let listed = json(&laptop, &ws, &["ready", "--list-sessions"]);
+    let rows: Vec<(String, String, String)> = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["agent"].as_str().unwrap().to_string(),
+                row["id"].as_str().unwrap().to_string(),
+                row["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "claude".to_string(),
+                older.to_string(),
+                "usable".to_string()
+            ),
+            (
+                "claude".to_string(),
+                newer.to_string(),
+                "settling".to_string()
+            ),
+            (
+                "codex".to_string(),
+                codex_id.to_string(),
+                "settling".to_string()
+            ),
+        ]
+    );
+    assert_eq!(listed["next_cursor"], Value::Null);
+
+    // The handoff choice becomes the capture preference and rides in
+    // the pickup arguments.
+    let handed = json(
+        &laptop,
+        &ws,
+        &["handoff", "store", "--agent", "claude", "--session", older],
+    );
+    assert_eq!(handed["released"], true);
+    let pickup: Vec<String> = handed["resume_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        pickup
+            .windows(2)
+            .any(|pair| pair == ["--agent".to_string(), "claude".to_string()])
+            && pickup
+                .windows(2)
+                .any(|pair| pair == ["--session".to_string(), older.to_string()]),
+        "{pickup:?}"
+    );
+    let _ = (&newer_file, &codex_file);
+
+    // Fake agent binaries record the argv they were launched with.
+    let fake_bin = desk.root().join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    for agent in ["claude", "codex"] {
+        let record = desk.root().join(format!("record-{agent}"));
+        let script = fake_bin.join(agent);
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_desk = |env: &TestEnv, args: &[String]| {
+        env.cmd()
+            .current_dir(env.root())
+            .env("PATH", &path_env)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Explicit older choice: only that conversation launches.
+    let desk_ws = desk.workspace("shop-api-desk");
+    let mut args = pickup.clone();
+    args.push("--to".to_string());
+    args.push(desk_ws.to_string_lossy().into_owned());
+    args.push("--launch".to_string());
+    let output = run_desk(&desk, &args);
+    assert!(
+        output.status.success(),
+        "resume --launch failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The record also holds the adapters' `--version` probe lines;
+    // the launch line itself must be the chosen conversation.
+    let claude_record = fs::read_to_string(desk.root().join("record-claude")).unwrap();
+    assert!(
+        claude_record.contains(&format!("--resume {older}")),
+        "{claude_record}"
+    );
+    // Codex probes its version during import, but never launches.
+    if let Ok(codex_record) = fs::read_to_string(desk.root().join("record-codex")) {
+        assert!(!codex_record.contains("resume"), "{codex_record}");
+    }
+    assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+
+    // Ambiguous launch on a fresh receiver: refused before claiming.
+    let ref_before = main_ref(&laptop, &ws);
+    let desk2_ws = desk.root().join("ws").join("copy-b");
+    let mut ambiguous = pickup.clone();
+    // Drop the carried choice: launch with no selection at all.
+    let mut stripped: Vec<String> = Vec::new();
+    let mut skip_next = false;
+    for word in &ambiguous {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if word == "--agent" || word == "--session" {
+            skip_next = true;
+            continue;
+        }
+        stripped.push(word.clone());
+    }
+    ambiguous = stripped;
+    ambiguous.push("--to".to_string());
+    ambiguous.push(desk2_ws.to_string_lossy().into_owned());
+    ambiguous.push("--launch".to_string());
+    let output = run_desk(&desk, &ambiguous);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("ambiguous"), "{stderr}");
+    assert!(!desk2_ws.exists(), "ambiguous launch created the folder");
+    assert_eq!(main_ref(&laptop, &ws), ref_before);
+
+    // An absent id is refused before claiming; a malformed id is a
+    // usage error before anything runs.
+    let mut absent = pickup.clone();
+    let at = absent.iter().position(|word| word == "--session").unwrap();
+    absent[at + 1] = "99999999-9999-9999-9999-999999999999".to_string();
+    let desk2_ws2 = desk.root().join("ws").join("copy-c");
+    absent.push("--to".to_string());
+    absent.push(desk2_ws2.to_string_lossy().into_owned());
+    let output = run(
+        &desk,
+        desk.root(),
+        &absent.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("is not in this snapshot"), "{stderr}");
+    assert!(!desk2_ws2.exists());
+    assert_eq!(main_ref(&laptop, &ws), ref_before);
+
+    let output = run(
+        &laptop,
+        &ws,
+        &[
+            "handoff",
+            "store",
+            "--agent",
+            "claude",
+            "--session",
+            "bad/id",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Missing agent binary: files restore, launch reports retryably.
+    // A fresh home carrying the same enrolled identity (the documented
+    // identity-file copy), so no earlier import conflicts with this one.
+    let desk3 = TestEnv::new();
+    fs::create_dir_all(desk3.paths().config_dir()).unwrap();
+    fs::copy(
+        desk.paths().config_dir().join("identity.txt"),
+        desk3.paths().config_dir().join("identity.txt"),
+    )
+    .unwrap();
+    let desk3_ws = desk3.root().join("ws").join("copy-d");
+    let mut missing = pickup.clone();
+    missing.push("--to".to_string());
+    missing.push(desk3_ws.to_string_lossy().into_owned());
+    missing.push("--launch".to_string());
+    missing.push("--force".to_string());
+    let empty_path = desk3.root().join("empty-path");
+    fs::create_dir_all(&empty_path).unwrap();
+    let output = desk3
+        .cmd()
+        .current_dir(desk3.root())
+        .env("PATH", empty_path.to_string_lossy().into_owned())
+        .args(missing.iter().map(String::as_str).collect::<Vec<_>>())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("could not launch"), "{stderr}");
+    assert_eq!(fs::read(desk3_ws.join("a.txt")).unwrap(), b"one\n");
+
+    // Unknown format: copied untouched, never launched, and an
+    // explicit choice for it is refused at handoff.
+    let laptop_u = TestEnv::new();
+    let desk_u = TestEnv::new();
+    set_machine_name(&laptop_u, "laptop");
+    set_machine_name(&desk_u, "desk");
+    let ws_u = laptop_u.workspace("shop-api");
+    write_file(&ws_u, "a.txt", b"one\n");
+    let garbage = claude_session(&laptop_u, &ws_u, "sid-x");
+    fs::write(&garbage, b"not json at all\n").unwrap();
+    let started_u = json(&laptop_u, &ws_u, &["init"]);
+    let repo_u = started_u["repository"].as_str().unwrap().to_owned();
+    let desk_key_u = ok(&desk_u, desk_u.root(), &["key", "show"]);
+    ok(&laptop_u, &ws_u, &["key", "add", desk_key_u.trim()]);
+    let url_u = format!("file://{}", laptop_u.root().join("remote").display());
+    ok(&laptop_u, &ws_u, &["remote", "add", "store", &url_u]);
+    let refused = run(
+        &laptop_u,
+        &ws_u,
+        &[
+            "handoff",
+            "store",
+            "--agent",
+            "claude",
+            "--session",
+            "sid-x",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not recognised"), "{stderr}");
+
+    let handed_u = json(&laptop_u, &ws_u, &["handoff", "store"]);
+    assert_eq!(handed_u["released"], true);
+    let desk_u_ws = desk_u.workspace("shop-api-desk");
+    ok(
+        &desk_u,
+        desk_u.root(),
+        &[
+            "resume",
+            &repo_u,
+            "--from",
+            &url_u,
+            "--to",
+            &desk_u_ws.to_string_lossy(),
+        ],
+    );
+    let restored = desk_u
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encode_for_test(&desk_u_ws))
+        .join("sid-x.jsonl");
+    assert_eq!(fs::read(&restored).unwrap(), b"not json at all\n");
+
+    // Pagination: 21 candidates, page of 20, cursor, then a stale one.
+    let pager = TestEnv::new();
+    let ws_p = pager.workspace("shop-api");
+    write_file(&ws_p, "a.txt", b"one\n");
+    for index in 0..21 {
+        claude_session(&pager, &ws_p, &format!("sid-{index:02}"));
+    }
+    ok(&pager, &ws_p, &["init"]);
+    ok(&pager, &ws_p, &["snap", "-m", "seed"]);
+    let page1 = json(&pager, &ws_p, &["ready", "--list-sessions"]);
+    assert_eq!(page1["sessions"].as_array().unwrap().len(), 20);
+    let cursor = page1["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(cursor, "20:claude:sid-19");
+    let page2 = json(
+        &pager,
+        &ws_p,
+        &["ready", "--list-sessions", "--cursor", &cursor],
+    );
+    assert_eq!(page2["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["sessions"][0]["id"], "sid-20");
+    assert_eq!(page2["next_cursor"], Value::Null);
+    let human = ok(&pager, &ws_p, &["ready", "--list-sessions"]);
+    assert!(human.contains("1 more:"), "{human}");
+    fs::remove_file(
+        pager
+            .paths()
+            .claude_config_dir()
+            .join("projects")
+            .join(encode_for_test(&ws_p))
+            .join("sid-05.jsonl"),
+    )
+    .unwrap();
+    let stale = run(
+        &pager,
+        &ws_p,
+        &["ready", "--list-sessions", "--cursor", &cursor],
+    );
+    let stderr = String::from_utf8_lossy(&stale.stderr).into_owned();
+    assert_eq!(stale.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("changed"), "{stderr}");
+}
+
 #[test]
 fn resume_finds_store_by_name() {
     let laptop = TestEnv::new();
@@ -980,6 +1342,121 @@ fn resume_reuses_existing_checkout() {
         &["resume", "shop-api", "--to", desk_ws.to_str().unwrap()],
     );
     assert!(again["saved_ref"].is_null(), "{again}");
+
+    // A known session conflict is refused before claiming: ownership
+    // and fence stay put, the divergent local session is untouched,
+    // and --force backs it up instead of losing it.
+    let laptop2 = TestEnv::new();
+    let desk2 = TestEnv::new();
+    set_machine_name(&laptop2, "laptop");
+    set_machine_name(&desk2, "desk");
+    let ws2 = laptop2.workspace("shop-api");
+    write_file(&ws2, "a.txt", b"one\n");
+    let session2 = claude_session(&laptop2, &ws2, "sid-1");
+    let started2 = json(&laptop2, &ws2, &["init"]);
+    let repo2 = started2["repository"].as_str().unwrap().to_owned();
+    let desk2_key = ok(&desk2, desk2.root(), &["key", "show"]);
+    ok(&laptop2, &ws2, &["key", "add", desk2_key.trim()]);
+    let url2 = format!("file://{}", laptop2.root().join("remote").display());
+    ok(&laptop2, &ws2, &["remote", "add", "store", &url2]);
+    ok(&laptop2, &ws2, &["snap", "-m", "v1"]);
+    json(&laptop2, &ws2, &["push"]);
+    let desk2_ws = desk2.workspace("shop-api-desk");
+    ok(
+        &desk2,
+        desk2.root(),
+        &[
+            "resume",
+            &repo2,
+            "--from",
+            &url2,
+            "--to",
+            &desk2_ws.to_string_lossy(),
+        ],
+    );
+    // The desk's local copy diverges; the laptop takes the ref back,
+    // grows the session, and hands it off again.
+    let desk2_session = desk2
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encode_for_test(&desk2_ws))
+        .join("sid-1.jsonl");
+    {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&desk2_session)
+            .unwrap()
+            .write_all(b"local divergent line\n")
+            .unwrap();
+    }
+    let divergent = fs::read(&desk2_session).unwrap();
+    ok(&laptop2, &ws2, &["take", "store", "--force"]);
+    {
+        let mut grown = fs::read(&session2).unwrap();
+        grown.extend_from_slice(
+            format!(
+                "{{\"sessionId\":\"sid-1\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"assistant\",\"message\":{{\"content\":\"more\"}}}}\n",
+                ws2.to_string_lossy()
+            )
+            .as_bytes(),
+        );
+        fs::write(&session2, grown).unwrap();
+    }
+    json(&laptop2, &ws2, &["handoff", "store"]);
+    let ref_before = main_ref(&laptop2, &ws2);
+
+    let blocked = run(
+        &desk2,
+        desk2.root(),
+        &[
+            "resume",
+            &repo2,
+            "--from",
+            &url2,
+            "--to",
+            &desk2_ws.to_string_lossy(),
+        ],
+    );
+    let blocked_stderr = String::from_utf8_lossy(&blocked.stderr).into_owned();
+    assert_eq!(blocked.status.code(), Some(3), "{blocked_stderr}");
+    assert!(
+        blocked_stderr.contains("existing session files differ"),
+        "{blocked_stderr}"
+    );
+    assert_eq!(main_ref(&laptop2, &ws2), ref_before);
+    assert_eq!(fs::read(&desk2_session).unwrap(), divergent);
+    assert_eq!(fs::read(desk2_ws.join("a.txt")).unwrap(), b"one\n");
+
+    ok(
+        &desk2,
+        desk2.root(),
+        &[
+            "resume",
+            &repo2,
+            "--from",
+            &url2,
+            "--to",
+            &desk2_ws.to_string_lossy(),
+            "--force",
+        ],
+    );
+    let backups: Vec<PathBuf> = fs::read_dir(desk2_session.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.to_string_lossy().contains(".tidepack-bak-"))
+        .collect();
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(fs::read(&backups[0]).unwrap(), divergent);
+    let placed = String::from_utf8(fs::read(&desk2_session).unwrap()).unwrap();
+    let desk2_ws_text = desk2_ws.to_string_lossy().into_owned();
+    assert_eq!(
+        placed.matches(desk2_ws_text.as_str()).count(),
+        2,
+        "{placed}"
+    );
+    assert!(!placed.contains("local divergent"), "{placed}");
 }
 
 #[test]

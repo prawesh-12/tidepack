@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
+use tidepack_agents::{AgentKind, SessionChoice};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -136,6 +137,12 @@ pub struct ReadyArgs {
     /// The ref to check (default: this workspace's)
     #[arg(long = "ref", value_name = "REF")]
     pub ref_name: Option<String>,
+    /// List this workspace's session candidates locally (no remote)
+    #[arg(long = "list-sessions", conflicts_with_all = ["remote", "ref_name"])]
+    pub list_sessions: bool,
+    /// Continue a session listing from this cursor
+    #[arg(long = "cursor", value_name = "CURSOR", requires = "list_sessions")]
+    pub cursor: Option<String>,
 }
 
 fn ready_remote_arg(text: &str) -> Result<String, String> {
@@ -228,6 +235,20 @@ pub struct HandoffArgs {
     /// also accepts a finding fingerprint from push --json block output
     #[arg(long = "allow-secret", value_name = "GLOB_OR_FINGERPRINT")]
     pub allow_secret: Vec<String>,
+    /// The agent whose conversation to continue there (needs --session)
+    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"])]
+    pub agent: Option<String>,
+    /// The exact session id to continue (needs --agent)
+    #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
+    pub session: Option<String>,
+}
+
+fn session_id_arg(text: &str) -> Result<String, String> {
+    if SessionChoice::new(AgentKind::Claude, text).is_some() {
+        Ok(text.to_string())
+    } else {
+        Err("a session id is 1 to 128 letters, digits, '-' or '_' (full id, no prefix)".to_string())
+    }
 }
 
 #[derive(Debug, Args)]
@@ -247,11 +268,17 @@ pub struct ResumeArgs {
     #[arg(long)]
     pub launch: bool,
     /// Restore the files but do not place agent session files
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["agent", "session", "launch"])]
     pub no_sessions: bool,
     /// Claim the ref even from a live owner, and back up conflicting session files
     #[arg(long)]
     pub force: bool,
+    /// The agent whose conversation to continue (needs --session)
+    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"])]
+    pub agent: Option<String>,
+    /// The exact session id to continue (needs --agent)
+    #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Args)]

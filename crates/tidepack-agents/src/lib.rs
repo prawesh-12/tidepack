@@ -7,7 +7,7 @@
 //! never written.
 
 mod import;
-use import::import_into;
+use import::{import_into, verdicts};
 pub mod claude;
 pub mod codex;
 mod rewrite;
@@ -99,6 +99,138 @@ impl AgentKind {
     pub fn version_known(&self, version: &str) -> bool {
         self.known_versions().contains(&version)
     }
+}
+
+impl std::fmt::Display for AgentKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// An explicit conversation choice: one agent and one exact session id.
+/// The id alphabet is closed so the value is safe in argv and file
+/// names alike; anything else is not a choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionChoice {
+    pub agent: AgentKind,
+    pub id: String,
+}
+
+impl SessionChoice {
+    pub fn new(agent: AgentKind, id: &str) -> Option<Self> {
+        let valid = !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+        valid.then(|| Self {
+            agent,
+            id: id.to_string(),
+        })
+    }
+}
+
+/// How an incoming snapshot's sessions may be launched.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaunchPlan {
+    /// The one argv to exec, when exactly one conversation launches.
+    pub argv: Option<Vec<String>>,
+    /// How many launchable `(agent, last_session_id)` pairs exist.
+    pub candidates: usize,
+    /// The launchable pairs, for warnings and listings.
+    pub pairs: Vec<(AgentKind, String)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SelectError {
+    #[error("session {id} is not in this snapshot's {agent} sessions")]
+    NotInSnapshot { agent: AgentKind, id: String },
+    #[error("the {agent} adapter is not enabled on this machine")]
+    AgentDisabled { agent: AgentKind },
+    #[error("the selected {agent} session's format is not recognised; it cannot be launched")]
+    UnknownFormat { agent: AgentKind },
+    #[error("session {id} appears more than once in this snapshot's {agent} sessions")]
+    Duplicate { agent: AgentKind, id: String },
+}
+
+/// Decide what a manifest may launch. With an explicit choice, only
+/// that pair launches. Without one, a single launchable pair launches
+/// and several launch none (the caller refuses `--launch` then).
+pub fn launch_plan(
+    manifest: &Manifest,
+    choice: Option<&SessionChoice>,
+    adapters: &[&dyn SessionAdapter],
+) -> std::result::Result<LaunchPlan, SelectError> {
+    let mut pairs = Vec::new();
+    for adapter in adapters {
+        let kind = adapter.agent();
+        if let Some(entry) = manifest.agent(kind)
+            && entry.format == "known"
+            && let Some(last) = &entry.last_session_id
+        {
+            pairs.push((kind, last.clone()));
+        }
+    }
+    if let Some(choice) = choice {
+        let adapter = adapters
+            .iter()
+            .find(|adapter| adapter.agent() == choice.agent)
+            .ok_or(SelectError::AgentDisabled {
+                agent: choice.agent,
+            })?;
+        let entry = manifest
+            .agent(choice.agent)
+            .ok_or_else(|| SelectError::NotInSnapshot {
+                agent: choice.agent,
+                id: choice.id.clone(),
+            })?;
+        if entry.format != "known" {
+            return Err(SelectError::UnknownFormat {
+                agent: choice.agent,
+            });
+        }
+        let count = entry.sessions.iter().filter(|s| s.id == choice.id).count();
+        if count == 0 {
+            return Err(SelectError::NotInSnapshot {
+                agent: choice.agent,
+                id: choice.id.clone(),
+            });
+        }
+        if count > 1 {
+            return Err(SelectError::Duplicate {
+                agent: choice.agent,
+                id: choice.id.clone(),
+            });
+        }
+        return Ok(LaunchPlan {
+            argv: Some(adapter.resume_command(&choice.id)),
+            candidates: pairs.len(),
+            pairs,
+        });
+    }
+    let argv = match pairs.as_slice() {
+        [(kind, id)] => adapters
+            .iter()
+            .find(|adapter| adapter.agent() == *kind)
+            .map(|adapter| adapter.resume_command(id)),
+        _ => None,
+    };
+    Ok(LaunchPlan {
+        argv,
+        candidates: pairs.len(),
+        pairs,
+    })
+}
+
+/// What importing one file would do at its destination, classified
+/// before anything is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Create,
+    Identical,
+    PrefixGrowth,
+    Conflict,
+    Unsupported,
 }
 
 /// An agent found on this machine.
@@ -251,6 +383,15 @@ pub trait SessionAdapter: Send + Sync {
         new_ws: &Path,
         opts: &ImportOpts,
     ) -> Result<ImportReport>;
+    /// Classify each file's destination without writing, using the
+    /// same rewrite rules as `import`. Paths are sessions-tree-relative
+    /// (with this agent's prefix), matching `ImportReport` paths.
+    fn preflight(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Result<Vec<(Vec<u8>, Verdict)>>;
     /// The command that continues session `session_id` in the workspace.
     fn resume_command(&self, session_id: &str) -> Vec<String>;
 }

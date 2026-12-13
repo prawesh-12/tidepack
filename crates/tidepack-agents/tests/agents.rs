@@ -10,7 +10,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tidepack_agents::{
     AgentKind, AgentManifest, ClaudeAdapter, CodexAdapter, ImportOpts, Manifest, ManifestSession,
-    SessionAdapter,
+    SessionAdapter, SessionChoice, Verdict, launch_plan,
 };
 
 fn write(root: &Path, rel: &str, content: &[u8]) -> PathBuf {
@@ -116,13 +116,43 @@ fn export_trims_partial_last_line() {
     let folder = home
         .join("projects")
         .join(tidepack_agents::claude::encode_workspace_path(ws));
-    write(&folder, "sid-1.jsonl", b"{\"a\":1}\n{\"partial\":");
-    let adapter = ClaudeAdapter::new(home);
+    write(
+        &folder,
+        "sid-1.jsonl",
+        b"{\"a\":\"SENTINEL-COMPLETE\"}\n{\"partial\":\"SENTINEL-PARTIAL\"",
+    );
+    let adapter = ClaudeAdapter::new(home.clone());
     let groups = adapter.discover(ws).unwrap();
     let exported = adapter.export(&groups[0]).unwrap();
     assert_eq!(exported.len(), 1);
     assert_eq!(exported[0].path, b"claude/sid-1.jsonl");
-    assert_eq!(exported[0].bytes, b"{\"a\":1}\n");
+    // Only complete lines are captured: the complete sentinel is in,
+    // the partial tail never becomes a confirmed record.
+    assert_eq!(exported[0].bytes, b"{\"a\":\"SENTINEL-COMPLETE\"}\n");
+    assert!(!exported[0].bytes.windows(9).any(|w| w == b"PARTIAL"));
+
+    // When the writer finishes that line, the next export has it whole.
+    write(
+        &folder,
+        "sid-1.jsonl",
+        b"{\"a\":\"SENTINEL-COMPLETE\"}\n{\"partial\":\"SENTINEL-PARTIAL\"}\n",
+    );
+    let groups = adapter.discover(ws).unwrap();
+    let exported = adapter.export(&groups[0]).unwrap();
+    assert_eq!(
+        exported[0].bytes,
+        b"{\"a\":\"SENTINEL-COMPLETE\"}\n{\"partial\":\"SENTINEL-PARTIAL\"}\n"
+    );
+
+    // A selected file that vanished exports nothing for it.
+    fs::remove_file(folder.join("sid-1.jsonl")).unwrap();
+    let groups = adapter.discover(ws).unwrap();
+    let exported: Vec<_> = groups
+        .iter()
+        .flat_map(|group| adapter.export(group).unwrap())
+        .collect();
+    assert!(exported.is_empty(), "{exported:?}");
+    let _ = home;
 }
 
 #[test]
@@ -238,6 +268,112 @@ fn import_prefix_grows() {
 }
 
 #[test]
+fn launch_plan_table() {
+    let dir = TempDir::new().unwrap();
+    let claude = ClaudeAdapter::new(dir.path().join("claude-home"));
+    let codex = CodexAdapter::new(dir.path().join("codex-home"));
+    let both: Vec<&dyn SessionAdapter> = vec![&claude, &codex];
+    let claude_only: Vec<&dyn SessionAdapter> = vec![&claude];
+    let manifest = |claude_format: &str, codex_format: &str| Manifest {
+        v: 1,
+        workspace_path: "/home/alice/ws".to_owned(),
+        agents: vec![
+            AgentManifest {
+                agent: "claude".to_owned(),
+                version: None,
+                format: claude_format.to_owned(),
+                sessions: vec![
+                    ManifestSession {
+                        id: "sid-old".to_owned(),
+                        files: vec!["sid-old.jsonl".to_owned()],
+                    },
+                    ManifestSession {
+                        id: "sid-new".to_owned(),
+                        files: vec!["sid-new.jsonl".to_owned()],
+                    },
+                ],
+                extra: Vec::new(),
+                last_session_id: Some("sid-new".to_owned()),
+            },
+            AgentManifest {
+                agent: "codex".to_owned(),
+                version: None,
+                format: codex_format.to_owned(),
+                sessions: vec![ManifestSession {
+                    id: "cx-1".to_owned(),
+                    files: vec!["rollout-cx-1.jsonl".to_owned()],
+                }],
+                extra: Vec::new(),
+                last_session_id: Some("cx-1".to_owned()),
+            },
+        ],
+    };
+
+    // Two launchable agents and no choice: nothing launches implicitly.
+    let plan = launch_plan(&manifest("known", "known"), None, &both).unwrap();
+    assert_eq!(plan.argv, None);
+    assert_eq!(plan.candidates, 2);
+
+    // Codex unknown format leaves Claude's last session as the one pair.
+    let plan = launch_plan(&manifest("known", "unknown"), None, &both).unwrap();
+    assert_eq!(
+        plan.argv,
+        Some(vec![
+            "claude".to_string(),
+            "--resume".to_string(),
+            "sid-new".to_string()
+        ])
+    );
+    assert_eq!(plan.candidates, 1);
+
+    // An explicit older choice launches exactly that conversation.
+    let choice = SessionChoice::new(AgentKind::Claude, "sid-old").unwrap();
+    let plan = launch_plan(&manifest("known", "known"), Some(&choice), &both).unwrap();
+    assert_eq!(
+        plan.argv,
+        Some(vec![
+            "claude".to_string(),
+            "--resume".to_string(),
+            "sid-old".to_string()
+        ])
+    );
+
+    // Missing, disabled, unknown-format, and duplicate choices refuse.
+    let missing = SessionChoice::new(AgentKind::Claude, "sid-gone").unwrap();
+    assert!(matches!(
+        launch_plan(&manifest("known", "known"), Some(&missing), &both),
+        Err(tidepack_agents::SelectError::NotInSnapshot { .. })
+    ));
+    let disabled = SessionChoice::new(AgentKind::Codex, "cx-1").unwrap();
+    assert!(matches!(
+        launch_plan(&manifest("known", "known"), Some(&disabled), &claude_only),
+        Err(tidepack_agents::SelectError::AgentDisabled { .. })
+    ));
+    assert!(matches!(
+        launch_plan(&manifest("unknown", "known"), Some(&choice), &both),
+        Err(tidepack_agents::SelectError::UnknownFormat { .. })
+    ));
+    let mut duplicated = manifest("known", "known");
+    duplicated.agents[0].sessions.push(ManifestSession {
+        id: "sid-old".to_owned(),
+        files: vec!["sid-old-again.jsonl".to_owned()],
+    });
+    assert!(matches!(
+        launch_plan(&duplicated, Some(&choice), &both),
+        Err(tidepack_agents::SelectError::Duplicate { .. })
+    ));
+
+    // The id alphabet is closed: dots, slashes, spaces and overlong
+    // ids are not choices at all.
+    assert!(SessionChoice::new(AgentKind::Claude, "").is_none());
+    assert!(SessionChoice::new(AgentKind::Claude, "a/b").is_none());
+    assert!(SessionChoice::new(AgentKind::Claude, "a b").is_none());
+    assert!(SessionChoice::new(AgentKind::Claude, "with.dot").is_none());
+    assert!(SessionChoice::new(AgentKind::Claude, &"x".repeat(129)).is_none());
+    assert!(SessionChoice::new(AgentKind::Claude, &"x".repeat(128)).is_some());
+}
+
+#[test]
 fn import_conflict_refuses() {
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("claude-home");
@@ -255,6 +391,76 @@ fn import_conflict_refuses() {
     );
     assert_eq!(fs::read(&placed).unwrap(), b"divergent local session\n");
     let _ = adapter;
+
+    // Preflight classifies the same destinations without writing:
+    // create, identical, strict-prefix growth, then conflict. A
+    // destination that diverges after a clean preflight is still
+    // refused by the import itself.
+    let dir2 = TempDir::new().unwrap();
+    let home2 = dir2.path().join("claude-home");
+    let adapter2 = ClaudeAdapter::new(home2.clone());
+    let captured = |bytes: &[u8]| {
+        vec![tidepack_agents::CapturedFile {
+            path: b"claude/sid-1.jsonl".to_vec(),
+            bytes: bytes.to_vec(),
+        }]
+    };
+    let verdicts = adapter2
+        .preflight(
+            &captured(&incoming),
+            b"/home/alice/ws",
+            Path::new("/home/bob/shop"),
+        )
+        .unwrap();
+    assert_eq!(verdicts, vec![(b"sid-1.jsonl".to_vec(), Verdict::Create)]);
+
+    let (placed2, _) = import_one(&home2, None, &incoming, false).unwrap();
+    let verdicts = adapter2
+        .preflight(
+            &captured(&incoming),
+            b"/home/alice/ws",
+            Path::new("/home/bob/shop"),
+        )
+        .unwrap();
+    assert_eq!(
+        verdicts,
+        vec![(b"sid-1.jsonl".to_vec(), Verdict::Identical)]
+    );
+
+    let line1 = claude_line("/home/alice/ws", "{}");
+    let line2 = claude_line("/home/alice/ws", "{}");
+    fs::write(&placed2, line1.replace("/home/alice/ws", "/home/bob/shop")).unwrap();
+    let grown = format!("{line1}{line2}").into_bytes();
+    let verdicts = adapter2
+        .preflight(
+            &captured(&grown),
+            b"/home/alice/ws",
+            Path::new("/home/bob/shop"),
+        )
+        .unwrap();
+    assert_eq!(
+        verdicts,
+        vec![(b"sid-1.jsonl".to_vec(), Verdict::PrefixGrowth)]
+    );
+
+    fs::write(&placed2, b"divergent local session\n").unwrap();
+    let verdicts = adapter2
+        .preflight(
+            &captured(&incoming),
+            b"/home/alice/ws",
+            Path::new("/home/bob/shop"),
+        )
+        .unwrap();
+    assert_eq!(verdicts, vec![(b"sid-1.jsonl".to_vec(), Verdict::Conflict)]);
+    // Late divergence after that classification: import rechecks and
+    // still refuses, leaving the new local bytes exactly as they are.
+    fs::write(&placed2, b"late divergent session\n").unwrap();
+    let error = import_one(&home2, None, &incoming, false).unwrap_err();
+    assert!(
+        matches!(error, tidepack_agents::AgentsError::Conflict { .. }),
+        "{error:?}"
+    );
+    assert_eq!(fs::read(&placed2).unwrap(), b"late divergent session\n");
 }
 
 #[test]

@@ -66,6 +66,19 @@ For each replacement, Tidepack reserves a unique sibling ending in `.tidepack-ba
 
 Writes go to a temporary name beside the target and rename into place; files are never edited in place, and the snapshot's copies are never modified. All conflicts are checked before anything is written.
 
+## Selecting a conversation
+
+A selection is an agent (`claude` or `codex`) plus an exact session id (`[A-Za-z0-9_-]{1,128}`; no prefixes, labels, file names, timestamps, or adapter order). It chooses which conversation `--launch` continues — it never filters what travels or what the receiver can read: the whole sessions tree, every enabled agent's history and project memory included, is captured and enrolled readers can decrypt all of it. Selection is metadata on the move, not a narrower export.
+
+- `handoff --agent A --session ID` passes the choice as the capture preference (it becomes that agent's `last_session_id` in the manifest) and re-validates it against the captured manifest before anything is scanned or pushed. A choice that is not in the captured manifest, belongs to a disabled adapter, or duplicates an id inside one agent is refused before publication.
+- `resume --agent A --session ID` validates the pair against the incoming snapshot's manifest before ownership is claimed. Only that pair is offered for launch.
+- With no choice, one launchable session (a known-format `last_session_id` on exactly one enabled adapter) may launch under `--launch`. Several launchable sessions across adapters make `--launch` ambiguous: resume refuses before claiming, naming the masked candidates, unless a choice is given. Several sessions inside one agent are not ambiguous; `last_session_id` remains that agent's preference.
+- A selected session whose recorded format is `unknown` cannot launch. Unknown-format files are still restored untouched, and files-only recovery stays available. An untested but known-shaped version launches only under an explicit choice, with the existing untested-version warning.
+- `--no-sessions` cannot combine with a selection or `--launch` (usage error). A snapshot with no sessions restores as files only; an explicit selection against it is refused.
+- Capture stores complete lines only: a half-written final line is left out and can never become the confirmed latest turn. A session file modified within the last ten seconds is reported as settling, never as proof the last message is on disk. `ready` reports `session.settling` and `session.partial_tail` for what it observed. `ready --list-sessions` (local only, 20 per page, `--cursor` continuation over a list sorted by `(agent, id)`) shows exact ids, last-write times, and usable/settling/unknown-format state — no titles, paths, prompts, or excerpts — for choosing locally.
+
+Destination conflicts are classified before claiming (create, identical, strict-prefix growth, conflict, unsupported), using the same rewrite rules as the import itself, and rechecked at each publication. A known conflict in normal mode refuses before any claim or write; `--force` keeps the existing backup-and-publish behavior.
+
 ## Unknown formats and versions
 
 Agent formats are internal to each agent and change between versions; fixtures in `crates/tidepack-agents/tests/fixtures/agents/` pin the recorded shapes (Claude Code 2.1.337 and Codex 0.174.0).
