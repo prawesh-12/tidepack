@@ -53,6 +53,30 @@ Examples:
 
 `resume --json` prints `{"workspace", "repository", "ref", "snapshot", "folder", "commands", "sessions_written", "warnings"}`, where `folder` is a path object, `commands` holds one shell line per agent with a known-format session (for example `claude --resume <id>`), and `sessions_written` lists the session-tree paths placed. With `--launch`, the process is replaced by the first command after printing, so no JSON follows it.
 
+`ready [REMOTE] [--ref REF] --json` ({schema_version: 1}):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `schema_version` | 1 | |
+| `state` | string | One of `local_only`, `changes_pending`, `remote_matches`, `diverged`, `unknown`, derived in the order described under [ready observations](../guides/two-machines.md#ready-what-is-saved-sent-and-still-only-here). |
+| `ref` | string | The ref checked; the checkout's own ref unless `--ref` names another (a side ref may be named for reading). |
+| `workspace.git` | string | `none`, `standalone`, `git_file`, `shared_common_dir` or `git_unsupported`, from the live root layout (see [restore](restore.md#independent-checkouts)). |
+| `workspace.changed_files` | integer or `null` | Paths differing from the local head snapshot. `null` when there is no head snapshot, or the head moved twice during the check. |
+| `local.snapshot` | 64-hex or `null` | The local head, or `null` when the ref has no snapshot. |
+| `local.created_at_ms` | integer or `null` | |
+| `session.files_newer_than_snapshot` | integer or `null` | Captured-candidate session files modified after the head snapshot. `null` when no agent is enabled, there is no head snapshot, or the head moved twice during the check. |
+| `remote` | object or `null` | `null` when no remote was named. A named remote is read with authentication checks only: nothing is created, uploaded, claimed or released. |
+| `remote.name` | string | The configured remote name, never its URL. |
+| `remote.state` | string | One of `absent`, `matches`, `behind`, `ahead`, `diverged`, `unknown`. |
+| `remote.snapshot`, `remote.version`, `remote.fence` | 64-hex / integer or `null` | Set when a remote head was read; otherwise `null`. |
+| `remote.owner` | string | One of `self`, `other`, `unowned`, `unknown`. |
+| `remote.reason` | string or `null` | `null` unless `remote.state` is `unknown`: one of `unreachable`, `auth_failed`, `busy`, `protocol_mismatch`, `repo_mismatch`, `remote_head_not_local` (the remote head is not in this store, so its ancestry cannot be checked without fetching). |
+| `observed_at_ms` | integer | This machine's clock when the remote was read (also set for a local-only check). |
+| `blockers` | array of `{"reason"}` | At most one entry per reason: `not_portable`, `no_snapshot`, `local_changes`, `session_newer`, `remote_behind`, `remote_ahead`, `remote_diverged`, `remote_unknown`. `remote_behind` covers both `behind` and `absent`: a saved snapshot the remote does not have yet. |
+| `next_action` | string | One of `snapshot`, `review_local_changes`, `handoff`, `inspect_remote`, `name_a_remote`, `fix_git_layout`, `none`. |
+
+No file names, URLs, owner machine names or session ids appear in this object. `ready` exits 0 for every completed observation, blockers included; a remote given as a URL instead of a configured name is a usage error (exit 2). Naming a remote may update this machine's anti-rollback record of that ref (never anything on the remote); naming none opens the store read-only and connects nowhere. A ref that rolled back, was tampered with, or vanished after being seen exits 4 with nothing on stdout, like every other command.
+
 `hooks install --json` prints `{"agent", "file", "scope", "installed": true, "changed"}`; `hooks uninstall --json` the same with `"installed": false`; `hooks status --json` prints `{"targets": [{"agent", "scope", "file", "state"}]}` with `state` one of `installed`, `not installed`, `file unreadable`. `snap --hook` never prints JSON and never prints on stdout at all: it writes one line to `$TIDEPACK_STATE_DIR/hook.log` and always exits 0 (see [automatic snapshots](../guides/agent-hooks.md)).
 
 `gc --json` prints `{"forgotten", "packs_deleted", "packs_repacked", "bytes_freed", "waiting": [{"pack", "marked_ms"}], "dry_run", "meta_db_before", "meta_db_after"}`. `gc --remote <name> --json` prints `{"remote", "candidates", "marked", "deleted", "kept": [{"pack", "reason"}], "bytes_freed", "repo_deleted"}` with counts; `gc --all-remotes --json` prints `{"remotes": […those objects…], "failures"}` and exits 1 when any remote could not be cleaned. `gc --remote <name> --delete-repo <id> --json` prints the same remote object plus `url` and `repository`. See [gc and retention](gc.md).

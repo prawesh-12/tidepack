@@ -7,8 +7,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use serde_json::json;
 use tidepack_core::RefName;
-use tidepack_store::OwnerChange;
 use tidepack_store::refs::DEFAULT_LEASE_MS;
+use tidepack_store::{OwnerChange, RepoCrypto};
 use tidepack_transport::url::check_remote_bin;
 use tidepack_transport::{
     ConnectOptions, PullOutcome, PushOptions, Remote, RemoteUrl, ServeError, ServeOptions,
@@ -149,13 +149,7 @@ pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
 
 pub(crate) fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
     let workspace = config::discover(&context.start_dir()?)?;
-    let (remote_name, section) = pick_remote(&workspace.config.remotes, args.remote.as_deref())?;
-    let url = RemoteUrl::parse(&section.url).map_err(|error| {
-        Hinted::error(
-            format!("remote {remote_name}: {error}"),
-            format!("fix its url in {CONFIG_FILE}, or remove and add it again"),
-        )
-    })?;
+    let (remote_name, _section) = pick_remote(&workspace.config.remotes, args.remote.as_deref())?;
     let opened = context.open()?;
     let ref_name = match &args.ref_name {
         Some(text) => RefName::parse(text).map_err(|error| {
@@ -166,15 +160,12 @@ pub(crate) fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
         })?,
         None => opened.checkout.ref_name.clone(),
     };
-    let options = ConnectOptions {
-        ssh_command: std::env::var("TIDEPACK_SSH_COMMAND")
-            .ok()
-            .filter(|value| !value.trim().is_empty()),
-        remote_bin: section.remote_bin.clone(),
-        local_bin: Some(std::env::current_exe().context("cannot find this tidepack binary")?),
-        crypto: Some(opened.engine.store().crypto().clone()),
-    };
-    let remote = connect(&url, &options)?;
+    let (url, remote) = remote_for(
+        context,
+        &workspace,
+        &remote_name,
+        opened.engine.store().crypto().clone(),
+    )?;
     Ok(Session {
         opened,
         url,
@@ -183,6 +174,37 @@ pub(crate) fn start(context: &Context, args: &SyncArgs) -> Result<Session> {
         ref_name,
         secrets_allow: workspace.config.secrets.allow.clone(),
     })
+}
+
+/// Connect to the named configured remote. Callers pass an explicit name;
+/// the only-remote fall-back lives in `pick_remote`, used by sync entry
+/// points, never by inspection commands.
+pub(crate) fn remote_for(
+    _context: &Context,
+    workspace: &config::Workspace,
+    name: &str,
+    crypto: Arc<RepoCrypto>,
+) -> Result<(RemoteUrl, Arc<dyn Remote>)> {
+    let section = workspace
+        .config
+        .remotes
+        .get(name)
+        .ok_or_else(|| no_such_remote(name))?;
+    let url = RemoteUrl::parse(&section.url).map_err(|error| {
+        Hinted::error(
+            format!("remote {name}: {error}"),
+            format!("fix its url in {CONFIG_FILE}, or remove and add it again"),
+        )
+    })?;
+    let options = ConnectOptions {
+        ssh_command: std::env::var("TIDEPACK_SSH_COMMAND")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+        remote_bin: section.remote_bin.clone(),
+        local_bin: Some(std::env::current_exe().context("cannot find this tidepack binary")?),
+        crypto: Some(crypto),
+    };
+    Ok((url.clone(), connect(&url, &options)?))
 }
 
 /// Scan what this push would send, against what the remote last had.

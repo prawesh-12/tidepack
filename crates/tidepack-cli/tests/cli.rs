@@ -724,6 +724,217 @@ fn fork_refuses_linked_snapshot() {
     assert!(!target.exists());
 }
 
+/// Local readiness: clean, dirty, excluded-only, session-only, no
+/// baseline, and linked-checkout rows. A remote is configured but never
+/// named, and a fake SSH command records any attempt to run it. Log and
+/// refs must be identical before and after: ready takes no snapshot.
+#[test]
+fn ready_local_table() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let signal = env.root().join("ssh-ran");
+    let fake_ssh = format!("touch {}; exit 1", signal.display());
+    let remote_url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &remote_url]);
+    let snapped = json(&env, &ws, &["snap", "-m", "first"]);
+    let snapshot_id = snapped["snapshot"].as_str().unwrap().to_owned();
+    let log_before = json(&env, &ws, &["log"]);
+    let refs_before = json(&env, &ws, &["refs"]);
+
+    let ready = |dir: &Path| -> Value {
+        let output = env
+            .cmd()
+            .current_dir(dir)
+            .env("TIDEPACK_SSH_COMMAND", &fake_ssh)
+            .args(["ready", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ready failed: {}",
+            text(&output.stderr)
+        );
+        serde_json::from_str(&text(&output.stdout)).unwrap()
+    };
+    let reasons = |value: &Value| -> Vec<String> {
+        value["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|blocker| blocker["reason"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Clean: nothing changed, no remote requested.
+    let clean = ready(&ws);
+    assert_eq!(clean["schema_version"], 1);
+    assert_eq!(clean["state"], "local_only");
+    assert_eq!(clean["ref"], "main");
+    assert_eq!(clean["workspace"]["git"], "none");
+    assert_eq!(clean["workspace"]["changed_files"], 0);
+    assert_eq!(clean["local"]["snapshot"], snapshot_id);
+    assert_eq!(clean["session"]["files_newer_than_snapshot"], 0);
+    assert_eq!(clean["remote"], Value::Null);
+    assert!(clean["observed_at_ms"].is_number());
+    assert_eq!(reasons(&clean), Vec::<String>::new());
+    assert_eq!(clean["next_action"], "name_a_remote");
+    assert!(!signal.exists(), "ready without a remote ran ssh");
+
+    // An excluded file does not count as a change.
+    fs::write(ws.join(".env"), b"TOKEN=not-a-change\n").unwrap();
+    let excluded = ready(&ws);
+    assert_eq!(excluded["workspace"]["changed_files"], 0);
+    assert_eq!(excluded["state"], "local_only");
+    fs::remove_file(ws.join(".env")).unwrap();
+
+    // Dirty: one modified and one added file.
+    fs::write(ws.join("src/main.rs"), b"fn main() { changed(); }\n").unwrap();
+    fs::write(ws.join("new.txt"), b"new\n").unwrap();
+    let dirty = ready(&ws);
+    assert_eq!(dirty["workspace"]["changed_files"], 2);
+    assert_eq!(dirty["state"], "changes_pending");
+    assert_eq!(reasons(&dirty), vec!["local_changes".to_string()]);
+    assert_eq!(dirty["next_action"], "review_local_changes");
+    fs::write(ws.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    fs::remove_file(ws.join("new.txt")).unwrap();
+
+    // Session-only: workspace files clean, a session file newer.
+    let encoded: String = ws
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                (*byte) as char
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let folder = env
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encoded);
+    fs::create_dir_all(&folder).unwrap();
+    let session_file = folder.join("sid-ready.jsonl");
+    fs::write(
+        &session_file,
+        format!(
+            "{{\"sessionId\":\"sid-ready\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"x\"}}}}\n",
+            ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::File::open(&session_file)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(future))
+        .unwrap();
+    let session_only = ready(&ws);
+    assert_eq!(session_only["workspace"]["changed_files"], 0);
+    assert_eq!(session_only["session"]["files_newer_than_snapshot"], 1);
+    assert_eq!(session_only["state"], "changes_pending");
+    assert_eq!(reasons(&session_only), vec!["session_newer".to_string()]);
+    fs::remove_file(&session_file).unwrap();
+
+    // No baseline snapshot yet.
+    let fresh = env.workspace("fresh");
+    fs::write(fresh.join("a.txt"), b"a\n").unwrap();
+    ok(&env, &fresh, &["init"]);
+    let no_baseline = ready(&fresh);
+    assert_eq!(no_baseline["local"]["snapshot"], Value::Null);
+    assert_eq!(no_baseline["workspace"]["changed_files"], Value::Null);
+    assert_eq!(
+        no_baseline["session"]["files_newer_than_snapshot"],
+        Value::Null
+    );
+    assert_eq!(no_baseline["state"], "local_only");
+    assert_eq!(reasons(&no_baseline), vec!["no_snapshot".to_string()]);
+    assert_eq!(no_baseline["next_action"], "snapshot");
+
+    // Linked checkout layout.
+    let linked = env.workspace("linked");
+    fs::write(linked.join("a.txt"), b"a\n").unwrap();
+    ok(&env, &linked, &["init"]);
+    fs::write(
+        linked.join(".git"),
+        b"gitdir: /elsewhere/.git/worktrees/linked\n",
+    )
+    .unwrap();
+    ok(&env, &linked, &["snap", "-m", "linked"]);
+    let linked_ready = ready(&linked);
+    assert_eq!(linked_ready["workspace"]["git"], "git_file");
+    assert!(
+        reasons(&linked_ready)
+            .iter()
+            .any(|reason| reason == "not_portable")
+    );
+    assert_eq!(linked_ready["next_action"], "fix_git_layout");
+
+    // A URL in place of a remote name is a usage error.
+    let output = run(&env, &ws, &["ready", "ssh://devbox"]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("remote add"));
+
+    // Nothing above connected, snapshotted, or moved a ref.
+    assert!(!signal.exists(), "ready without a remote ran ssh");
+    assert_eq!(json(&env, &ws, &["log"]), log_before);
+    assert_eq!(json(&env, &ws, &["refs"]), refs_before);
+}
+
+/// The `--json` shape is an external contract (golden below, with ids
+/// and times normalised). An edit after a matching push is disclosed as
+/// a local change, not hidden by the match, and a secret-shaped file
+/// name appears nowhere in either view.
+#[test]
+fn ready_json_contract() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let remote_url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &remote_url]);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    let pushed = json(&env, &ws, &["push"]);
+    assert_eq!(pushed["up_to_date"], false);
+
+    let matched = json(&env, &ws, &["ready", "store"]);
+    assert_eq!(matched["remote"]["state"], "matches");
+    assert_eq!(matched["state"], "remote_matches");
+
+    // One ordinary edit and one secret-shaped file name, built at run
+    // time from pieces like every fake secret in this suite.
+    let token_name = format!("{}-{}.txt", "ghp", "x".repeat(36));
+    fs::write(ws.join("src/main.rs"), b"fn main() { edited(); }\n").unwrap();
+    fs::write(ws.join(&token_name), b"contents\n").unwrap();
+
+    let ready = json(&env, &ws, &["ready", "store"]);
+    assert_eq!(ready["remote"]["state"], "matches");
+    assert_eq!(ready["state"], "changes_pending");
+    assert_eq!(ready["workspace"]["changed_files"], 2);
+    assert_eq!(ready["next_action"], "review_local_changes");
+    let rendered = serde_json::to_string(&ready).unwrap();
+    assert!(
+        !rendered.contains(&token_name) && !rendered.contains("ghp-"),
+        "secret-shaped name leaked into JSON: {rendered}"
+    );
+
+    let human = ok(&env, &ws, &["ready", "store"]);
+    assert!(human.contains("matches"), "{human}");
+    assert!(
+        !human.contains("ghp-"),
+        "secret-shaped name leaked into human output: {human}"
+    );
+
+    // Golden shape with volatile values normalised.
+    let mut normalized = ready.clone();
+    normalized["local"]["snapshot"] = serde_json::json!("<snapshot>");
+    normalized["local"]["created_at_ms"] = serde_json::json!(0);
+    normalized["observed_at_ms"] = serde_json::json!(0);
+    normalized["remote"]["snapshot"] = serde_json::json!("<snapshot>");
+    let pretty = serde_json::to_string_pretty(&normalized).unwrap();
+    insta::assert_snapshot!(pretty);
+}
+
 #[test]
 fn doctor_json_has_every_check() {
     let env = TestEnv::new();

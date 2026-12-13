@@ -71,6 +71,33 @@ main@laptop-1   91c04d7e22aa  version 2  fence 0  no owner
 
 Every record is opened and checked first: a remote that rolled a ref back, or changed one, is refused (exit code 4). Without a remote, `tidepack refs` lists this store's own refs and what it last learned about their owners.
 
+## Ready: what is saved, sent and still only here
+
+`tidepack ready [REMOTE]` answers "what is still only on this laptop?" from observed facts, in bounded human or `--json` output (the full field table is in [CLI exit codes and JSON](../formats/cli-exit-codes.md)). It changes nothing on any remote: without a remote it opens the store read-only and connects nowhere, however many remotes are configured; with one it makes authenticated reads only — no snapshot, push, pull, claim, or remote creation. Naming a remote may update this machine's anti-rollback record of the ref it read, and the human output says so when that happens.
+
+```text
+workspace  shop-api  (ref main, git: standalone)
+saved      snapshot 3fa9e1c0b2d4, 2 files changed since
+sessions   1 session file newer than that snapshot
+remote     not checked (name one: tidepack ready devbox)
+next       take a snapshot or hand off; nothing has left this machine yet
+```
+
+With a remote checked and edits still unsaved:
+
+```text
+remote     devbox: matches 3fa9e1c0b2d4 (fence 6, owned by this machine), checked 21:14:05
+next       review the 2 local changes; the remote has the snapshot, not these edits
+```
+
+The remote line also reads `no copy yet`, `behind (has a1b2c3d4e5f6, an older snapshot)`, `ahead (has 9f8e7d6c5b4a; inspect before handing off)`, `diverged (both have snapshots the other lacks)`, or `unknown (unreachable: <reason>)` — for example when the receiver cannot be reached at all:
+
+```text
+remote     devbox: unknown (unreachable: connection timed out), checked 21:14:05
+```
+
+`--json` carries `observed_at_ms`, the local clock when the remote was read, beside each fact, so a later check is never confused with an earlier one. The summary `state` is derived in this order: an integrity failure (a ref that rolled back, was tampered with, or vanished after being seen) exits 4 with nothing on stdout; there is no local snapshot, so `local_only`; unsaved file or session changes, or a saved snapshot the remote does not have yet (`behind` or `absent`), so `changes_pending` even when the refs agree; proven divergence, so `diverged`; and only an observed match with no known changes and no unknown required facts is `remote_matches`. A remote that is ahead, or could not be checked, leaves the summary `unknown` with the matching blocker. Naming no remote reports `local_only` in the sense that only local evidence was checked — it never claims there is no remote copy. A completed check exits 0 even when blockers remain; each blocker also appears in `next_action` (`fix_git_layout`, `snapshot`, `review_local_changes`, `inspect_remote`, `name_a_remote`, `handoff`, or `none`).
+
 ## When the devbox is the remote
 
 `ssh://devbox` stores snapshots in the devbox's own store. When the laptop takes `main` there, the devbox's next local snapshot sees it at once and goes to `main@devbox-1`, so a hook firing on the devbox after you moved back to the laptop never moves the laptop's ref.

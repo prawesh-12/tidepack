@@ -273,8 +273,25 @@ fn workspace_display_name(opened: &crate::context::Opened) -> String {
 /// Warn when a captured session file changed moments ago: the agent may
 /// still be writing it, and the snapshot holds only complete lines.
 fn warn_recent_session_writes(context: &Context, opened: &crate::context::Opened) {
-    let all = adapters(&context.paths);
-    for adapter in &all {
+    let since = std::time::SystemTime::now() - Duration::from_secs(10);
+    if session_files_newer_than(context, opened, since) > 0 {
+        context.out.warn(
+            "an agent session file changed in the last 10 seconds; the \
+             agent may still be running, and the handoff snapshot \
+             holds only complete lines so far",
+        );
+    }
+}
+
+/// Captured-candidate session files of enabled agents modified after
+/// `since`. Listing only: discovery never writes to the store.
+pub(crate) fn session_files_newer_than(
+    context: &Context,
+    opened: &crate::context::Opened,
+    since: std::time::SystemTime,
+) -> usize {
+    let mut newer = 0;
+    for adapter in adapters(&context.paths) {
         let enabled = match adapter.agent() {
             AgentKind::Claude => opened.config.agents.claude,
             AgentKind::Codex => opened.config.agents.codex,
@@ -291,20 +308,13 @@ fn warn_recent_session_writes(context: &Context, opened: &crate::context::Opened
                 let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
                     continue;
                 };
-                if std::time::SystemTime::now()
-                    .duration_since(modified)
-                    .is_ok_and(|age| age < Duration::from_secs(10))
-                {
-                    context.out.warn(
-                        "an agent session file changed in the last 10 seconds; the \
-                         agent may still be running, and the handoff snapshot \
-                         holds only complete lines so far",
-                    );
-                    return;
+                if modified > since {
+                    newer += 1;
                 }
             }
         }
     }
+    newer
 }
 
 // ---------------------------------------------------------------------

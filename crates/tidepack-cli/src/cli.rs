@@ -97,6 +97,28 @@ pub enum Command {
     Rekey(RekeyArgs),
     /// Print shell code defining the `tp` alias when `tp` is still free
     ShellInit(ShellInitArgs),
+    /// Show what is saved, sent and still only here (changes nothing)
+    Ready(ReadyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ReadyArgs {
+    /// The configured remote to check (none: local facts only)
+    #[arg(value_parser = ready_remote_arg)]
+    pub remote: Option<String>,
+    /// The ref to check (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+}
+
+fn ready_remote_arg(text: &str) -> Result<String, String> {
+    if text.contains("://") {
+        return Err(
+            "a remote URL is not a remote name; add it with `tidepack remote add` first"
+                .to_string(),
+        );
+    }
+    Ok(text.to_string())
 }
 
 #[derive(Debug, Args)]

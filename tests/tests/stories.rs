@@ -620,6 +620,231 @@ fn resume_creates_local_store_from_remote() {
     assert!(status.contains("?? note.txt"), "{status}");
 }
 
+/// Move a local ref to an older snapshot directly in the store. Used to
+/// stand at an ancestor (or a diverged sibling) whose objects this store
+/// already knows — a combination the pull/move-ref flows do not leave
+/// behind, but the readiness classification must still answer for.
+fn rewind_local_ref(env: &TestEnv, repo: &str, ref_text: &str, target: tidepack_core::ObjectId) {
+    use tidepack_core::RefName;
+    use tidepack_store::{CommitOutcome, CommitRequest, RefUpdate, RepoId, Store};
+
+    let repo_id: RepoId = repo.parse().unwrap();
+    let identity = tidepack_store::load_or_create_identity(env.paths().config_dir()).unwrap();
+    let store = Store::open(&env.paths(), repo_id, &[Box::new(identity)]).unwrap();
+    let name = RefName::parse(ref_text).unwrap();
+    let state = store.db().read_ref(&name, store.crypto()).unwrap().unwrap();
+    let outcome = store
+        .begin_write()
+        .unwrap()
+        .commit(CommitRequest {
+            ref_update: Some(RefUpdate {
+                name,
+                expect_version: Some(state.version),
+                new_snapshot: target,
+                ownership: None,
+            }),
+            ..CommitRequest::default()
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
+}
+
+fn ready_files(root: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Remote readiness rows: absent, matches, behind, a remote head this
+/// store does not know, diverged, ahead, unreachable, and a vanished
+/// remote that was seen before. Ready creates nothing on the remote and
+/// releases nothing; a vanished-but-seen remote is an integrity error.
+#[test]
+fn ready_remote_table() {
+    let laptop = TestEnv::new();
+    let desk = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    set_machine_name(&desk, "desk");
+    let ws = laptop.workspace("shop-api");
+    write_file(&ws, "a.txt", b"one\n");
+    let started = json(&laptop, &ws, &["init"]);
+    let repo_id = started["repository"].as_str().unwrap().to_owned();
+    let desk_key = ok(&desk, desk.root(), &["key", "show"]);
+    ok(&laptop, &ws, &["key", "add", desk_key.trim()]);
+    let url = format!("file://{}", laptop.root().join("remote").display());
+    ok(&laptop, &ws, &["remote", "add", "store", &url]);
+    let snap_a = json(&laptop, &ws, &["snap", "-m", "a"]);
+    let a_id: tidepack_core::ObjectId = snap_a["snapshot"].as_str().unwrap().parse().unwrap();
+
+    let ready = |dir: &Path| -> Value { json(&laptop, dir, &["ready", "store"]) };
+    let remote_repo_dir = laptop.root().join("remote").join(&repo_id);
+
+    // Absent: nothing pushed yet, and ready must not create the remote.
+    let absent = ready(&ws);
+    assert_eq!(absent["remote"]["state"], "absent");
+    assert_eq!(absent["remote"]["snapshot"], Value::Null);
+    assert_eq!(absent["remote"]["reason"], Value::Null);
+    assert_eq!(absent["state"], "changes_pending");
+    assert_eq!(absent["next_action"], "handoff");
+    assert!(
+        !remote_repo_dir.exists(),
+        "ready created the remote repository"
+    );
+
+    // Matches after the first push; ready leaves the remote untouched.
+    let pushed = json(&laptop, &ws, &["push"]);
+    assert_eq!(pushed["up_to_date"], false);
+    let ref_before = main_ref(&laptop, &ws);
+    let files_before = ready_files(&remote_repo_dir);
+    let matched = ready(&ws);
+    assert_eq!(matched["remote"]["state"], "matches");
+    assert_eq!(matched["remote"]["snapshot"], snap_a["snapshot"]);
+    assert_eq!(matched["remote"]["version"], ref_before["version"]);
+    assert_eq!(matched["remote"]["fence"], ref_before["fence"]);
+    assert_eq!(matched["remote"]["owner"], "unowned");
+    assert_eq!(matched["state"], "remote_matches");
+    assert_eq!(matched["next_action"], "none");
+    let human = ok(&laptop, &ws, &["ready", "store"]);
+    assert!(human.contains("matches"), "{human}");
+    assert!(
+        !human.contains("updated this machine's record"),
+        "push already recorded this ref: {human}"
+    );
+    assert_eq!(main_ref(&laptop, &ws), ref_before);
+    assert_eq!(ready_files(&remote_repo_dir), files_before);
+
+    // Behind: a newer local snapshot the remote lacks.
+    write_file(&ws, "a.txt", b"two\n");
+    let snap_b = json(&laptop, &ws, &["snap", "-m", "b"]);
+    let b_id: tidepack_core::ObjectId = snap_b["snapshot"].as_str().unwrap().parse().unwrap();
+    let behind = ready(&ws);
+    assert_eq!(behind["remote"]["state"], "behind");
+    assert_eq!(behind["remote"]["snapshot"], snap_a["snapshot"]);
+    assert_eq!(behind["local"]["snapshot"], snap_b["snapshot"]);
+    assert_eq!(behind["state"], "changes_pending");
+    assert_eq!(behind["next_action"], "handoff");
+    assert!(
+        behind["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["reason"] == "remote_behind")
+    );
+
+    // Unknown head: the desk resumes at A, edits, snaps and pushes. This
+    // store does not know that snapshot, so ancestry stays unknown. The
+    // human run is first: it records the observation and says so.
+    let desk_ws = desk.workspace("shop-api-desk");
+    ok(
+        &desk,
+        desk.root(),
+        &[
+            "resume",
+            &repo_id,
+            "--from",
+            &url,
+            "--to",
+            &desk_ws.to_string_lossy(),
+        ],
+    );
+    write_file(&desk_ws, "a.txt", b"three\n");
+    let snap_c = json(&desk, &desk_ws, &["snap", "-m", "c"]);
+    let c_id: tidepack_core::ObjectId = snap_c["snapshot"].as_str().unwrap().parse().unwrap();
+    json(&desk, &desk_ws, &["push"]);
+    let human = ok(&laptop, &ws, &["ready", "store"]);
+    assert!(
+        human.contains("unknown (remote head not in this store)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("(updated this machine's record of the remote ref)"),
+        "{human}"
+    );
+    let unknown_head = ready(&ws);
+    assert_eq!(unknown_head["remote"]["state"], "unknown");
+    assert_eq!(unknown_head["remote"]["reason"], "remote_head_not_local");
+    assert_eq!(unknown_head["state"], "unknown");
+    assert_eq!(unknown_head["next_action"], "inspect_remote");
+
+    // Diverged and ahead: pull so both histories are known here, then
+    // stand this ref at the sibling (B) and at the ancestor (A). The
+    // folder is rewritten to match each rewound head, since the pull
+    // left its stat cache describing the pulled snapshot.
+    ok(&laptop, &ws, &["pull", "store"]);
+    rewind_local_ref(&laptop, &repo_id, "main", b_id);
+    write_file(&ws, "a.txt", b"two\n");
+    let diverged = ready(&ws);
+    assert_eq!(diverged["remote"]["state"], "diverged");
+    assert_eq!(diverged["state"], "diverged");
+    assert_eq!(diverged["next_action"], "inspect_remote");
+
+    rewind_local_ref(&laptop, &repo_id, "main", a_id);
+    write_file(&ws, "a.txt", b"one\n");
+    let ahead = ready(&ws);
+    assert_eq!(ahead["remote"]["state"], "ahead");
+    assert_eq!(ahead["next_action"], "inspect_remote");
+    let human = ok(&laptop, &ws, &["ready", "store"]);
+    assert!(human.contains("ahead (has "), "{human}");
+
+    // Stand back at the remote head: refs agree again.
+    rewind_local_ref(&laptop, &repo_id, "main", c_id);
+    write_file(&ws, "a.txt", b"three\n");
+    let matched_again = ready(&ws);
+    assert_eq!(matched_again["remote"]["state"], "matches");
+
+    // Unreachable: an ssh remote whose port refuses the connection is a
+    // completed observation (exit 0), never a claim of readiness.
+    ok(&laptop, &ws, &["remote", "add", "bad", "ssh://127.0.0.1:1"]);
+    let unreachable = json(&laptop, &ws, &["ready", "bad"]);
+    assert_eq!(unreachable["remote"]["state"], "unknown");
+    assert_eq!(unreachable["remote"]["reason"], "unreachable");
+    // Adding the remote edited .tidepack.toml, so the workspace itself
+    // has a pending change; the unknown remote stays a blocker.
+    assert_eq!(unreachable["state"], "changes_pending");
+    assert!(
+        unreachable["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["reason"] == "remote_unknown")
+    );
+
+    // Integrity: the remote repository vanishes after being seen. Ready
+    // exits 4 and prints nothing on stdout.
+    fs::remove_dir_all(&remote_repo_dir).unwrap();
+    let output = run(&laptop, &ws, &["ready", "store"]);
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "integrity failure printed on stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
 #[test]
 fn resume_finds_store_by_name() {
     let laptop = TestEnv::new();
