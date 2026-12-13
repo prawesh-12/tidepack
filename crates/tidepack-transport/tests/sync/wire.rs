@@ -17,7 +17,7 @@ use tidepack_transport::proto::{
     ErrorCode, OkReply, Reply, Request, bitmap_flags, decode_blobs, decode_footers, encode_blobs,
     encode_ids,
 };
-use tidepack_transport::url::{ConnectOptions, RemoteUrl, shell_quote, ssh_argv};
+use tidepack_transport::url::{ConnectOptions, RemoteUrl, key_show_argv, shell_quote, ssh_argv};
 use tidepack_transport::{PushOptions, Remote, ServeOptions, SyncError, push, serve};
 
 use crate::support::{World, main_ref, snap, target, write};
@@ -552,6 +552,71 @@ fn ssh_command_table() {
         lines.push(format!("remote_bin {remote_bin:?}\n  {error}"));
     }
     insta::assert_snapshot!(lines.join("\n"));
+}
+
+/// The recipient lookup argv: fixed command, shared SSH options, and
+/// rejection of custom roots, non-SSH URLs, and shell-shaped binaries.
+#[test]
+fn key_show_argv_table() {
+    type Row<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a str>);
+    let rows: Vec<Row> = vec![
+        (
+            "ssh://devbox",
+            None,
+            None,
+            vec![
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "devbox",
+                "--",
+                "tidepack key show --json",
+            ],
+        ),
+        (
+            "ssh://me@devbox:2222",
+            Some("/opt/tidepack/bin/tidepack"),
+            Some("ssh -i ~/.ssh/compute_key"),
+            vec![
+                "sh",
+                "-c",
+                "ssh -i ~/.ssh/compute_key \"$@\"",
+                "sh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-p",
+                "2222",
+                "me@devbox",
+                "--",
+                "/opt/tidepack/bin/tidepack key show --json",
+            ],
+        ),
+    ];
+    for (url, remote_bin, ssh_command, expected) in rows {
+        let parsed = RemoteUrl::parse(url).unwrap();
+        let argv: Vec<String> = key_show_argv(&parsed, remote_bin, ssh_command)
+            .unwrap()
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+        assert_eq!(argv, expected, "{url}");
+    }
+    for (url, remote_bin) in [
+        ("ssh://devbox/srv/store", None),
+        ("file:///srv/store", None),
+        ("ssh://devbox", Some("-x")),
+        ("ssh://devbox", Some("tidepack; rm -rf ~")),
+    ] {
+        let parsed = RemoteUrl::parse(url).unwrap();
+        assert!(
+            key_show_argv(&parsed, remote_bin, None).is_err(),
+            "{url} {remote_bin:?}"
+        );
+    }
 }
 
 /// What `ssh` hands the remote shell, run through a real shell: each path

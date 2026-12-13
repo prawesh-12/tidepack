@@ -35,7 +35,7 @@ pub use push::{PushOptions, PushReport, push};
 pub use remote::{PROTOCOL, PackPage, Remote, RemoteInfo};
 pub use s3::S3Remote;
 pub use serve::{ServeError, ServeOptions, serve};
-pub use url::{ConnectOptions, RemoteUrl, connect};
+pub use url::{ConnectOptions, RemoteUrl, connect, key_show_argv};
 pub use walk::is_ancestor;
 
 /// Which ref to sync with which remote, and who is asking.

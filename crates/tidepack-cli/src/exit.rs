@@ -9,6 +9,7 @@ use tidepack_transport::SyncError;
 use tidepack_transport::proto::ErrorCode;
 
 pub const ERROR: u8 = 1;
+pub const USAGE: u8 = 2;
 pub const CONFLICT: u8 = 3;
 pub const CORRUPT: u8 = 4;
 pub const SECRET_BLOCKED: u8 = 5;
@@ -25,6 +26,10 @@ pub struct Hinted {
 impl Hinted {
     pub fn error(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
         Self::with_code(ERROR, message, hint)
+    }
+
+    pub fn usage(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+        Self::with_code(USAGE, message, hint)
     }
 
     pub fn conflict(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
@@ -290,8 +295,8 @@ mod tests {
         // The numbers are the contract (docs/formats/cli-exit-codes.md);
         // pin them so renumbering a constant cannot slip through.
         assert_eq!(
-            (ERROR, CONFLICT, CORRUPT, SECRET_BLOCKED, BUSY),
-            (1, 3, 4, 5, 6)
+            (ERROR, USAGE, CONFLICT, CORRUPT, SECRET_BLOCKED, BUSY),
+            (1, 2, 3, 4, 5, 6)
         );
         let rows: Vec<(&str, anyhow::Error, u8)> = vec![
             ("plain error", anyhow::anyhow!("something failed"), ERROR),
@@ -299,6 +304,11 @@ mod tests {
                 "hinted error",
                 Hinted::error("no workspace", "run init"),
                 ERROR,
+            ),
+            (
+                "usage",
+                Hinted::usage("no terminal to confirm", "rerun in a terminal"),
+                USAGE,
             ),
             (
                 "conflict",

@@ -99,6 +99,33 @@ pub enum Command {
     ShellInit(ShellInitArgs),
     /// Show what is saved, sent and still only here (changes nothing)
     Ready(ReadyArgs),
+    /// Enroll an SSH host's public key as a reader of this workspace
+    Pair(PairArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PairArgs {
+    /// The remote name to create or verify
+    pub name: String,
+    /// The compute host: [user@]host[:port], not a URL
+    #[arg(long = "ssh", value_name = "HOST", value_parser = pair_ssh_arg)]
+    pub ssh: String,
+    /// The tidepack binary on the host (default: tidepack on its PATH)
+    #[arg(long = "remote-bin", value_name = "PATH")]
+    pub remote_bin: Option<String>,
+    /// Enroll only if the host offers exactly this public recipient
+    #[arg(long = "expect-recipient", value_name = "RECIPIENT")]
+    pub expect_recipient: Option<String>,
+    /// Show the full recipient at the prompt instead of a short form
+    #[arg(long = "show-full-recipient")]
+    pub show_full_recipient: bool,
+}
+
+fn pair_ssh_arg(text: &str) -> Result<String, String> {
+    if text.contains("://") {
+        return Err("a remote URL is not an ssh host; give [user@]host[:port]".to_string());
+    }
+    Ok(text.to_string())
 }
 
 #[derive(Debug, Args)]

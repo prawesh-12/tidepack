@@ -34,3 +34,5 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0020](0020-s3-tombstone-delete.md) | S3 garbage collection tombstones before it deletes | Superseded by 0021 |
 | [0021](0021-coordinated-remote-cleanup.md) | Coordinate remote cleanup with publication | Accepted |
 | [0022](0022-version-object-ids-by-kind.md) | Include object kind in new repository IDs | Accepted |
+| [0023](0023-local-workflow-state-is-plain-json.md) | Local workflow state is plain private JSON, not sealed records | Accepted |
+| [0024](0024-pairing-trust-is-the-verified-ssh-connection.md) | Pairing trust is the verified SSH connection | Accepted |

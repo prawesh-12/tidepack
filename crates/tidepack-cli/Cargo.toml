@@ -47,6 +47,7 @@ tempfile = { workspace = true }
 
 [features]
 failpoints = ["tidepack-store/failpoints", "tidepack-restore/failpoints"]
+confirm-env = []
 
 [lints]
 workspace = true

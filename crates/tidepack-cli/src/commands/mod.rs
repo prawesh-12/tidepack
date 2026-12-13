@@ -8,6 +8,7 @@ mod handoff;
 mod hooks;
 mod init;
 pub mod key;
+mod pair;
 mod ready;
 mod shell_init;
 mod snapshots;
@@ -57,6 +58,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Rekey(args) => gc::rekey_command(&context, args),
         Command::ShellInit(args) => shell_init::run(&context, args),
         Command::Ready(args) => ready::run(&context, args),
+        Command::Pair(args) => pair::run(&context, args),
     }
 }
 

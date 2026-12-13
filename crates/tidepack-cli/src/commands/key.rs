@@ -120,7 +120,7 @@ fn read_passphrase() -> Result<SecretString> {
     Ok(SecretString::from(passphrase))
 }
 
-fn key_id(path: &Path) -> String {
+pub(crate) fn key_id(path: &Path) -> String {
     path.file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default()

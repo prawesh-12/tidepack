@@ -79,7 +79,7 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
     Ok(())
 }
 
-fn check_remote_name(name: &str) -> Result<()> {
+pub(crate) fn check_remote_name(name: &str) -> Result<()> {
     let valid = (1..=32).contains(&name.len())
         && name
             .bytes()

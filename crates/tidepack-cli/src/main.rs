@@ -5,9 +5,11 @@
 mod cli;
 mod commands;
 mod config;
+mod confirm;
 mod context;
 mod exit;
 mod output;
+mod state;
 
 use std::process::ExitCode;
 

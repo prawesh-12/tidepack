@@ -407,6 +407,513 @@ fn encode_for_test(path: &Path) -> String {
         .collect()
 }
 
+/// Pairing lookup failures: a missing remote binary, noise before the
+/// JSON, a refused login, an unsupported recipient, and a key forced to
+/// `serve` all leave the reader list, the remotes, and the pairing
+/// records exactly as they were.
+#[test]
+#[expect(
+    deprecated,
+    reason = "the unsupported-recipient row needs a classic recipient to prove it is refused"
+)]
+fn pair_compute_host() {
+    #[derive(Clone, Copy, Debug)]
+    enum Row {
+        MissingTool,
+        NoisyStdout,
+        RefusedLogin,
+        UnsupportedRecipient,
+        ForcedServe,
+    }
+    for row in [
+        Row::MissingTool,
+        Row::NoisyStdout,
+        Row::RefusedLogin,
+        Row::UnsupportedRecipient,
+        Row::ForcedServe,
+    ] {
+        let laptop = TestEnv::new();
+        let devbox = TestEnv::new();
+        set_machine_name(&laptop, "laptop");
+        set_machine_name(&devbox, "devbox");
+        let ws = laptop.workspace("shop-api");
+        write(&ws, "a.txt", b"one\n");
+        let started = json(&laptop, &ws, &["init"], None);
+        let repo_id = started["repository"].as_str().unwrap().to_owned();
+        let recipient = ok(&devbox, devbox.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        let keys_before = json(&laptop, &ws, &["key", "list"], None)["keys"]
+            .as_array()
+            .unwrap()
+            .len();
+
+        let script = match row {
+            Row::RefusedLogin => {
+                let path = laptop.root().join("refuse-ssh");
+                fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+                fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+                path
+            }
+            Row::MissingTool => {
+                // The remote command runs with an empty PATH: no tidepack.
+                let base = fake_ssh(&devbox, "ssh-missing-tool", None);
+                let text = fs::read_to_string(&base).unwrap();
+                let empty = devbox.root().join("empty-path");
+                fs::create_dir_all(&empty).unwrap();
+                let text = text.replace(
+                    "exec sh -c",
+                    &format!("export PATH={}\nexec /bin/sh -c", quote(&empty)),
+                );
+                fs::write(&base, text).unwrap();
+                base
+            }
+            Row::NoisyStdout => {
+                let base = fake_ssh(&devbox, "ssh-noisy", None);
+                let link = devbox.root().join("bin").join("tidepack");
+                let _ = fs::remove_file(&link);
+                fs::write(
+                    &link,
+                    format!(
+                        "#!/bin/sh\necho junk-out-of-band\nexec {} \"$@\"\n",
+                        quote(&tidepack_binary())
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&link, PermissionsExt::from_mode(0o755)).unwrap();
+                base
+            }
+            Row::UnsupportedRecipient => {
+                let base = fake_ssh(&devbox, "ssh-classic", None);
+                let link = devbox.root().join("bin").join("tidepack");
+                let _ = fs::remove_file(&link);
+                let classic = age::x25519::Identity::generate().to_public().to_string();
+                fs::write(
+                    &link,
+                    format!("#!/bin/sh\nprintf '%s\\n' '{{\"recipient\":\"{classic}\"}}'\n"),
+                )
+                .unwrap();
+                fs::set_permissions(&link, PermissionsExt::from_mode(0o755)).unwrap();
+                base
+            }
+            Row::ForcedServe => {
+                // The far side ignores the requested command and speaks
+                // the storage protocol instead, as a forced-command key
+                // would: no recipient ever comes back.
+                let base = fake_ssh(&devbox, "ssh-forced", None);
+                let text = fs::read_to_string(&base).unwrap();
+                let text = text.replace(
+                    "exec sh -c \"$1\"",
+                    &format!(
+                        "exec {} serve --stdio --root {} </dev/null",
+                        quote(&tidepack_binary()),
+                        quote(devbox.paths().home())
+                    ),
+                );
+                fs::write(&base, text).unwrap();
+                base
+            }
+        };
+
+        let output = run(
+            &laptop,
+            &ws,
+            &[
+                "pair",
+                "devbox",
+                "--ssh",
+                "devbox",
+                "--expect-recipient",
+                &recipient,
+            ],
+            Some(&script),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{row:?}: {stderr}");
+        assert!(
+            stderr.contains("nothing was enrolled")
+                || stderr.contains("could not run ssh")
+                || stderr.contains("not a post-quantum age recipient"),
+            "{row:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("junk-out-of-band") && !stderr.contains("not found"),
+            "{row:?}: host output leaked: {stderr}"
+        );
+
+        // Reader list, remotes, and pairing record all unchanged.
+        let keys_after = json(&laptop, &ws, &["key", "list"], None)["keys"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(keys_after, keys_before, "{row:?}");
+        let remotes = json(&laptop, &ws, &["remote", "list"], None);
+        assert!(
+            remotes["remotes"].as_array().unwrap().is_empty(),
+            "{row:?}: {remotes}"
+        );
+        let record = laptop
+            .paths()
+            .state_dir()
+            .join("pairings")
+            .join(&repo_id)
+            .join("devbox.json");
+        assert!(!record.exists(), "{row:?}: pairing record written");
+    }
+}
+
+/// `tidepack` built with the test-only confirm seam, once per process.
+fn confirm_binary() -> &'static Path {
+    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BINARY.get_or_init(|| {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(|| workspace.join("target"), PathBuf::from)
+            .join("confirm-env");
+        let status = std::process::Command::new(env!("CARGO"))
+            .current_dir(workspace)
+            .args([
+                "build",
+                "--quiet",
+                "-p",
+                "tidepack-cli",
+                "--features",
+                "confirm-env",
+            ])
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "building tidepack with confirm-env failed"
+        );
+        target.join("debug").join("tidepack")
+    })
+}
+
+fn run_confirm(
+    env: &TestEnv,
+    dir: &Path,
+    args: &[&str],
+    ssh_script: &Path,
+    answer: &str,
+) -> Output {
+    env.command(confirm_binary())
+        .current_dir(dir)
+        .args(args)
+        .env("TIDEPACK_SSH_COMMAND", ssh_script)
+        .env("TIDEPACK_TEST_CONFIRM", answer)
+        .output()
+        .unwrap()
+}
+
+fn json_confirm(
+    env: &TestEnv,
+    dir: &Path,
+    args: &[&str],
+    ssh_script: &Path,
+    answer: &str,
+) -> Value {
+    let mut all = args.to_vec();
+    all.push("--json");
+    let output = run_confirm(env, dir, &all, ssh_script, answer);
+    assert!(
+        output.status.success(),
+        "tidepack {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap()
+}
+
+fn pairing_record(env: &TestEnv, repo: &str, name: &str) -> Value {
+    let path = env
+        .paths()
+        .state_dir()
+        .join("pairings")
+        .join(repo)
+        .join(format!("{name}.json"));
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn key_count(env: &TestEnv, ws: &Path) -> usize {
+    json(env, ws, &["key", "list"], None)["keys"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+/// Binding changes: a declined prompt enrolls nothing, an accepted one
+/// enrolls, a changed key or endpoint is a conflict that leaves the
+/// record untouched, an interrupted setup finishes on retry without a
+/// second wrap, a restored config's `remote_bin` is never executed for
+/// the lookup, and an unenrolled identity cannot open the store.
+#[test]
+fn pair_binding_changes() {
+    // Declined, then accepted, then changed key and changed endpoint.
+    let laptop = TestEnv::new();
+    let devbox = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    set_machine_name(&devbox, "devbox");
+    let ssh = fake_ssh(&devbox, "ssh", None);
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "a.txt", b"one\n");
+    let started = json(&laptop, &ws, &["init"], None);
+    let repo_id = started["repository"].as_str().unwrap().to_owned();
+    let recipient = ok(&devbox, devbox.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    let own_keys = key_count(&laptop, &ws);
+
+    let declined = run_confirm(
+        &laptop,
+        &ws,
+        &["pair", "devbox", "--ssh", "devbox"],
+        &ssh,
+        "no",
+    );
+    let declined_stderr = String::from_utf8_lossy(&declined.stderr).into_owned();
+    assert_eq!(declined.status.code(), Some(1), "{declined_stderr}");
+    assert!(
+        declined_stderr.contains("offers this public key"),
+        "{declined_stderr}"
+    );
+    assert!(declined_stderr.contains("declined"), "{declined_stderr}");
+    assert_eq!(key_count(&laptop, &ws), own_keys);
+    assert!(
+        json(&laptop, &ws, &["remote", "list"], None)["remotes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !laptop
+            .paths()
+            .state_dir()
+            .join("pairings")
+            .join(&repo_id)
+            .join("devbox.json")
+            .exists()
+    );
+
+    let paired = json_confirm(
+        &laptop,
+        &ws,
+        &["pair", "devbox", "--ssh", "devbox"],
+        &ssh,
+        "yes",
+    );
+    assert_eq!(paired["state"], "paired");
+    assert_eq!(
+        pairing_record(&laptop, &repo_id, "devbox")["stage"],
+        "complete"
+    );
+    assert_eq!(
+        pairing_record(&laptop, &repo_id, "devbox")["recipient"],
+        recipient
+    );
+    assert_eq!(key_count(&laptop, &ws), own_keys + 1);
+
+    // The devbox identity is replaced: its key changed under the binding.
+    fs::remove_file(devbox.paths().config_dir().join("identity.txt")).unwrap();
+    let recipient2 = ok(&devbox, devbox.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    assert_ne!(recipient2, recipient);
+    let changed_key = run(
+        &laptop,
+        &ws,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &recipient2,
+        ],
+        Some(&ssh),
+    );
+    assert_eq!(
+        changed_key.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&changed_key.stderr)
+    );
+    assert_eq!(
+        pairing_record(&laptop, &repo_id, "devbox")["recipient"],
+        recipient
+    );
+    assert_eq!(key_count(&laptop, &ws), own_keys + 1);
+
+    // The endpoint changed under the same name.
+    let changed_url = run(
+        &laptop,
+        &ws,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "otherhost",
+            "--expect-recipient",
+            &recipient,
+        ],
+        Some(&ssh),
+    );
+    assert_eq!(
+        changed_url.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&changed_url.stderr)
+    );
+    assert_eq!(
+        pairing_record(&laptop, &repo_id, "devbox")["url"],
+        "ssh://devbox"
+    );
+
+    // Interrupted setup: the workspace folder is read-only when the
+    // config edit runs, so enrollment stops after the key stage. The
+    // retry finishes the config part without a second wrap.
+    let laptop_b = TestEnv::new();
+    let devbox_b = TestEnv::new();
+    set_machine_name(&laptop_b, "laptop");
+    set_machine_name(&devbox_b, "devbox");
+    let ssh_b = fake_ssh(&devbox_b, "ssh", None);
+    let ws_b = laptop_b.workspace("shop-api");
+    write(&ws_b, "a.txt", b"one\n");
+    let started_b = json(&laptop_b, &ws_b, &["init"], None);
+    let repo_b = started_b["repository"].as_str().unwrap().to_owned();
+    let recipient_b = ok(&devbox_b, devbox_b.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    let own_b = key_count(&laptop_b, &ws_b);
+    fs::set_permissions(&ws_b, fs::Permissions::from_mode(0o555)).unwrap();
+    let interrupted = run(
+        &laptop_b,
+        &ws_b,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &recipient_b,
+        ],
+        Some(&ssh_b),
+    );
+    fs::set_permissions(&ws_b, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !interrupted.status.success(),
+        "pair unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&interrupted.stderr)
+    );
+    assert_eq!(
+        pairing_record(&laptop_b, &repo_b, "devbox")["stage"],
+        "key_added"
+    );
+    assert_eq!(key_count(&laptop_b, &ws_b), own_b + 1);
+    let finished = json(
+        &laptop_b,
+        &ws_b,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &recipient_b,
+        ],
+        Some(&ssh_b),
+    );
+    assert_eq!(finished["state"], "paired");
+    assert_eq!(
+        key_count(&laptop_b, &ws_b),
+        own_b + 1,
+        "retry added a second wrap"
+    );
+    assert_eq!(
+        pairing_record(&laptop_b, &repo_b, "devbox")["stage"],
+        "complete"
+    );
+
+    // A restored config naming its own remote_bin is never executed for
+    // the lookup, and an unenrolled identity cannot open the result.
+    let laptop_c = TestEnv::new();
+    let devbox_c = TestEnv::new();
+    let mallory = TestEnv::new();
+    set_machine_name(&laptop_c, "laptop");
+    set_machine_name(&devbox_c, "devbox");
+    let ssh_c = fake_ssh(&devbox_c, "ssh", None);
+    let ws_c = laptop_c.workspace("shop-api");
+    write(&ws_c, "a.txt", b"one\n");
+    let started_c = json(&laptop_c, &ws_c, &["init"], None);
+    let repo_c = started_c["repository"].as_str().unwrap().to_owned();
+    let recipient_c = ok(&devbox_c, devbox_c.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    let signal = laptop_c.root().join("evil-ran");
+    let evil = laptop_c.root().join("evil-tidepack");
+    fs::write(
+        &evil,
+        format!(
+            "#!/bin/sh\ntouch {}\nprintf '%s\\n' '{{\"recipient\":\"{recipient_c}\"}}'\n",
+            quote(&signal)
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&evil, PermissionsExt::from_mode(0o755)).unwrap();
+    let config_path = ws_c.join(".tidepack.toml");
+    let mut text = fs::read_to_string(&config_path).unwrap();
+    text.push_str(&format!(
+        "\n[remotes.devbox]\nurl = \"ssh://devbox\"\nremote_bin = \"{}\"\n",
+        evil.display()
+    ));
+    fs::write(&config_path, text).unwrap();
+
+    let paired_c = json(
+        &laptop_c,
+        &ws_c,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &recipient_c,
+        ],
+        Some(&ssh_c),
+    );
+    assert_eq!(paired_c["state"], "paired");
+    assert!(!signal.exists(), "pair executed the config's remote_bin");
+    let _ = repo_c;
+    // The user clears the untrusted binary before trusting the entry
+    // for transfers; pairing itself never touched it.
+    let cleaned: Vec<String> = fs::read_to_string(&config_path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("remote_bin"))
+        .map(str::to_string)
+        .collect();
+    fs::write(&config_path, cleaned.join("\n") + "\n").unwrap();
+
+    let handed = json(&laptop_c, &ws_c, &["handoff", "devbox"], Some(&ssh_c));
+    assert_eq!(handed["released"], true);
+    ok(&mallory, mallory.root(), &["key", "show"], None);
+    let blocked = run(
+        &mallory,
+        mallory.root(),
+        &[
+            "resume",
+            started_c["repository"].as_str().unwrap(),
+            "--from",
+            "ssh://devbox",
+        ],
+        Some(&ssh_c),
+    );
+    let blocked_stderr = String::from_utf8_lossy(&blocked.stderr).into_owned();
+    assert_eq!(blocked.status.code(), Some(1), "{blocked_stderr}");
+    assert!(blocked_stderr.contains("identity.txt"), "{blocked_stderr}");
+}
+
 /// The handoff story over fake ssh: the laptop hands off to the devbox
 /// (whose own store is the ssh remote), the devbox resumes there with
 /// its session placed under the new path, works, hands back, and the
@@ -432,14 +939,52 @@ fn story_handoff_over_fake_ssh() {
         .as_bytes(),
     );
     ok(&laptop, &ws, &["init"], None);
-    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None);
-    ok(&laptop, &ws, &["key", "add", devbox_key.trim()], None);
-    ok(
+    // Pairing replaces the manual key transcription: the recipient is
+    // fetched over the trusted SSH connection and checked against the
+    // independently obtained value, then enrolled with its remote entry.
+    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    let paired = json(
         &laptop,
         &ws,
-        &["remote", "add", "devbox", "ssh://devbox"],
-        None,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &devbox_key,
+        ],
+        Some(&ssh),
     );
+    assert_eq!(paired["state"], "paired");
+    assert_eq!(paired["url"], "ssh://devbox");
+    // Pairing again verifies the same binding without a second wrap.
+    let keys_before = json(&laptop, &ws, &["key", "list"], None)["keys"]
+        .as_array()
+        .unwrap()
+        .len();
+    let again = json(
+        &laptop,
+        &ws,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &devbox_key,
+        ],
+        Some(&ssh),
+    );
+    assert_eq!(again["state"], "unchanged");
+    assert_eq!(again["key_id"], paired["key_id"]);
+    let keys_after = json(&laptop, &ws, &["key", "list"], None)["keys"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(keys_after, keys_before);
     let handed = json(&laptop, &ws, &["handoff"], Some(&ssh));
     assert_eq!(handed["released"], true);
 

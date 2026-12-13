@@ -89,8 +89,8 @@ jobs:
       - name: release binary excludes test seams
         run: |
           cargo tree --locked -p tidepack-cli --edges normal,build --prefix none --format '{p} {f}' > "$RUNNER_TEMP/release-features"
-          if grep -Eq '^tidepack-testkit |[ ,](testkit|failpoints)(,| |$)' "$RUNNER_TEMP/release-features"; then
-            echo "testkit/failpoints features leak into the release binary graph"
+          if grep -Eq '^tidepack-testkit |[ ,](testkit|failpoints|confirm-env)(,| |$)' "$RUNNER_TEMP/release-features"; then
+            echo "testkit/failpoints/confirm-env features leak into the release binary graph"
             exit 1
           fi
 

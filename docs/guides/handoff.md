@@ -19,7 +19,7 @@ Coming back is the same two commands in the other direction, and only the change
 
 ## Before the first handoff
 
-The other machine needs a key that can open the store. On the machine that will resume, run `tidepack key show`, and on this machine add that recipient:
+The other machine needs a key that can open the store. If you can ssh to it as a normal login, [pair](pairing.md) fetches and enrolls its key for you: `tidepack pair devbox --ssh devbox`. Otherwise, on the machine that will resume, run `tidepack key show`, and on this machine add that recipient:
 
 ```sh
 tidepack key add age1pq1…   # the other machine's `key show` output

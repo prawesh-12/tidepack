@@ -258,6 +258,44 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
         remote_command.push_str(&shell_quote(root));
     }
 
+    let mut ssh_args = ssh_base_args(user, host, *port);
+    ssh_args.push("--".into());
+    ssh_args.push(remote_command.into());
+    Ok(wrap_ssh_command(options.ssh_command.as_deref(), ssh_args))
+}
+
+/// The program and arguments that run the fixed public-recipient lookup
+/// (`<bin> key show --json`) on an `ssh://` host with no custom root.
+/// This is the pairing purpose only; storage keeps using `ssh_argv`.
+pub fn key_show_argv(
+    url: &RemoteUrl,
+    remote_bin: Option<&str>,
+    ssh_command: Option<&str>,
+) -> Result<Vec<OsString>> {
+    let RemoteUrl::Ssh {
+        user,
+        host,
+        port,
+        root,
+    } = url
+    else {
+        return Err(SyncError::BadUrl(format!("{url} is not an ssh:// URL")));
+    };
+    if root.is_some() {
+        return Err(SyncError::BadUrl(
+            "recipient lookup needs the host's default store, not a custom root".to_string(),
+        ));
+    }
+    let remote_bin = remote_bin.unwrap_or("tidepack");
+    check_remote_bin(remote_bin)?;
+    let mut ssh_args = ssh_base_args(user, host, *port);
+    ssh_args.push("--".into());
+    ssh_args.push(format!("{remote_bin} key show --json").into());
+    Ok(wrap_ssh_command(ssh_command, ssh_args))
+}
+
+/// Shared SSH options and target, before the `--` and remote command.
+fn ssh_base_args(user: &Option<String>, host: &str, port: Option<u16>) -> Vec<OsString> {
     let mut ssh_args: Vec<OsString> = vec![
         "-o".into(),
         "BatchMode=yes".into(),
@@ -272,10 +310,11 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
         Some(user) => format!("{user}@{host}").into(),
         None => host.into(),
     });
-    ssh_args.push("--".into());
-    ssh_args.push(remote_command.into());
+    ssh_args
+}
 
-    Ok(match &options.ssh_command {
+fn wrap_ssh_command(ssh_command: Option<&str>, ssh_args: Vec<OsString>) -> Vec<OsString> {
+    match ssh_command {
         Some(ssh_command) => {
             let mut argv: Vec<OsString> = vec![
                 "sh".into(),
@@ -291,7 +330,7 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
             argv.extend(ssh_args);
             argv
         }
-    })
+    }
 }
 
 /// `remote_bin` comes from a config file and ends up in a remote shell
