@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use tidepack_agents::{AgentKind, CapturedFile, ImportOpts, Manifest, adapters};
 use tidepack_core::{Entry, ObjectId, RefName, Snapshot};
 use tidepack_engine::{Checkout, Engine, Machine, SnapMethod, SnapOptions, SnapOutcome};
-use tidepack_restore::{RestoreOptions, apply_restore, plan_restore};
+use tidepack_restore::{
+    GitLayout, RestoreOptions, apply_restore, live_layout, plan_restore, snapshot_layout,
+};
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{
     CheckoutRow, CommitOutcome, CommitRequest, HiddenRef, Ownership, RefUpdate, RepoCrypto, RepoId,
@@ -31,13 +33,38 @@ use super::sync;
 use crate::cli::{HandoffArgs, ResumeArgs};
 use crate::config;
 use crate::context::Context;
-use crate::exit::Hinted;
+use crate::exit::{Hinted, portable_refusal};
 use crate::output;
 
 /// `tidepack handoff <remote>`: warn about a just-touched session file,
 /// snapshot, scan, push with the release riding on the push's own
 /// compare-and-swap, and print how to resume on the other side.
+/// Refuse a checkout whose Git metadata is outside it. Unreadable live
+/// metadata is refused as an unsupported layout, never treated as plain
+/// files.
+fn guard_portable(layout: GitLayout) -> Result<()> {
+    if layout.is_portable() {
+        Ok(())
+    } else {
+        Err(portable_refusal(layout))
+    }
+}
+
+fn guard_live(root: &Path) -> Result<()> {
+    match live_layout(root) {
+        Ok(layout) => guard_portable(layout),
+        Err(_) => Err(portable_refusal(GitLayout::Unsupported)),
+    }
+}
+
+fn guard_snapshot(store: &Store, head: ObjectId) -> Result<()> {
+    let root = store.get_snapshot(&head)?.root;
+    guard_portable(snapshot_layout(store, root)?)
+}
+
 pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
+    let workspace = config::discover(&context.start_dir()?)?;
+    guard_live(&workspace.root)?;
     let runtime = sync::runtime()?;
     let _entered = runtime.enter();
     let sync_args = crate::cli::SyncArgs {
@@ -85,6 +112,8 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
         }
     };
 
+    guard_snapshot(opened.engine.store(), head)?;
+
     let key = session.url.to_string();
     let mut allow = session.secrets_allow.clone();
     allow.extend(args.allow_secret.iter().cloned());
@@ -121,14 +150,8 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
 
     let name = workspace_display_name(opened);
     let snapshot_id = report.snapshot.unwrap_or(head);
-    let word = shell_word(&name);
-    let resume_hint = match &session.url {
-        RemoteUrl::S3 { .. } => format!("tidepack resume --from {} -- {word}", shell_word(&key)),
-        _ => format!(
-            "tidepack resume {}{word}",
-            if name.starts_with('-') { "-- " } else { "" }
-        ),
-    };
+    let repository = opened.engine.store().repo_id();
+    let pickup = pickup_args(repository, &session.ref_name, &session.url);
     let out = &context.out;
     out.line(format!(
         "handed off '{name}' to {} (snapshot {}, {} sent)",
@@ -136,8 +159,26 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
         output::short(&snapshot_id),
         output::bytes(report.bytes_sent)
     ));
-    out.line(format!("on {} run:", session.remote_name));
-    out.line(format!("    {resume_hint}"));
+    if pickup.needs_location {
+        out.line(format!(
+            "on {} run (replace RECEIVER_URL with a URL {} can reach the store at):",
+            session.remote_name, session.remote_name
+        ));
+    } else {
+        out.line(format!("on {} run:", session.remote_name));
+    }
+    out.line(format!("    {}", pickup.display));
+    match &session.url {
+        RemoteUrl::File { .. } => out.line(format!(
+            "(this assumes {} mounts the same path; if not, change only the --from URL)",
+            session.remote_name
+        )),
+        RemoteUrl::S3 { .. } => out.line(format!(
+            "({} needs its own credentials for this bucket)",
+            session.remote_name
+        )),
+        RemoteUrl::Ssh { .. } => {}
+    }
     if let Some(side) = &side_ref_name {
         out.line(format!("this machine's own snapshot is kept as {side}"));
     }
@@ -150,9 +191,72 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
         "released": report.released,
         "fence": report.fence,
         "side_ref": side_ref_name,
-        "resume_command": resume_hint,
+        "resume_command": pickup.display,
+        "repository": repository.to_string(),
+        "resume_argv": pickup.argv,
+        "needs_location": pickup.needs_location,
     }));
     Ok(())
+}
+
+/// What a fresh receiver runs to pick this workspace up.
+struct Pickup {
+    argv: Option<Vec<String>>,
+    needs_location: bool,
+    display: String,
+}
+
+/// Build the receiver's argument vector from validated pieces. The
+/// receiver's own default SSH store needs no `--from`; a shared file or
+/// S3 location repeats the sender's URL; custom SSH storage has no
+/// known receiver route, so the vector is `None` and the display line
+/// is a template holding `RECEIVER_URL`, never an executable command.
+fn pickup_args(repo_id: RepoId, ref_name: &RefName, url: &RemoteUrl) -> Pickup {
+    let render = |words: &[String]| {
+        std::iter::once("tidepack".to_string())
+            .chain(words.iter().cloned())
+            .map(|word| shell_word(&word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let base = vec![
+        "resume".to_string(),
+        repo_id.to_string(),
+        "--ref".to_string(),
+        ref_name.as_str().to_owned(),
+    ];
+    match url {
+        RemoteUrl::Ssh { root: None, .. } => {
+            let display = render(&base);
+            Pickup {
+                argv: Some(base),
+                needs_location: false,
+                display,
+            }
+        }
+        RemoteUrl::Ssh { root: Some(_), .. } => {
+            let mut template = base;
+            template.push("--from".to_string());
+            template.push("RECEIVER_URL".to_string());
+            let display = render(&template);
+            Pickup {
+                argv: None,
+                needs_location: true,
+                display,
+            }
+        }
+        RemoteUrl::File { .. } | RemoteUrl::S3 { .. } => {
+            let mut argv = base;
+            argv.push("--from".to_string());
+            argv.push(url.to_string());
+            let display = render(&argv);
+            Pickup {
+                argv: Some(argv),
+                needs_location: false,
+                display,
+            }
+        }
+    }
 }
 
 fn workspace_display_name(opened: &crate::context::Opened) -> String {
@@ -453,14 +557,24 @@ fn discover_repo_id(
     match url {
         RemoteUrl::S3 { .. } => {
             let remote = S3Remote::from_url(url, None)?;
-            runtime
+            let found = runtime
                 .block_on(remote.repo_id_at_prefix())?
                 .ok_or_else(|| {
                     Hinted::error(
                         "no Tidepack repository config in that bucket prefix",
                         "push a workspace there first, or check the bucket and prefix",
                     )
-                })
+                })?;
+            if let Some(q) = query
+                && let Ok(wanted) = q.parse::<RepoId>()
+                && wanted != found
+            {
+                return Err(Hinted::error(
+                    format!("no repository {wanted} in that bucket prefix"),
+                    "check the repository id, or push that workspace there first",
+                ));
+            }
+            Ok(found)
         }
         RemoteUrl::File { root } => {
             let mut candidates: Vec<RepoId> = Vec::new();
@@ -475,17 +589,60 @@ fn discover_repo_id(
                 }
             }
             candidates.sort_by_key(|id| id.to_string());
+            let several = |ids: &[RepoId]| {
+                Hinted::error(
+                    format!(
+                        "several repositories under {}:\n{}",
+                        root.display(),
+                        ids.iter()
+                            .map(|id| format!("  {id}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ),
+                    "give the full repository id: `tidepack resume <id> --from <url>`",
+                )
+            };
             if let Some(q) = query {
+                // A full id from a pickup command must match exactly,
+                // even when the remote holds exactly one repository.
+                if let Ok(wanted) = q.parse::<RepoId>() {
+                    return if candidates.contains(&wanted) {
+                        Ok(wanted)
+                    } else {
+                        Err(Hinted::error(
+                            format!("no repository {wanted} under {}", root.display()),
+                            "push a workspace there first, or check the repository id",
+                        ))
+                    };
+                }
+                // A human name (where this machine can open the store)
+                // or an unambiguous id prefix still selects a repository.
+                // A query that matches nothing never falls back to a lone
+                // candidate, and several matches never take the first.
+                let mut matched: Vec<RepoId> = Vec::new();
                 for id in &candidates {
-                    if let Ok(store) = Store::open(&context.paths, *id, identities)
-                        && (store.config().workspace_name == q || id.to_string().starts_with(q))
-                    {
-                        return Ok(*id);
+                    let by_name = Store::open(&context.paths, *id, identities)
+                        .is_ok_and(|store| store.config().workspace_name == q);
+                    if (by_name || id.to_string().starts_with(q)) && !matched.contains(id) {
+                        matched.push(*id);
                     }
                 }
-                if let Some(id) = candidates.iter().find(|id| id.to_string().starts_with(q)) {
-                    return Ok(*id);
-                }
+                return match matched.as_slice() {
+                    [one] => Ok(*one),
+                    [] => Err(if candidates.is_empty() {
+                        Hinted::error(
+                            format!("no repository under {}", root.display()),
+                            "push a workspace there first, or check the path",
+                        )
+                    } else {
+                        Hinted::error(
+                            format!("no repository matching '{q}' under {}", root.display()),
+                            "give the full repository id: `tidepack resume <id> --from <url>`, \
+                             or check the name",
+                        )
+                    }),
+                    many => Err(several(many)),
+                };
             }
             match candidates.as_slice() {
                 [one] => Ok(*one),
@@ -493,17 +650,7 @@ fn discover_repo_id(
                     format!("no repository under {}", root.display()),
                     "push a workspace there first, or check the path",
                 )),
-                many => Err(Hinted::error(
-                    format!(
-                        "several repositories under {}:\n{}",
-                        root.display(),
-                        many.iter()
-                            .map(|id| format!("  {id}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    ),
-                    "give the repository id: `tidepack resume <id> --from <url>`",
-                )),
+                many => Err(several(many)),
             }
         }
         RemoteUrl::Ssh { .. } => match query.and_then(|q| q.parse::<RepoId>().ok()) {
@@ -818,6 +965,13 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
             result
         })?;
         selected = Some(pulled.snapshot);
+    }
+
+    // Refuse a snapshot that cannot stand alone before either claim
+    // path: no ownership is taken and nothing is restored. A store
+    // downloaded above may remain.
+    if let Some(snapshot_id) = selected {
+        guard_snapshot(&store, snapshot_id)?;
     }
 
     if let Some((url, remote_bin)) = &source {
@@ -1168,5 +1322,77 @@ mod tests {
         // The recorded folder exists and is not usable, with no checkout:
         // the user must choose.
         assert!(choose_folder(None, None, Path::new("/home/alice/busy"), &usable).is_err());
+    }
+
+    #[test]
+    fn pickup_args_table() {
+        let repo: RepoId = "7c1e0d9a4b2f48e6a1c3d5e7f9b0a2c4".parse().unwrap();
+        let reference = RefName::parse("main").unwrap();
+        let base = vec![
+            "resume".to_string(),
+            repo.to_string(),
+            "--ref".to_string(),
+            "main".to_string(),
+        ];
+        let rows: Vec<(RemoteUrl, Option<Vec<String>>, bool, String)> = vec![
+            (
+                RemoteUrl::Ssh {
+                    user: Some("me".to_string()),
+                    host: "devbox".to_string(),
+                    port: None,
+                    root: None,
+                },
+                Some(base.clone()),
+                false,
+                format!("tidepack resume {repo} --ref main"),
+            ),
+            (
+                RemoteUrl::Ssh {
+                    user: None,
+                    host: "devbox".to_string(),
+                    port: None,
+                    root: Some("/srv/store".to_string()),
+                },
+                None,
+                true,
+                format!("tidepack resume {repo} --ref main --from RECEIVER_URL"),
+            ),
+            (
+                RemoteUrl::File {
+                    root: PathBuf::from("/mnt/shared/tidepack"),
+                },
+                Some(
+                    base.iter()
+                        .cloned()
+                        .chain([
+                            "--from".to_string(),
+                            "file:///mnt/shared/tidepack".to_string(),
+                        ])
+                        .collect(),
+                ),
+                false,
+                format!("tidepack resume {repo} --ref main --from 'file:///mnt/shared/tidepack'"),
+            ),
+            (
+                RemoteUrl::S3 {
+                    bucket: "bucket".to_string(),
+                    prefix: "prefix".to_string(),
+                },
+                Some(
+                    base.iter()
+                        .cloned()
+                        .chain(["--from".to_string(), "s3://bucket/prefix".to_string()])
+                        .collect(),
+                ),
+                false,
+                format!("tidepack resume {repo} --ref main --from 's3://bucket/prefix'"),
+            ),
+        ];
+        for (url, argv, needs_location, display) in rows {
+            let pickup = pickup_args(repo, &reference, &url);
+            assert_eq!(pickup.argv, argv, "{url}");
+            assert_eq!(pickup.needs_location, needs_location, "{url}");
+            assert_eq!(pickup.display, display, "{url}");
+        }
     }
 }

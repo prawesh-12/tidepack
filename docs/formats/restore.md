@@ -59,6 +59,42 @@ Owner, setuid, setgid and sticky bits are never restored. Hard links come back a
 
 The fork keeps the same `.tidepack.toml`, so it uses the same store (dedupe between forks is automatic) and snapshots inside it move `fork/<name>`.
 
+## Independent checkouts
+
+`handoff`, `fork` and `resume` present a checkout as usable on its own. Before doing so they classify the root `.git` entry, without running Git and without following a symlink:
+
+- Live, the entry is inspected with `symlink_metadata` on `<root>/.git`, then on `<root>/.git/commondir` when `.git` is a directory.
+- In a snapshot, the recorded root `.git` entry is looked up in the root tree, then `commondir` inside it when `.git` is a directory.
+
+| Root `.git` | Result for an independent checkout |
+|---|---|
+| Absent | Allowed; the checkout is files only. |
+| Directory with no `commondir` inside | Allowed as self-contained. This is not an exhaustive check of Git objects. |
+| Regular file (a gitfile, as in a linked worktree, a submodule, or a separate git dir) | Refused with exit 1, even when the file's target currently exists. The target is never read. |
+| Directory containing `commondir` | Refused with exit 1: the checkout shares a common directory with another checkout. |
+| Symlink, another entry kind, or unreadable metadata | Refused with exit 1. The link is never dereferenced. |
+
+A damaged or missing stored object is not a layout: the existing store read fails (exit 4) and the checkout is never classified as a plain folder.
+
+Where the check runs:
+
+- `handoff`: on the live checkout before the remote is contacted, and again on the snapshot the handoff selected, before anything is uploaded. A snapshot already saved locally may remain.
+- `fork`: on the snapshot being forked, before the target folder is created. A refusal creates no folder and publishes no ref.
+- `resume`: on the selected snapshot after local catch-up or pull, before ownership is claimed. A refusal obtains no ownership, creates no target checkout, and replaces no session files; a downloaded local store may remain.
+
+`snap`, `push`, `pull`, and `restore` into the original checkout are not refused for this reason: a linked worktree is fine to back up on the machine that holds its Git metadata.
+
+Refusals name the layout (exit 1), for example:
+
+```text
+error: this checkout's Git metadata is outside it (.git is a file: a linked worktree, submodule or separate git dir)
+hint: make a standalone clone, re-apply your changes there, and run `tidepack init` in it; nothing was sent or claimed
+```
+
+For a `.git` directory with `commondir` the parenthetical is `(.git shares a common directory with another checkout)`; for a symlink or other entry it is `(.git is not a regular directory)`. The hint is the same.
+
+Not inspected: `objects/info/alternates`, submodules, LFS, and sparse checkout. A checkout with those needs is not verified by this classification.
+
 ## Diff
 
 Each changed path is one line, sorted by path bytes:

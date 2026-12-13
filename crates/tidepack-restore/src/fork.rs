@@ -18,7 +18,10 @@ use tidepack_store::{CheckoutRow, CommitOutcome, CommitRequest, RefUpdate, StatR
 
 use crate::apply::{apply_plan, write_with};
 use crate::plan::FileWrite;
-use crate::{RestoreError, RestoreOptions, RestoreStats, Result, SafeRoot, io_at, plan_restore};
+use crate::{
+    RestoreError, RestoreOptions, RestoreStats, Result, SafeRoot, io_at, plan_restore,
+    snapshot_layout,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForkStats {
@@ -61,6 +64,10 @@ pub fn fork(
         });
     }
     let root = store.get_snapshot(&snapshot)?.root;
+    let layout = snapshot_layout(store, root)?;
+    if !layout.is_portable() {
+        return Err(RestoreError::NotPortable { layout });
+    }
     rustix::fs::mkdir(&target, Mode::from_raw_mode(0o755)).map_err(|errno| {
         if errno == rustix::io::Errno::EXIST {
             RestoreError::TargetExists {

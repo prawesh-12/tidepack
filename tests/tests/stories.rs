@@ -164,11 +164,13 @@ fn noise(len: usize) -> Vec<u8> {
 }
 
 /// A laptop workspace pushed once to a file remote, with the desk
-/// machine's key already added. Returns (laptop ws, remote url, head).
-fn pushed_workspace(laptop: &TestEnv, desk: &TestEnv) -> (PathBuf, String, Value) {
+/// machine's key already added. Returns (laptop ws, remote url, head,
+/// repository id).
+fn pushed_workspace(laptop: &TestEnv, desk: &TestEnv) -> (PathBuf, String, Value, String) {
     let ws = laptop.workspace("shop-api");
     write_file(&ws, "a.txt", b"one\n");
-    ok(laptop, &ws, &["init"]);
+    let started = json(laptop, &ws, &["init"]);
+    let repo_id = started["repository"].as_str().unwrap().to_owned();
     let desk_key = ok(desk, desk.root(), &["key", "show"]);
     ok(laptop, &ws, &["key", "add", desk_key.trim()]);
     let url = format!("file://{}", laptop.root().join("remote").display());
@@ -176,7 +178,7 @@ fn pushed_workspace(laptop: &TestEnv, desk: &TestEnv) -> (PathBuf, String, Value
     ok(laptop, &ws, &["snap", "-m", "first"]);
     let pushed = json(laptop, &ws, &["push"]);
     assert_eq!(pushed["up_to_date"], false);
-    (ws, url, pushed)
+    (ws, url, pushed, repo_id)
 }
 
 #[test]
@@ -191,31 +193,86 @@ fn story_handoff_and_back() {
     fs::create_dir(ws.join("empty")).unwrap();
     write_file(&ws, "tree-format.bin", b"TPT1\0\0\0\0");
     let session = claude_session(&laptop, &ws, "sid-1");
-    ok(&laptop, &ws, &["init"]);
+    let started = json(&laptop, &ws, &["init"]);
+    let repo_id = started["repository"].as_str().unwrap().to_owned();
     let desk_key = ok(&desk, desk.root(), &["key", "show"]);
     ok(&laptop, &ws, &["key", "add", desk_key.trim()]);
-    let url = format!("file://{}", laptop.root().join("remote").display());
+    // The space in the remote root is deliberate: pickup arguments carry
+    // it as one argv element, and the display line must quote it.
+    let url = format!("file://{}", laptop.root().join("remote store").display());
     ok(&laptop, &ws, &["remote", "add", "store", &url]);
+
+    // A second repository in the same remote root: pickup has to select
+    // between them by the full id the handoff emitted.
+    let other = laptop.workspace("other-app");
+    write_file(&other, "other.txt", b"other\n");
+    ok(&laptop, &other, &["init"]);
+    ok(&laptop, &other, &["key", "add", desk_key.trim()]);
+    ok(&laptop, &other, &["remote", "add", "store", &url]);
+    ok(&laptop, &other, &["snap", "-m", "other"]);
+    let other_pushed = json(&laptop, &other, &["push"]);
+    assert_eq!(other_pushed["up_to_date"], false);
 
     let handed = json(&laptop, &ws, &["handoff", "store"]);
     assert_eq!(handed["released"], true);
     let first_bytes = handed["bytes_sent"].as_u64().unwrap();
     assert!(first_bytes > 0);
 
-    // The desk machine resumes at a different path.
-    let desk_ws = desk.workspace("shop-api-desk");
+    // The emitted pickup arguments, exactly as a fresh receiver runs them.
+    assert_eq!(handed["repository"], repo_id);
+    assert_eq!(handed["needs_location"], false);
+    let expected_argv = vec![
+        "resume".to_string(),
+        repo_id.clone(),
+        "--ref".to_string(),
+        "main".to_string(),
+        "--from".to_string(),
+        url.clone(),
+    ];
+    assert_eq!(handed["resume_argv"], serde_json::json!(expected_argv));
+    let resume_command = handed["resume_command"].as_str().unwrap();
+    assert!(
+        resume_command.contains(&format!("'{url}'")),
+        "display line must quote the URL with a space: {resume_command}"
+    );
+    let pickup: Vec<String> = handed["resume_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+
+    // A full id that is not under the remote is refused, never settled
+    // for a repository that happens to be there.
+    let missing = "0".repeat(32);
+    let nowhere = desk.root().join("nowhere");
+    let nowhere_text = nowhere.to_string_lossy().into_owned();
     let output = run(
         &desk,
         desk.root(),
-        &[
-            "resume",
-            "shop-api",
-            "--from",
-            &url,
-            "--to",
-            &desk_ws.to_string_lossy(),
-        ],
+        &["resume", &missing, "--from", &url, "--to", &nowhere_text],
     );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains(&format!("no repository {missing} under")),
+        "{stderr}"
+    );
+    assert!(!nowhere.exists());
+
+    // The desk machine resumes at a renamed path (with a space in it),
+    // using the emitted arguments plus only the destination choice.
+    let desk_ws = desk.workspace("shop-api desk");
+    let mut desk_args = pickup.clone();
+    desk_args.push("--to".to_string());
+    desk_args.push(desk_ws.to_string_lossy().into_owned());
+    let desk_refs: Vec<&str> = desk_args.iter().map(String::as_str).collect();
+    let output = run(&desk, desk.root(), &desk_refs);
     assert!(
         output.status.success(),
         "{}",
@@ -224,10 +281,14 @@ fn story_handoff_and_back() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(stdout.contains("claude --resume sid-1"), "{stdout}");
     assert!(
-        stdout.contains(&format!("cd {} &&", desk_ws.display())),
+        stdout.contains(&format!("cd '{}' &&", desk_ws.display())),
         "{stdout}"
     );
     assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+    assert!(
+        !desk_ws.join("other.txt").exists(),
+        "the other repository must not be selected"
+    );
     assert!(desk_ws.join("empty").is_dir());
     assert_eq!(
         fs::read(desk_ws.join("tree-format.bin")).unwrap(),
@@ -299,6 +360,49 @@ fn story_handoff_and_back() {
         .filter_map(|r| r["name"].as_str())
         .collect();
     assert!(names.contains(&"main@laptop-1"), "{names:?}");
+
+    // A fork handoff carries its non-main ref in the emitted arguments,
+    // and the receiver resumes that ref under a renamed path.
+    let forked = laptop.root().join("ws").join("shop-api-returned");
+    ok(
+        &laptop,
+        &ws,
+        &["fork", "returned", "--to", forked.to_str().unwrap()],
+    );
+    write_file(&forked, "a.txt", b"fork work\n");
+    let fork_handed = json(&laptop, &forked, &["handoff", "store"]);
+    assert_eq!(fork_handed["repository"], repo_id);
+    assert_eq!(fork_handed["needs_location"], false);
+    let fork_pickup: Vec<String> = fork_handed["resume_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        fork_pickup
+            .windows(2)
+            .any(|pair| pair == ["--ref", "fork/returned"]),
+        "{fork_pickup:?}"
+    );
+    let desk_fork_ws = desk.workspace("shop-api forked");
+    let mut fork_args = fork_pickup;
+    fork_args.push("--to".to_string());
+    fork_args.push(desk_fork_ws.to_string_lossy().into_owned());
+    let fork_refs: Vec<&str> = fork_args.iter().map(String::as_str).collect();
+    ok(&desk, desk.root(), &fork_refs);
+    assert_eq!(
+        fs::read(desk_fork_ws.join("a.txt")).unwrap(),
+        b"fork work\n"
+    );
+    let fork_refs_local = json(&desk, &desk_fork_ws, &["refs"]);
+    let fork_names: Vec<&str> = fork_refs_local["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(fork_names.contains(&"fork/returned"), "{fork_names:?}");
     let _ = session;
 }
 
@@ -388,14 +492,14 @@ fn resume_creates_local_store_from_remote() {
     let desk = TestEnv::new();
     set_machine_name(&laptop, "laptop");
     set_machine_name(&desk, "desk");
-    let (ws, url, pushed) = pushed_workspace(&laptop, &desk);
+    let (ws, url, pushed, repo_id) = pushed_workspace(&laptop, &desk);
     let desk_ws = desk.workspace("shop-api");
     let output = run(
         &desk,
         desk.root(),
         &[
             "resume",
-            "shop-api",
+            &repo_id,
             "--from",
             &url,
             "--to",
@@ -416,6 +520,104 @@ fn resume_creates_local_store_from_remote() {
         "no sessions to resume command for: {stdout}"
     );
     let _ = pushed;
+
+    // A legacy snapshot seeded through ordinary snap and push (handoff
+    // refuses this layout): a clean receiver must refuse it before
+    // claiming anything, and must not create the target folder.
+    let legacy = laptop.workspace("linked-legacy");
+    write_file(&legacy, "a.txt", b"legacy\n");
+    let elsewhere = laptop.root().join("elsewhere-main");
+    write_file(
+        &legacy,
+        ".git",
+        format!(
+            "gitdir: {}\n",
+            elsewhere.join(".git/worktrees/linked-legacy").display()
+        )
+        .as_bytes(),
+    );
+    let started = json(&laptop, &legacy, &["init"]);
+    let legacy_repo = started["repository"].as_str().unwrap().to_owned();
+    let desk_key = ok(&desk, desk.root(), &["key", "show"]);
+    ok(&laptop, &legacy, &["key", "add", desk_key.trim()]);
+    let legacy_url = format!("file://{}", laptop.root().join("remote-legacy").display());
+    ok(&laptop, &legacy, &["remote", "add", "store", &legacy_url]);
+    ok(&laptop, &legacy, &["snap", "-m", "legacy"]);
+    let legacy_pushed = json(&laptop, &legacy, &["push"]);
+    assert_eq!(legacy_pushed["up_to_date"], false);
+    let legacy_before = main_ref(&laptop, &legacy);
+
+    let desk_legacy = desk.root().join("ws").join("linked-legacy-copy");
+    let output = run(
+        &desk,
+        desk.root(),
+        &[
+            "resume",
+            &legacy_repo,
+            "--from",
+            &legacy_url,
+            "--to",
+            &desk_legacy.to_string_lossy(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "legacy gitfile snapshot must be refused: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("this checkout's Git metadata is outside it (.git is a file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("make a standalone clone"), "{stderr}");
+    assert!(!desk_legacy.exists(), "no checkout folder may be created");
+    assert_eq!(main_ref(&laptop, &legacy), legacy_before);
+
+    // A safe standalone repository: the receiver's Git works with the
+    // original folder gone.
+    let laptop_git = TestEnv::new();
+    let desk_git = TestEnv::new();
+    set_machine_name(&laptop_git, "laptop");
+    set_machine_name(&desk_git, "desk");
+    let git_ws = laptop_git.workspace("shop-git");
+    write_file(&git_ws, "tracked.txt", b"committed\n");
+    git(&laptop_git, &git_ws, &["init", "-q"]);
+    git(&laptop_git, &git_ws, &["add", "tracked.txt"]);
+    git(&laptop_git, &git_ws, &["commit", "-qm", "first"]);
+    write_file(&git_ws, "tracked.txt", b"edited\n");
+    write_file(&git_ws, "note.txt", b"untracked\n");
+    let started = json(&laptop_git, &git_ws, &["init"]);
+    let git_repo = started["repository"].as_str().unwrap().to_owned();
+    let desk_git_key = ok(&desk_git, desk_git.root(), &["key", "show"]);
+    ok(&laptop_git, &git_ws, &["key", "add", desk_git_key.trim()]);
+    let git_url = format!("file://{}", laptop_git.root().join("remote-git").display());
+    ok(&laptop_git, &git_ws, &["remote", "add", "store", &git_url]);
+    ok(&laptop_git, &git_ws, &["snap", "-m", "git"]);
+    let git_pushed = json(&laptop_git, &git_ws, &["push"]);
+    assert_eq!(git_pushed["up_to_date"], false);
+    // The original folder goes away; only the remote stays reachable.
+    let gone = git_ws.parent().unwrap().join("shop-git-offline");
+    fs::rename(&git_ws, &gone).unwrap();
+
+    let desk_git_ws = desk_git.workspace("shop-git-copy");
+    ok(
+        &desk_git,
+        desk_git.root(),
+        &[
+            "resume",
+            &git_repo,
+            "--from",
+            &git_url,
+            "--to",
+            &desk_git_ws.to_string_lossy(),
+        ],
+    );
+    let status = git_out(&desk_git, &desk_git_ws, &["status", "--porcelain"]);
+    assert!(status.contains(" M tracked.txt"), "{status}");
+    assert!(status.contains("?? note.txt"), "{status}");
 }
 
 #[test]
@@ -424,14 +626,14 @@ fn resume_finds_store_by_name() {
     let desk = TestEnv::new();
     set_machine_name(&laptop, "laptop");
     set_machine_name(&desk, "desk");
-    let (_ws, url, _pushed) = pushed_workspace(&laptop, &desk);
+    let (_ws, url, _pushed, repo_id) = pushed_workspace(&laptop, &desk);
     let desk_ws = desk.workspace("shop-api-desk");
     ok(
         &desk,
         desk.root(),
         &[
             "resume",
-            "shop-api",
+            &repo_id,
             "--from",
             &url,
             "--to",
@@ -481,14 +683,14 @@ fn resume_refuses_live_owner() {
     let desk = TestEnv::new();
     set_machine_name(&laptop, "laptop");
     set_machine_name(&desk, "desk");
-    let (_ws, url, _pushed) = pushed_workspace(&laptop, &desk);
+    let (_ws, url, _pushed, repo_id) = pushed_workspace(&laptop, &desk);
     let desk_ws = desk.workspace("shop-api-desk");
     ok(
         &desk,
         desk.root(),
         &[
             "resume",
-            "shop-api",
+            &repo_id,
             "--from",
             &url,
             "--to",
@@ -515,14 +717,14 @@ fn resume_reuses_existing_checkout() {
     let desk = TestEnv::new();
     set_machine_name(&laptop, "laptop");
     set_machine_name(&desk, "desk");
-    let (_ws, url, _pushed) = pushed_workspace(&laptop, &desk);
+    let (_ws, url, _pushed, repo_id) = pushed_workspace(&laptop, &desk);
     let desk_ws = desk.workspace("shop-api-desk");
     ok(
         &desk,
         desk.root(),
         &[
             "resume",
-            "shop-api",
+            &repo_id,
             "--from",
             &url,
             "--to",
@@ -563,14 +765,15 @@ fn resume_without_identity_explains() {
     set_machine_name(&desk, "desk");
     let ws = laptop.workspace("shop-api");
     write_file(&ws, "a.txt", b"one\n");
-    ok(&laptop, &ws, &["init"]);
+    let started = json(&laptop, &ws, &["init"]);
+    let repo_id = started["repository"].as_str().unwrap().to_owned();
     // The desk key is never added: its own identity cannot open the store.
     ok(&desk, desk.root(), &["key", "show"]);
     let url = format!("file://{}", laptop.root().join("remote").display());
     ok(&laptop, &ws, &["remote", "add", "store", &url]);
     ok(&laptop, &ws, &["snap"]);
     ok(&laptop, &ws, &["push"]);
-    let output = run(&desk, desk.root(), &["resume", "shop-api", "--from", &url]);
+    let output = run(&desk, desk.root(), &["resume", &repo_id, "--from", &url]);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(stderr.contains("identity.txt"), "{stderr}");
@@ -628,4 +831,135 @@ fn handoff_releases_in_same_cas() {
     assert_eq!(main["fence"], 1);
     assert_eq!(main["owner"], Value::Null);
     assert_eq!(main["snapshot"], handed["snapshot"]);
+}
+
+/// Run Git to build a fixture. Production code never runs Git; this only
+/// creates repositories the way a user would.
+fn git(env: &TestEnv, dir: &Path, args: &[&str]) {
+    let _ = git_out(env, dir, args);
+}
+
+fn git_out(env: &TestEnv, dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .env("HOME", env.root())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn main_ref(laptop: &TestEnv, ws: &Path) -> Value {
+    let refs = json(laptop, ws, &["refs", "store"]);
+    refs["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "main")
+        .unwrap()
+        .clone()
+}
+
+/// A linked Git worktree handoff is refused before anything is sent: the
+/// remote ref, fence and owner stay as the last ordinary push left them,
+/// and the main repository's index is untouched. An ordinary standalone
+/// repository and a plain folder still hand off.
+#[test]
+fn story_linked_checkout() {
+    let laptop = TestEnv::new();
+    let desk = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    set_machine_name(&desk, "desk");
+    let desk_key = ok(&desk, desk.root(), &["key", "show"]);
+    let desk_key = desk_key.trim();
+
+    // The main repository, with one committed file and a linked worktree
+    // holding an edit to it.
+    let main_repo = laptop.workspace("main-repo");
+    write_file(&main_repo, "tracked.txt", b"committed\n");
+    git(&laptop, &main_repo, &["init", "-q"]);
+    git(&laptop, &main_repo, &["add", "tracked.txt"]);
+    git(&laptop, &main_repo, &["commit", "-qm", "first"]);
+    git(
+        &laptop,
+        &main_repo,
+        &["worktree", "add", "-b", "experiment", "../linked"],
+    );
+    let linked = laptop.root().join("ws").join("linked");
+    assert!(
+        linked.join(".git").is_file(),
+        "linked worktree root holds a gitfile"
+    );
+    write_file(&linked, "tracked.txt", b"edited in the linked worktree\n");
+
+    ok(&laptop, &linked, &["init"]);
+    ok(&laptop, &linked, &["key", "add", desk_key]);
+    let url = format!("file://{}", laptop.root().join("remote").display());
+    ok(&laptop, &linked, &["remote", "add", "store", &url]);
+    ok(&laptop, &linked, &["snap", "-m", "first"]);
+    let pushed = json(&laptop, &linked, &["push"]);
+    assert_eq!(pushed["up_to_date"], false);
+    let before = main_ref(&laptop, &linked);
+    let index_before = fs::read(main_repo.join(".git").join("index")).unwrap();
+
+    let output = run(&laptop, &linked, &["handoff", "store"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "handoff of a linked worktree must be refused: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("this checkout's Git metadata is outside it (.git is a file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("make a standalone clone"), "{stderr}");
+    assert_eq!(main_ref(&laptop, &linked), before);
+    assert_eq!(
+        fs::read(main_repo.join(".git").join("index")).unwrap(),
+        index_before
+    );
+
+    // Positive controls: a standalone repository with staged and unstaged
+    // edits, and a folder with no Git metadata at all, both hand off.
+    let standalone = laptop.workspace("standalone");
+    write_file(&standalone, "tracked.txt", b"committed\n");
+    git(&laptop, &standalone, &["init", "-q"]);
+    git(&laptop, &standalone, &["add", "tracked.txt"]);
+    git(&laptop, &standalone, &["commit", "-qm", "first"]);
+    write_file(&standalone, "tracked.txt", b"staged edit\n");
+    git(&laptop, &standalone, &["add", "tracked.txt"]);
+    write_file(&standalone, "tracked.txt", b"staged and unstaged\n");
+    for (folder, remote_dir) in [
+        ("standalone", "remote-standalone"),
+        ("plain", "remote-plain"),
+    ] {
+        let ws = if folder == "standalone" {
+            standalone.clone()
+        } else {
+            let plain = laptop.workspace(folder);
+            write_file(&plain, "note.txt", b"plain files\n");
+            plain
+        };
+        ok(&laptop, &ws, &["init"]);
+        ok(&laptop, &ws, &["key", "add", desk_key]);
+        let remote_url = format!("file://{}", laptop.root().join(remote_dir).display());
+        ok(&laptop, &ws, &["remote", "add", "store", &remote_url]);
+        let handed = json(&laptop, &ws, &["handoff", "store"]);
+        assert_eq!(handed["released"], true, "{folder}: {handed}");
+    }
 }

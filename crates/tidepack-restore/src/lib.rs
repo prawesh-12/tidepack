@@ -8,6 +8,7 @@ mod apply;
 mod diff;
 mod fork;
 mod plan;
+mod portability;
 mod safe;
 
 use thiserror::Error;
@@ -19,6 +20,7 @@ pub use apply::{RestoreOptions, RestoreStats, apply_restore};
 pub use diff::{Change, DiffOptions, TreeSource, diff_trees, diff_with_folder};
 pub use fork::{ForkStats, fork};
 pub use plan::{RestorePlan, plan_restore};
+pub use portability::{GitLayout, live_layout, snapshot_layout};
 pub use safe::SafeRoot;
 
 #[derive(Debug, Error)]
@@ -65,6 +67,10 @@ pub enum RestoreError {
     InsideWorkspace { path: String },
     #[error("the ref '{name}' already exists")]
     RefExists { name: String },
+    /// The checkout's Git metadata lives outside the checkout, so a copy
+    /// of it would not work on its own.
+    #[error("the checkout's Git metadata is outside it")]
+    NotPortable { layout: portability::GitLayout },
 }
 
 impl RestoreError {

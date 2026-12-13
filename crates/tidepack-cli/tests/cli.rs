@@ -680,6 +680,50 @@ fn snap_in_fork_uses_fork_ref() {
     assert!(text(&again.stderr).contains("hint:"));
 }
 
+/// Forking a snapshot whose recorded `.git` is a gitfile is refused with
+/// the standalone-clone guidance, even when the live folder has since
+/// become standalone: no folder is created.
+#[test]
+fn fork_refuses_linked_snapshot() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    fs::write(
+        ws.join(".git"),
+        b"gitdir: /elsewhere/.git/worktrees/shop-api\n",
+    )
+    .unwrap();
+    let snapped = json(&env, &ws, &["snap"]);
+    let snapshot = snapped["snapshot"].as_str().unwrap().to_owned();
+    fs::remove_file(ws.join(".git")).unwrap();
+    fs::create_dir(ws.join(".git")).unwrap();
+
+    let target = env.root().join("linked-fork");
+    let output = run(
+        &env,
+        &ws,
+        &[
+            "fork",
+            "linked",
+            &snapshot,
+            "--to",
+            target.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr={}",
+        text(&output.stderr)
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("this checkout's Git metadata is outside it (.git is a file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hint: make a standalone clone"), "{stderr}");
+    assert!(!target.exists());
+}
+
 #[test]
 fn doctor_json_has_every_check() {
     let env = TestEnv::new();

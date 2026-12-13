@@ -1,14 +1,14 @@
 //! `tidepack fork <name> [<snap>] [--to <dir>]`.
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde_json::json;
 use tidepack_core::RefName;
 use tidepack_engine::{SnapMethod, SnapOptions, SnapOutcome};
-use tidepack_restore::fork;
+use tidepack_restore::{RestoreError, fork};
 
 use crate::cli::ForkArgs;
 use crate::context::Context;
-use crate::exit::Hinted;
+use crate::exit::{Hinted, portable_refusal};
 use crate::output::{self, StageLines};
 
 pub fn run(context: &Context, args: ForkArgs) -> Result<()> {
@@ -65,7 +65,12 @@ pub fn run(context: &Context, args: ForkArgs) -> Result<()> {
         &target,
         &ref_name,
     )
-    .with_context(|| format!("cannot fork into {}", target.display()))?;
+    .map_err(|error| match error {
+        RestoreError::NotPortable { layout } => portable_refusal(layout),
+        other => {
+            anyhow::Error::new(other).context(format!("cannot fork into {}", target.display()))
+        }
+    })?;
 
     out.line(format!(
         "fork '{}' at {} (reflinked {} files, copied {}, from store {})",

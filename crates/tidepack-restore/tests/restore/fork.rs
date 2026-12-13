@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use tidepack_core::{ObjectId, RefName};
 use tidepack_engine::Engine;
-use tidepack_restore::{ForkStats, RestoreError, fork};
+use tidepack_restore::{ForkStats, GitLayout, RestoreError, fork};
 use tidepack_testkit::{TestEnv, read_tree};
 
 use crate::support::*;
@@ -113,8 +113,10 @@ fn edit_in_fork_doesnt_touch_original() {
     assert_eq!(read_tree(&ws).unwrap(), before);
 }
 
-/// Rows: `fork_refuses_existing_dir`, `fork_ref_must_be_new`, and a fork
-/// inside the workspace. Each refusal leaves no ref and no new folder.
+/// Rows: `fork_refuses_existing_dir`, `fork_ref_must_be_new`, a fork
+/// inside the workspace, and a fork of an older snapshot whose recorded
+/// `.git` is a gitfile (even though the source folder is standalone by
+/// the time of the fork). Each refusal leaves no ref and no new folder.
 #[test]
 fn fork_refusals() {
     let env = TestEnv::new();
@@ -131,20 +133,53 @@ fn fork_refusals() {
     )
     .unwrap();
 
-    let rows: [(&str, PathBuf, &str); 3] = [
-        ("fork_refuses_existing_dir", taken.clone(), "fork/a"),
+    // A snapshot taken while `.git` was a gitfile, then the source folder
+    // becomes standalone. Forking that older snapshot must still refuse:
+    // the snapshot, not today's folder, decides.
+    write(&ws, ".git", b"gitdir: /elsewhere/.git/worktrees/shop-api\n");
+    snap(&engine, &ws);
+    let linked_snapshot = head(&engine, "main").unwrap();
+    fs::remove_file(ws.join(".git")).unwrap();
+    fs::create_dir(ws.join(".git")).unwrap();
+
+    let linked_to = env.root().join("linked-fork");
+    let rows: [(&str, ObjectId, PathBuf, &str); 4] = [
+        (
+            "fork_refuses_existing_dir",
+            snapshot,
+            taken.clone(),
+            "fork/a",
+        ),
         (
             "fork_ref_must_be_new",
+            snapshot,
             env.root().join("second"),
             "fork/used",
         ),
-        ("fork_refuses_inside_workspace", ws.join("nested"), "fork/b"),
+        (
+            "fork_refuses_inside_workspace",
+            snapshot,
+            ws.join("nested"),
+            "fork/b",
+        ),
+        (
+            "fork_refuses_linked_snapshot",
+            linked_snapshot,
+            linked_to.clone(),
+            "fork/linked",
+        ),
     ];
-    for (name, to, ref_name) in rows {
-        let result = fork_to(&engine, &ws, snapshot, &to, ref_name);
+    for (name, snap_id, to, ref_name) in rows {
+        let result = fork_to(&engine, &ws, snap_id, &to, ref_name);
         let ok = match name {
             "fork_refuses_existing_dir" => matches!(result, Err(RestoreError::TargetExists { .. })),
             "fork_ref_must_be_new" => matches!(result, Err(RestoreError::RefExists { .. })),
+            "fork_refuses_linked_snapshot" => matches!(
+                result,
+                Err(RestoreError::NotPortable {
+                    layout: GitLayout::GitFile
+                })
+            ),
             _ => matches!(result, Err(RestoreError::InsideWorkspace { .. })),
         };
         assert!(ok, "{name}: {result:?}");
@@ -154,5 +189,6 @@ fn fork_refusals() {
     }
     assert!(!env.root().join("second").exists());
     assert!(!ws.join("nested").exists());
+    assert!(!linked_to.exists());
     assert_eq!(fs::read_dir(&taken).unwrap().count(), 0);
 }

@@ -10,8 +10,10 @@ tidepack handoff devbox
 ```text
 handed off 'shop-api' to devbox (snapshot 3fa9e1c0b2d4, 2.1 MB sent)
 on devbox run:
-    tidepack resume shop-api
+    tidepack resume 7c1e0d9a4b2f48e6a1c3d5e7f9b0a2c4 --ref main
 ```
+
+The printed command is exact for a fresh receiver: the full repository id, the ref, and — for a `file://` remote, which assumes the same absolute mount on the other machine (change only the `--from` URL if not), or an `s3://` remote, which needs its own credentials there — the sender's URL. When the remote is custom SSH storage with no receiver-reachable URL known, the command is a template holding `RECEIVER_URL`; replace that one word with a URL the receiver can reach the store at, and never run the template as printed. A name-only `resume` works only where this machine already has the store.
 
 Coming back is the same two commands in the other direction, and only the changed pieces travel.
 
@@ -36,7 +38,7 @@ tidepack resume shop-api --launch         # resume, then run the agent's resume 
 
 How `resume` finds things:
 
-- With `--from <url>`, it learns the repository id from the remote (the bucket's config object, a folder listing, or the id given as the workspace argument for `ssh://`), creates a local store from the remote's sealed config and key files when this machine has none, then pulls.
+- With `--from <url>`, it learns the repository id from the remote (the bucket's config object, a folder listing, or the id given as the workspace argument for `ssh://`), creates a local store from the remote's sealed config and key files when this machine has none, then pulls. A full repository id given this way must match a repository under that remote exactly — even when only one is there — so a copied pickup command can never silently select a different workspace that shares the root. A workspace name or an unambiguous id prefix still selects one where this machine can open the store; several matches are listed with their ids.
 - Without `--from`, it searches this machine's stores by workspace name (or repository id prefix). If the workspace you run it in (or any remote this store has synced with) holds the ref, that remote is the source of truth; otherwise this machine's own store is the source. That is the case where the machine you are resuming on *is* the ssh remote. Several matches are listed with their ids; name one to choose.
 - The folder is `--to` if given, else this repository's existing checkout on this machine, else the folder recorded in the snapshot when it doesn't exist or is empty. Anything else is an error asking for `--to`.
 - The ref is claimed before anything is restored. If another machine owns it under a live lease, resume refuses (exit 3) and names that machine; `--force` takes it anyway, and `--force` also backs up (rather than refuses) session files that differ on this machine.
@@ -48,6 +50,17 @@ cd /home/bob/shop-api && claude --resume 3b5f…
 ```
 
 `--launch` replaces the Tidepack process with that command (all stores closed first). Without a known-format session there is nothing to launch.
+
+### Checkouts that cannot stand alone
+
+A linked Git worktree keeps its Git metadata in the main repository: its root `.git` is a file pointing outside the checkout. Handing that off (or forking it, or resuming an older snapshot that recorded it) would deliver files whose Git immediately breaks once the original machine is gone, so `handoff`, `fork` and `resume` refuse it with exit 1 before anything is sent, claimed, or created:
+
+```text
+error: this checkout's Git metadata is outside it (.git is a file: a linked worktree, submodule or separate git dir)
+hint: make a standalone clone, re-apply your changes there, and run `tidepack init` in it; nothing was sent or claimed
+```
+
+The same refusal covers a `.git` directory that shares a common directory with another checkout and a `.git` symlink. Classification looks at the root `.git` entry itself (on disk for `handoff`, in the recorded snapshot for `fork` and `resume`) and never runs Git or follows the link. Ordinary `snap`, `push` and `pull`, and `restore` into the original folder, are unaffected — a linked worktree is still fine to back up on the machine that holds its metadata. Git alternates, submodules, LFS and sparse checkout are not inspected.
 
 ## While you're away
 
@@ -62,7 +75,9 @@ If an agent session file changed in the last ten seconds, `handoff` warns that t
 | Message | What to do |
 |---|---|
 | `… is owned by …, whose lease has not run out` (exit 3) | That machine is working. Wait, or `tidepack resume --force` to take over anyway. |
-| `no store on this machine matches …` | Pull it first: `tidepack resume <name> --from <url>`. |
+| `this checkout's Git metadata is outside it …` (exit 1) | The checkout depends on Git metadata on another folder or machine. Make a standalone clone, re-apply your changes there, and run `tidepack init` in it. |
+| `no repository <id> under …` or `no repository matching '…' under …` | Nothing under that `--from` root is the repository asked for. Check the full id and the URL (for `file://`, that the other machine mounts the same path). |
+| `no store on this machine matches …` | Pull it first with the full repository id from the handoff output: `tidepack resume <repository-id> --from <url>`. |
 | `this machine's identity … cannot open the store` | Add this machine's key (see above), copy the identity file, or unlock with the recovery key. |
 | `… exists and is not empty` (choosing a folder) | Pass `--to <empty-or-new-dir>`. |
 | session files differ on import | Resume stopped after restoring; re-run with `--force` to back the local copies up to `<name>.tidepack-bak-<time>` and place the snapshot's. |

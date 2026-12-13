@@ -131,6 +131,7 @@ tidepack push devbox  # send the snapshots to another machine
 - Linux and macOS only. There is no Windows build for now.
 - Storage can delete your data. Tidepack notices tampering and rollback, but keep a versioned bucket or a second remote if that matters to you.
 - Agent session formats Tidepack has not seen are copied untouched, with a warning.
+- A checkout whose Git metadata lives outside it — a linked worktree (`.git` is a file), a shared common directory, or a `.git` symlink — is refused for `handoff`, `fork` and `resume` (exit 1) rather than arriving with broken Git. Make a standalone clone and re-apply your changes there. Ordinary `snap`, `push`, `pull` and restoring into the original folder are unaffected. Git alternates, submodules, LFS and sparse checkout are not inspected, so those are not verified by the refusal.
 
 ---
 
@@ -225,18 +226,18 @@ tidepack remote add devbox ssh://devbox
 tidepack handoff devbox
 # handed off 'shop-api' to devbox (snapshot 3fa9e1c0b2d4, 2.1 MB sent)
 # on devbox run:
-#     tidepack resume shop-api
+#     tidepack resume 7c1e0d9a4b2f48e6a1c3d5e7f9b0a2c4 --ref main
 ```
 
 ```sh
 # on the devbox:
-tidepack resume shop-api
+tidepack resume 7c1e0d9a4b2f48e6a1c3d5e7f9b0a2c4 --ref main
 # resumed 'shop-api' at /home/me/code/shop-api (snapshot 3fa9e1c0b2d4)
 # cd /home/me/code/shop-api && claude --resume 3b5f…
 claude --resume 3b5f…                    # or: tidepack resume shop-api --launch
 ```
 
-The handoff snaps (with the agent's session), secret-scans, pushes only what is new, and releases ownership in the same compare-and-swap that moves the ref. Resuming pulls, claims the ref, restores the folder at whatever path this machine uses, and places the session with its recorded paths rewritten. With a bucket instead of a machine, the remote is `s3://bucket/prefix` and the resume line gains `--from s3://bucket/prefix` when the other side has no store yet. See [handoff](docs/guides/handoff.md).
+The handoff snaps (with the agent's session), secret-scans, pushes only what is new, and releases ownership in the same compare-and-swap that moves the ref. Resuming pulls, claims the ref, restores the folder at whatever path this machine uses, and places the session with its recorded paths rewritten. The printed receiver command carries the full repository id and `--ref`; for a `file://` remote it assumes the other machine mounts the same path (change only the `--from` URL if not), for `s3://` the other machine needs its own bucket credentials, and for custom SSH storage it prints a `RECEIVER_URL` template to replace with a URL the receiver can reach. See [handoff](docs/guides/handoff.md).
 
 ### Cleaning up and checking a store
 

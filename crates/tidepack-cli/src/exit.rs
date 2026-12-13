@@ -3,7 +3,7 @@
 use std::fmt;
 
 use tidepack_engine::EngineError;
-use tidepack_restore::RestoreError;
+use tidepack_restore::{GitLayout, RestoreError};
 use tidepack_store::{KeyError, StoreError};
 use tidepack_transport::SyncError;
 use tidepack_transport::proto::ErrorCode;
@@ -46,6 +46,25 @@ impl Hinted {
             code,
         })
     }
+}
+
+/// What to do when a checkout's Git metadata is outside it.
+pub const NOT_PORTABLE_HINT: &str = "make a standalone clone, re-apply your changes there, and run `tidepack init` in it; \
+     nothing was sent or claimed";
+
+/// The refusal for a non-portable checkout layout (exit 1).
+pub fn portable_refusal(layout: GitLayout) -> anyhow::Error {
+    let detail = match layout {
+        GitLayout::GitFile => ".git is a file: a linked worktree, submodule or separate git dir",
+        GitLayout::SharedCommonDir => ".git shares a common directory with another checkout",
+        GitLayout::Unsupported | GitLayout::NoGit | GitLayout::Standalone => {
+            ".git is not a regular directory"
+        }
+    };
+    Hinted::error(
+        format!("this checkout's Git metadata is outside it ({detail})"),
+        NOT_PORTABLE_HINT,
+    )
 }
 
 impl fmt::Display for Hinted {
@@ -197,6 +216,12 @@ pub fn hint(error: &anyhow::Error) -> Option<String> {
     for cause in error.chain() {
         if let Some(hinted) = cause.downcast_ref::<Hinted>() {
             return Some(hinted.hint.clone());
+        }
+        if matches!(
+            cause.downcast_ref::<RestoreError>(),
+            Some(RestoreError::NotPortable { .. })
+        ) {
+            return Some(NOT_PORTABLE_HINT.to_owned());
         }
         if let Some(restore) = cause.downcast_ref::<RestoreError>()
             && let Some(hint) = restore.hint()
@@ -374,6 +399,14 @@ mod tests {
                 "restore refused",
                 RestoreError::OutOfScopeLosses {
                     paths: vec![b".env".to_vec()],
+                }
+                .into(),
+                ERROR,
+            ),
+            (
+                "checkout not portable",
+                RestoreError::NotPortable {
+                    layout: GitLayout::GitFile,
                 }
                 .into(),
                 ERROR,
