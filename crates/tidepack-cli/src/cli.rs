@@ -102,6 +102,27 @@ pub enum Command {
     Ready(ReadyArgs),
     /// Enroll an SSH host's public key as a reader of this workspace
     Pair(PairArgs),
+    /// Inspect one local handoff or resume operation record
+    Operation(OperationArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct OperationArgs {
+    /// Show subcommand
+    #[command(subcommand)]
+    pub command: OperationCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OperationCommand {
+    /// Show one operation record; --refresh reconciles it with the remote authority
+    Show {
+        /// The operation id from prepare or resume output
+        id: String,
+        /// Read the remote authority and reconcile the record
+        #[arg(long)]
+        refresh: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -241,6 +262,16 @@ pub struct HandoffArgs {
     /// The exact session id to continue (needs --agent)
     #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
     pub session: Option<String>,
+    /// Prepare a reviewed handoff without sending anything
+    #[arg(long = "prepare", conflicts_with_all = ["apply", "allow_secret"])]
+    pub prepare: bool,
+    /// Apply a prepared handoff by operation id
+    #[arg(
+        long = "apply",
+        value_name = "OP_ID",
+        conflicts_with_all = ["remote", "ref_name", "message", "allow_secret", "agent", "session", "prepare"]
+    )]
+    pub apply: Option<String>,
 }
 
 fn session_id_arg(text: &str) -> Result<String, String> {
@@ -279,6 +310,21 @@ pub struct ResumeArgs {
     /// The exact session id to continue (needs --agent)
     #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
     pub session: Option<String>,
+    /// Refuse unless the pulled snapshot is exactly this id (from reviewed pickup arguments)
+    #[arg(long = "expect-snapshot", value_name = "SNAPSHOT_ID", value_parser = expect_snapshot_arg)]
+    pub expect_snapshot: Option<String>,
+}
+
+fn expect_snapshot_arg(text: &str) -> Result<String, String> {
+    let valid = text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if valid {
+        Ok(text.to_string())
+    } else {
+        Err("a snapshot id is 64 lower-case hex characters".to_string())
+    }
 }
 
 #[derive(Debug, Args)]

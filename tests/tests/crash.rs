@@ -373,3 +373,311 @@ fn crash_loop_500() {
         }
     }
 }
+
+/// `tidepack` built with both failpoints and the confirm seam, once.
+fn recovery_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(|| workspace.join("target"), PathBuf::from)
+            .join("recovery");
+        let status = Command::new(env!("CARGO"))
+            .current_dir(workspace)
+            .args([
+                "build",
+                "--quiet",
+                "-p",
+                "tidepack-cli",
+                "--features",
+                "failpoints,confirm-env",
+            ])
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "building the recovery binary failed");
+        target.join("debug").join("tidepack")
+    })
+}
+
+fn rec_run(env: &TestEnv, dir: &Path, args: &[&str], failpoint: Option<&str>) -> Output {
+    let mut command = env.command(recovery_binary());
+    command
+        .current_dir(dir)
+        .args(args)
+        .env("TIDEPACK_TEST_CONFIRM", "yes");
+    if let Some(name) = failpoint {
+        command.env("TIDEPACK_FAILPOINT", name);
+    }
+    command.output().unwrap()
+}
+
+fn rec_ok(env: &TestEnv, dir: &Path, args: &[&str]) -> String {
+    let output = rec_run(env, dir, args, None);
+    assert!(
+        output.status.success(),
+        "tidepack {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn rec_json(env: &TestEnv, dir: &Path, args: &[&str]) -> Value {
+    let mut all = args.to_vec();
+    all.push("--json");
+    serde_json::from_str(&rec_ok(env, dir, &all)).unwrap()
+}
+
+fn rec_machine(env: &TestEnv, id: u128, name: &str) {
+    let config = env.paths().config_dir().to_path_buf();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("machine.toml"),
+        format!("id = \"{id:032x}\"\nname = \"{name}\"\n"),
+    )
+    .unwrap();
+}
+
+fn encode_ws(ws: &Path) -> String {
+    ws.as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                *byte as char
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// A laptop/desk pair over a file remote with one session, plus its
+/// prepared operation id. Returns (laptop, desk, laptop ws, repo, url, op).
+fn recovery_pair() -> (TestEnv, TestEnv, PathBuf, String, String, String) {
+    let laptop = TestEnv::new();
+    let desk = TestEnv::new();
+    rec_machine(&laptop, 0x11, "laptop");
+    rec_machine(&desk, 0x22, "desk");
+    let ws = laptop.workspace("shop-api");
+    fs::write(ws.join("a.txt"), b"one\n").unwrap();
+    let folder = laptop
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encode_ws(&ws));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("sid-1.jsonl"),
+        format!(
+            "{{\"sessionId\":\"sid-1\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"x\"}}}}\n",
+            ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let started = rec_json(&laptop, &ws, &["init"]);
+    let repo = started["repository"].as_str().unwrap().to_owned();
+    let desk_key = rec_ok(&desk, desk.root(), &["key", "show"]);
+    rec_ok(&laptop, &ws, &["key", "add", desk_key.trim()]);
+    let url = format!("file://{}", laptop.root().join("remote").display());
+    rec_ok(&laptop, &ws, &["remote", "add", "store", &url]);
+    let prepared = rec_json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+    let op = prepared["operation_id"].as_str().unwrap().to_owned();
+    (laptop, desk, ws, repo, url, op)
+}
+
+/// Interrupted reviewed transfers: crash after the sending intent,
+/// after the CAS but before its record, after the claim but before
+/// restore, and after restore but before import; plus a corrupt
+/// journal. Every restart reconciles by reading, never by repeating
+/// an ownership transition.
+#[test]
+fn handoff_recovery_table() {
+    // Crash after the sending intent, before anything was sent.
+    {
+        let (laptop, _desk, ws, repo, _url, op) = recovery_pair();
+        let crashed = rec_run(
+            &laptop,
+            &ws,
+            &["handoff", "--apply", &op],
+            Some("handoff.after_sending_intent"),
+        );
+        assert_eq!(
+            crashed.status.signal(),
+            Some(6),
+            "not aborted at the intent"
+        );
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        let shown = rec_json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(shown["stage"], "sending");
+        let refreshed = rec_json(&laptop, &ws, &["operation", "show", &op, "--refresh"]);
+        assert_eq!(refreshed["stage"], "aborted");
+        assert_eq!(refreshed["refreshed"], true);
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+    }
+
+    // Crash after the CAS landed but before its record: refresh
+    // reconciles to Released, and re-applying refuses as terminal.
+    {
+        let (laptop, _desk, ws, repo, _url, op) = recovery_pair();
+        let crashed = rec_run(
+            &laptop,
+            &ws,
+            &["handoff", "--apply", &op],
+            Some("handoff.after_cas_before_record"),
+        );
+        assert_eq!(
+            crashed.status.signal(),
+            Some(6),
+            "not aborted after the CAS"
+        );
+        let shown = rec_json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(shown["stage"], "sending");
+        let refreshed = rec_json(&laptop, &ws, &["operation", "show", &op, "--refresh"]);
+        assert_eq!(refreshed["stage"], "released");
+        assert_eq!(refreshed["achieved"]["version"], 1);
+        assert_eq!(refreshed["achieved"]["fence"], 1);
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let main = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(main["version"], 1);
+        assert_eq!(main["fence"], 1);
+        assert_eq!(main["owner"], Value::Null);
+        let again = rec_run(&laptop, &ws, &["handoff", "--apply", &op], None);
+        assert_eq!(again.status.code(), Some(1));
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        assert_eq!(
+            refs["refs"].as_array().unwrap()[0]["version"],
+            1,
+            "re-apply moved the ref again"
+        );
+        let _ = repo;
+    }
+
+    // Crash after the claim, before restore: nothing restored yet,
+    // ownership already moved; a plain retry finishes the transfer.
+    {
+        let (laptop, desk, ws, repo, url, op) = recovery_pair();
+        rec_json(&laptop, &ws, &["handoff", "--apply", &op]);
+        let desk_ws = desk.root().join("ws").join("copy");
+        let crashed = rec_run(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+            ],
+            Some("resume.after_claim_before_restore"),
+        );
+        assert_eq!(crashed.status.signal(), Some(6), "not aborted after claim");
+        assert!(!desk_ws.join("a.txt").exists());
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let main = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(main["owner_name"], "desk");
+        rec_ok(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+        let session = desk
+            .paths()
+            .claude_config_dir()
+            .join("projects")
+            .join(encode_ws(&desk_ws))
+            .join("sid-1.jsonl");
+        assert!(session.is_file(), "session not imported on retry");
+    }
+
+    // Crash after restore, before import: files are back, sessions are
+    // not; the retry imports them without claiming again.
+    {
+        let (laptop, desk, ws, repo, url, op) = recovery_pair();
+        rec_json(&laptop, &ws, &["handoff", "--apply", &op]);
+        let desk_ws = desk.root().join("ws").join("copy");
+        let crashed = rec_run(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+            ],
+            Some("resume.after_restore_before_import"),
+        );
+        assert_eq!(
+            crashed.status.signal(),
+            Some(6),
+            "not aborted after restore"
+        );
+        assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+        let session = desk
+            .paths()
+            .claude_config_dir()
+            .join("projects")
+            .join(encode_ws(&desk_ws))
+            .join("sid-1.jsonl");
+        assert!(!session.exists(), "session imported before the crash point");
+        rec_ok(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+            ],
+        );
+        assert!(session.is_file(), "session not imported on retry");
+        let text = fs::read_to_string(&session).unwrap();
+        assert!(
+            text.contains(&desk_ws.to_string_lossy().into_owned()),
+            "{text}"
+        );
+    }
+
+    // A corrupt journal refuses by name and acts on nothing.
+    {
+        let (laptop, _desk, ws, repo, _url, op) = recovery_pair();
+        let path = laptop
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op}.json"));
+        fs::write(&path, "{").unwrap();
+        let output = rec_run(&laptop, &ws, &["operation", "show", &op], None);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("operations"), "{stderr}");
+        assert!(output.stdout.is_empty());
+    }
+}

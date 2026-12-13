@@ -18,6 +18,10 @@ pub const FAILPOINTS: &[&str] = &[
     "remote_gc.before_detach",
     "remote_gc.after_detach",
     "remote_gc.after_reap_entry",
+    "handoff.after_sending_intent",
+    "handoff.after_cas_before_record",
+    "resume.after_claim_before_restore",
+    "resume.after_restore_before_import",
 ];
 
 #[cfg(feature = "failpoints")]

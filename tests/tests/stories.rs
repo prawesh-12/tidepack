@@ -92,6 +92,57 @@ fn json(env: &TestEnv, dir: &Path, args: &[&str]) -> Value {
     serde_json::from_str(&ok(env, dir, &all)).unwrap()
 }
 
+/// `tidepack` built with the test-only confirm seam, once per process.
+fn confirm_binary() -> &'static Path {
+    static BINARY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BINARY.get_or_init(|| {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map_or_else(|| workspace.join("target"), PathBuf::from)
+            .join("confirm-env");
+        let status = std::process::Command::new(env!("CARGO"))
+            .current_dir(workspace)
+            .args([
+                "build",
+                "--quiet",
+                "-p",
+                "tidepack-cli",
+                "--features",
+                "confirm-env",
+            ])
+            .arg("--target-dir")
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "building tidepack with confirm-env failed"
+        );
+        target.join("debug").join("tidepack")
+    })
+}
+
+fn run_confirm(env: &TestEnv, dir: &Path, args: &[&str], answer: &str) -> Output {
+    env.command(confirm_binary())
+        .current_dir(dir)
+        .args(args)
+        .env("TIDEPACK_TEST_CONFIRM", answer)
+        .output()
+        .unwrap()
+}
+
+fn json_confirm(env: &TestEnv, dir: &Path, args: &[&str], answer: &str) -> Value {
+    let mut all = args.to_vec();
+    all.push("--json");
+    let output = run_confirm(env, dir, &all, answer);
+    assert!(
+        output.status.success(),
+        "tidepack {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap()
+}
+
 /// Give this simulated machine a display name (both test machines share
 /// one real host, whose name would otherwise be identical).
 fn set_machine_name(env: &TestEnv, name: &str) {
@@ -403,6 +454,79 @@ fn story_handoff_and_back() {
         .filter_map(|entry| entry["name"].as_str())
         .collect();
     assert!(fork_names.contains(&"fork/returned"), "{fork_names:?}");
+
+    // Reviewed leg: prepare and apply bind the exact snapshot, the
+    // pickup carries --expect-snapshot, and edits made on the laptop
+    // while the desk works survive on a side ref when work returns.
+    write_file(&ws, "a.txt", b"reviewed work\n");
+    write_file(&ws, "staged.txt", b"staged\n");
+    let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+    assert_eq!(prepared["state"], "prepared");
+    let op = prepared["operation_id"].as_str().unwrap().to_owned();
+    let reviewed_snapshot = prepared["snapshot"].clone();
+    let applied = json_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+    assert_eq!(applied["released"], true);
+    assert_eq!(applied["snapshot"], reviewed_snapshot);
+    let reviewed_pickup: Vec<String> = applied["resume_argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|word| word.as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        reviewed_pickup.windows(2).any(|pair| pair
+            == [
+                "--expect-snapshot".to_string(),
+                reviewed_snapshot.as_str().unwrap().to_string()
+            ]),
+        "{reviewed_pickup:?}"
+    );
+
+    let desk_reviewed = desk.workspace("shop-api reviewed");
+    let mut review_args = reviewed_pickup.clone();
+    review_args.push("--to".to_string());
+    review_args.push(desk_reviewed.to_string_lossy().into_owned());
+    let review_refs: Vec<&str> = review_args.iter().map(String::as_str).collect();
+    ok(&desk, desk.root(), &review_refs);
+    assert_eq!(
+        fs::read(desk_reviewed.join("a.txt")).unwrap(),
+        b"reviewed work\n"
+    );
+    assert_eq!(
+        fs::read(desk_reviewed.join("staged.txt")).unwrap(),
+        b"staged\n"
+    );
+
+    // Local-only laptop edits while the desk works.
+    write_file(&ws, "a.txt", b"laptop local\n");
+    write_file(&ws, "local-only.txt", b"keep me\n");
+
+    write_file(&desk_reviewed, "a.txt", b"returned work\n");
+    json(&desk, &desk_reviewed, &["handoff", "store"]);
+    let back = json(&laptop, &ws, &["resume", "shop-api"]);
+    let saved_ref = back["saved_ref"].as_str().unwrap().to_owned();
+    assert_eq!(fs::read(ws.join("a.txt")).unwrap(), b"returned work\n");
+    assert!(!ws.join("local-only.txt").exists());
+    let recovered = laptop.root().join("ws").join("recovered-reviewed");
+    ok(
+        &laptop,
+        &ws,
+        &[
+            "fork",
+            "reviewed-saved",
+            &saved_ref,
+            "--to",
+            recovered.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        fs::read(recovered.join("local-only.txt")).unwrap(),
+        b"keep me\n"
+    );
+    assert_eq!(
+        fs::read(recovered.join("a.txt")).unwrap(),
+        b"laptop local\n"
+    );
     let _ = session;
 }
 
@@ -1207,6 +1331,233 @@ fn session_selection_table() {
     assert!(stderr.contains("changed"), "{stderr}");
 }
 
+fn operation_record(env: &TestEnv, repo: &str, op: &str) -> Value {
+    let path = env
+        .paths()
+        .state_dir()
+        .join("operations")
+        .join(repo)
+        .join(format!("{op}.json"));
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Reviewed-preparation rows: prepare sends nothing and leaves a local
+/// recovery snapshot, blocked scans reveal no secret and leave no
+/// plan, changed inputs/remote/expired/declined applies refuse without
+/// releasing, and concurrent applies release exactly once.
+#[test]
+fn prepare_handoff_table() {
+    let scenario = || {
+        let laptop = TestEnv::new();
+        let desk = TestEnv::new();
+        set_machine_name(&laptop, "laptop");
+        set_machine_name(&desk, "desk");
+        let ws = laptop.workspace("shop-api");
+        write_file(&ws, "a.txt", b"one\n");
+        let started = json(&laptop, &ws, &["init"]);
+        let repo = started["repository"].as_str().unwrap().to_owned();
+        let desk_key = ok(&desk, desk.root(), &["key", "show"]);
+        ok(&laptop, &ws, &["key", "add", desk_key.trim()]);
+        let url = format!("file://{}", laptop.root().join("remote").display());
+        ok(&laptop, &ws, &["remote", "add", "store", &url]);
+        (laptop, desk, ws, repo, url)
+    };
+
+    // Happy path: prepare sends nothing, apply releases exactly once.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        assert_eq!(prepared["state"], "prepared");
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        assert_eq!(op.len(), 32);
+        let snapshot = prepared["snapshot"].as_str().unwrap().to_owned();
+        let log = json(&laptop, &ws, &["log"]);
+        assert!(
+            log["snapshots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == snapshot),
+            "prepare left no local recovery snapshot: {log}"
+        );
+        assert!(
+            !laptop.root().join("remote").join(&repo).exists(),
+            "prepare created the remote repository"
+        );
+        let shown = json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(shown["stage"], "prepared");
+        assert_eq!(shown["expected"]["kind"], "absent");
+        assert_eq!(shown["next_action"], "apply");
+
+        let applied = json_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        assert_eq!(applied["released"], true);
+        assert_eq!(applied["operation_id"], op);
+        let refs = json(&laptop, &ws, &["refs", "store"]);
+        let main = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(main["version"], 1);
+        assert_eq!(main["fence"], 1);
+        assert_eq!(main["owner"], Value::Null);
+        let shown = json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(shown["stage"], "released");
+        assert_eq!(shown["achieved"]["version"], 1);
+        // Pickup carries the reviewed snapshot guard.
+        let argv: Vec<String> = applied["resume_argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|word| word.as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--expect-snapshot".to_string(), snapshot.clone()]),
+            "{argv:?}"
+        );
+    }
+
+    // Edited after prepare: apply refuses, nothing is sent.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        write_file(&ws, "a.txt", b"edited after prepare\n");
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("changed since prepare"), "{stderr}");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Aborted");
+        assert_eq!(record["reason"], "inputs_changed");
+    }
+
+    // Remote moved after prepare: the expectation refuses the apply.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        json(&laptop, &ws, &["push"]);
+        let before = main_ref(&laptop, &ws);
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("moved since it was reviewed"), "{stderr}");
+        assert_eq!(main_ref(&laptop, &ws), before);
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["reason"], "remote_moved");
+    }
+
+    // Expired and declined plans mutate nothing on the remote.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let path = laptop
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op}.json"));
+        let mut value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        value["expires_at_ms"] = Value::from(1);
+        fs::write(&path, value.to_string()).unwrap();
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("expired"), "{stderr}");
+        assert_eq!(operation_record(&laptop, &repo, &op)["stage"], "Expired");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+    }
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "no");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("declined"), "{stderr}");
+        assert_eq!(operation_record(&laptop, &repo, &op)["reason"], "declined");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+    }
+
+    // Concurrent applies: exactly one release lands.
+    {
+        let (laptop, _desk, ws, _repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let outputs: Vec<Output> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        run_confirm(&laptop, &ws, &["handoff", "--apply", &op, "--json"], "yes")
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wins = outputs
+            .iter()
+            .filter(|output| output.status.success())
+            .count();
+        assert_eq!(wins, 1, "{outputs:?}");
+        let refs = json(&laptop, &ws, &["refs", "store"]);
+        let main = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(main["version"], 1);
+        assert_eq!(main["fence"], 1);
+    }
+
+    // Unknown ids and flag conflicts refuse before anything runs.
+    {
+        let (laptop, _desk, ws, _repo, _url) = scenario();
+        let output = run_confirm(
+            &laptop,
+            &ws,
+            &["handoff", "--apply", &"0".repeat(32)],
+            "yes",
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let output = run(&laptop, &ws, &["handoff", "store", "--apply", "abc"]);
+        assert_eq!(output.status.code(), Some(2));
+    }
+
+    // A blocked scan leaves no usable plan and reveals no secret.
+    {
+        let laptop = TestEnv::new();
+        set_machine_name(&laptop, "laptop");
+        let ws = laptop.workspace("shop-api");
+        let fake = format!("{}{}", "AKIA", "A".repeat(16));
+        write_file(
+            &ws,
+            "key.txt",
+            format!("aws_access_key_id = {fake}\n").as_bytes(),
+        );
+        let started = json(&laptop, &ws, &["init"]);
+        let repo = started["repository"].as_str().unwrap().to_owned();
+        let url = format!("file://{}", laptop.root().join("remote").display());
+        ok(&laptop, &ws, &["remote", "add", "store", &url]);
+        let output = run(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(5), "{stderr}");
+        assert!(!stderr.contains(&fake), "secret leaked: {stderr}");
+        let ops_dir = laptop.paths().state_dir().join("operations").join(&repo);
+        let count = fs::read_dir(&ops_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(count, 0, "blocked prepare left a plan behind");
+    }
+}
+
 #[test]
 fn resume_finds_store_by_name() {
     let laptop = TestEnv::new();
@@ -1533,6 +1884,47 @@ fn handoff_releases_in_same_cas() {
     assert_eq!(main["fence"], 1);
     assert_eq!(main["owner"], Value::Null);
     assert_eq!(main["snapshot"], handed["snapshot"]);
+
+    // A reviewed apply rides exactly one CAS from the expectation.
+    // (After the release above this machine must take the ref again
+    // before its snapshots land on main rather than a side ref.)
+    let taken = json(&env, &ws, &["take", "store"]);
+    write_file(&ws, "a.txt", b"three\n");
+    let prepared = json(&env, &ws, &["handoff", "store", "--prepare"]);
+    let op = prepared["operation_id"].as_str().unwrap().to_owned();
+    let reviewed = prepared["snapshot"].clone();
+    let applied = json_confirm(&env, &ws, &["handoff", "--apply", &op], "yes");
+    assert_eq!(applied["released"], true);
+    assert_eq!(applied["snapshot"], reviewed);
+    let refs = json(&env, &ws, &["refs", "store"]);
+    let main = refs["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "main")
+        .unwrap()
+        .clone();
+    assert_eq!(main["version"], taken["version"].as_u64().unwrap() + 1);
+    assert_eq!(main["fence"], taken["fence"].as_u64().unwrap() + 1);
+    assert_eq!(main["owner"], Value::Null);
+    assert_eq!(main["snapshot"], reviewed);
+
+    // An intervening push between prepare and apply refuses the old
+    // plan without moving the ref again.
+    json(&env, &ws, &["take", "store"]);
+    write_file(&ws, "a.txt", b"four\n");
+    let prepared2 = json(&env, &ws, &["handoff", "store", "--prepare"]);
+    let op2 = prepared2["operation_id"].as_str().unwrap().to_owned();
+    json(&env, &ws, &["push"]);
+    let before = json(&env, &ws, &["refs", "store"]);
+    let output = run_confirm(&env, &ws, &["handoff", "--apply", &op2], "yes");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("moved since it was reviewed"), "{stderr}");
+    assert_eq!(json(&env, &ws, &["refs", "store"]), before);
+    let shown = json(&env, &ws, &["operation", "show", &op2]);
+    assert_eq!(shown["stage"], "aborted");
+    assert_eq!(shown["reason"], "remote_moved");
 }
 
 /// Run Git to build a fixture. Production code never runs Git; this only

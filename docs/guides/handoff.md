@@ -64,6 +64,32 @@ hint: make a standalone clone, re-apply your changes there, and run `tidepack in
 
 The same refusal covers a `.git` directory that shares a common directory with another checkout and a `.git` symlink. Classification looks at the root `.git` entry itself (on disk for `handoff`, in the recorded snapshot for `fork` and `resume`) and never runs Git or follows the link. Ordinary `snap`, `push` and `pull`, and `restore` into the original folder, are unaffected — a linked worktree is still fine to back up on the machine that holds its metadata. Git alternates, submodules, LFS and sparse checkout are not inspected.
 
+## Reviewed handoffs and recovery
+
+For a move you want reviewed before anything is sent, prepare and apply are separate commands bound to one exact snapshot:
+
+```sh
+tidepack handoff devbox --prepare          # snapshot + scan + read remote; sends nothing
+tidepack handoff --apply <operation-id>    # in a terminal; revalidates, then sends and releases
+```
+
+Prepare shows the snapshot, what differs from the devbox copy, the eligible conversation, the readers, the observed remote version/fence/owner, and the 15-minute expiry. Apply re-checks the folder and session bytes against that snapshot, re-scans, compares the remote ref with the reviewed expectation, and asks once on the terminal. If anything reviewed changed — files, session bytes, the remote ref — apply refuses (exit 3) and releases nothing; prepare again. Recent edits made after apply's own check are reported locally, never silently included. If the CAS refuses after encrypted packs were uploaded, those bytes stay on the remote (they were already authorised); the ref simply does not move.
+
+Each side keeps a local operation record, inspectable any time with `tidepack operation show <id>` (add `--refresh` to reconcile against the remote authority by reading it):
+
+| Last durable evidence | What `operation show --refresh` may do next |
+|---|---|
+| `Prepared`, still valid | Apply may proceed after revalidation and confirmation. |
+| `Sending`, authority unreachable | Stays unknown. Print the id, wait, check again. Never retry blind. |
+| `Sending`, authority unchanged | Revalidate everything, then retry the apply explicitly. |
+| `Sending`, exact released successor seen | Report the release and mirror it locally. Do not send another release. |
+| `Sending`, same snapshot but different fence/owner | Show the observed ownership; the outcome stays ambiguous. |
+| `Claiming`, expected successor owned here | Recheck locally before continuing with the restore and import. |
+| `Restored`, import incomplete, same owner | Finish only the remaining imports, rechecking conflicts. No second claim. |
+| `Released` / `Imported` | Historical record only; repeating the command mutates nothing. |
+
+The receiver's printed pickup command from a reviewed handoff also carries `--expect-snapshot`, so a receiver whose ref head moved in the meantime refuses (exit 3) instead of claiming a snapshot nobody reviewed.
+
 ## While you're away
 
 After a handoff, snapshots on the machine you left go to a side ref such as `main@laptop-1` (you'll be told once). Nothing is lost and nothing is merged: when you resume back, `main` takes the other machine's line and your side ref keeps yours, ready to diff.

@@ -31,7 +31,7 @@ pub use index::{RefreshReport, check_remote_ref, read_remote_ref, refresh_index}
 pub use local::LocalRemote;
 pub use owner::{ListedRef, OwnerReport, change_owner, list_remote_refs};
 pub use pull::{PullOutcome, PullReport, pull};
-pub use push::{PushOptions, PushReport, push};
+pub use push::{PushOptions, PushReport, RemoteExpect, push};
 pub use remote::{PROTOCOL, PackPage, Remote, RemoteInfo};
 pub use s3::S3Remote;
 pub use serve::{ServeError, ServeOptions, serve};

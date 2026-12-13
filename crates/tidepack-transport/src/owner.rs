@@ -43,6 +43,7 @@ pub async fn change_owner(
     target: &SyncTarget<'_>,
     change: OwnerChange,
     force: bool,
+    expect: Option<&crate::push::RemoteExpect>,
 ) -> Result<OwnerReport> {
     let name = target.ref_name;
     if name.is_side() {
@@ -58,6 +59,9 @@ pub async fn change_owner(
                 name: name.to_string(),
             }
         })?;
+    if let Some(expect) = expect {
+        crate::push::check_remote_expect(expect, Some(&current))?;
+    }
     let held = crate::index::seen_remote_ref(store, target.remote_name, name)?
         .map_or(0, |seen| seen.fence);
     let previous_owner_name = current.owner.as_ref().and(current.owner_name.clone());

@@ -196,15 +196,27 @@ pub(crate) fn remote_for(
             format!("fix its url in {CONFIG_FILE}, or remove and add it again"),
         )
     })?;
+    let remote = connect_url(_context, &url, crypto, section.remote_bin.clone())?;
+    Ok((url, remote))
+}
+
+/// Connect to an already-parsed remote URL (used by `remote_for` and by
+/// operation refresh, which follows the record's own endpoint).
+pub(crate) fn connect_url(
+    _context: &Context,
+    url: &RemoteUrl,
+    crypto: Arc<RepoCrypto>,
+    remote_bin: Option<String>,
+) -> Result<Arc<dyn Remote>> {
     let options = ConnectOptions {
         ssh_command: std::env::var("TIDEPACK_SSH_COMMAND")
             .ok()
             .filter(|value| !value.trim().is_empty()),
-        remote_bin: section.remote_bin.clone(),
+        remote_bin,
         local_bin: Some(std::env::current_exe().context("cannot find this tidepack binary")?),
         crypto: Some(crypto),
     };
-    Ok((url.clone(), connect(&url, &options)?))
+    Ok(connect(url, &options)?)
 }
 
 /// Scan what this push would send, against what the remote last had.
@@ -477,6 +489,7 @@ pub fn take_command(context: &Context, args: TakeArgs) -> Result<()> {
                 lease_ms: DEFAULT_LEASE_MS,
             },
             args.force,
+            None,
         )
         .await;
         let _ = session.remote.close().await;

@@ -79,6 +79,50 @@ pub fn pairing_path(state_dir: &Path, repo_id: &RepoId, name: &str) -> PathBuf {
         .join(format!("{name}.json"))
 }
 
+struct EnvelopeExpect<'a> {
+    kind: &'a str,
+    repo_id: &'a RepoId,
+    machine_id: &'a str,
+}
+
+fn check_envelope(
+    path: &Path,
+    v: u32,
+    kind: &str,
+    record_repo: &str,
+    record_machine: &str,
+    expected: &EnvelopeExpect<'_>,
+) -> Result<()> {
+    let expected_kind = expected.kind;
+    let repo_id = expected.repo_id;
+    let machine_id = expected.machine_id;
+    if v != 1 {
+        return Err(state_error(
+            path,
+            &format!("unknown version {v} (expected 1)"),
+        ));
+    }
+    if kind != expected_kind {
+        return Err(state_error(
+            path,
+            &format!("wrong kind {kind:?} (expected {expected_kind:?})"),
+        ));
+    }
+    if record_repo != repo_id.to_string() {
+        return Err(state_error(
+            path,
+            &format!("for repository {record_repo}, not {repo_id}"),
+        ));
+    }
+    if record_machine != machine_id {
+        return Err(state_error(
+            path,
+            &format!("for machine {record_machine}, not this machine"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn read_pairing(
     paths: &Paths,
     repo_id: &RepoId,
@@ -89,35 +133,278 @@ pub fn read_pairing(
     let Some(file) = read_json::<PairingFile>(&path)? else {
         return Ok(None);
     };
-    if file.v != 1 {
-        return Err(state_error(
-            &path,
-            &format!("unknown version {} (expected 1)", file.v),
-        ));
-    }
-    if file.kind != "pairing" {
-        return Err(state_error(
-            &path,
-            &format!("wrong kind {:?} (expected \"pairing\")", file.kind),
-        ));
-    }
-    if file.repo_id != repo_id.to_string() {
-        return Err(state_error(
-            &path,
-            &format!("for repository {}, not {repo_id}", file.repo_id),
-        ));
-    }
-    if file.machine_id != machine_id {
-        return Err(state_error(
-            &path,
-            &format!("for machine {}, not this machine", file.machine_id),
-        ));
-    }
+    check_envelope(
+        &path,
+        file.v,
+        &file.kind,
+        &file.repo_id,
+        &file.machine_id,
+        &EnvelopeExpect {
+            kind: "pairing",
+            repo_id,
+            machine_id,
+        },
+    )?;
     Ok(Some(file))
 }
 
 pub fn write_pairing_durable(path: &Path, file: &PairingFile) -> Result<()> {
     write_json(path, file, true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Direction {
+    Send,
+    Receive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stage {
+    Prepared,
+    Sending,
+    OutcomeUnknown,
+    Released,
+    Claiming,
+    Claimed,
+    Restored,
+    Imported,
+    Aborted,
+    Expired,
+}
+
+impl Stage {
+    fn can_move_to(self, next: Stage) -> bool {
+        use Stage::*;
+        self == next
+            || matches!(
+                (self, next),
+                (Prepared, Sending | Expired | Aborted)
+                    | (Sending, Released | OutcomeUnknown | Aborted)
+                    | (OutcomeUnknown, Released | Aborted)
+                    | (Claiming, Claimed | Aborted)
+                    | (Claimed, Restored | Aborted)
+                    | (Restored, Imported | Aborted)
+            )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ExpectRecord {
+    Absent,
+    At {
+        version: u64,
+        fence: u64,
+        snapshot: String,
+        owner: Option<String>,
+    },
+}
+
+impl ExpectRecord {
+    pub fn from_transport(expect: &tidepack_transport::RemoteExpect) -> Self {
+        match expect {
+            tidepack_transport::RemoteExpect::Absent => Self::Absent,
+            tidepack_transport::RemoteExpect::At {
+                version,
+                fence,
+                snapshot,
+                owner,
+            } => Self::At {
+                version: *version,
+                fence: *fence,
+                snapshot: snapshot.to_string(),
+                owner: owner.clone(),
+            },
+        }
+    }
+
+    pub fn to_transport(&self) -> Result<tidepack_transport::RemoteExpect> {
+        Ok(match self {
+            Self::Absent => tidepack_transport::RemoteExpect::Absent,
+            Self::At {
+                version,
+                fence,
+                snapshot,
+                owner,
+            } => tidepack_transport::RemoteExpect::At {
+                version: *version,
+                fence: *fence,
+                snapshot: snapshot
+                    .parse()
+                    .context("operation record holds a bad snapshot id")?,
+                owner: owner.clone(),
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    pub agent: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Achieved {
+    pub version: u64,
+    pub fence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutPath {
+    pub path: String,
+    pub path_b64: String,
+}
+
+impl CheckoutPath {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        use data_encoding::BASE64;
+        Self {
+            path: crate::output::path(bytes),
+            path_b64: BASE64.encode(bytes),
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        use data_encoding::BASE64;
+        BASE64.decode(self.path_b64.as_bytes()).unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationFile {
+    pub v: u32,
+    pub kind: String,
+    pub repo_id: String,
+    pub machine_id: String,
+    pub id: String,
+    pub direction: Direction,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub stage: Stage,
+    pub ref_name: String,
+    pub snapshot: String,
+    pub checkout: CheckoutPath,
+    pub session: Option<SessionRecord>,
+    pub remote_name: String,
+    pub remote_url: String,
+    pub key_ids: Vec<String>,
+    pub expected: ExpectRecord,
+    pub achieved: Option<Achieved>,
+    pub saved_ref: Option<String>,
+    pub reason: Option<String>,
+}
+
+pub fn operation_path(state_dir: &Path, repo_id: &RepoId, op_id: &str) -> PathBuf {
+    state_dir
+        .join("operations")
+        .join(repo_id.to_string())
+        .join(format!("{op_id}.json"))
+}
+
+pub fn new_operation_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
+    Ok(hex::encode(bytes))
+}
+
+pub fn read_operation(
+    paths: &Paths,
+    repo_id: &RepoId,
+    machine_id: &str,
+    op_id: &str,
+) -> Result<Option<OperationFile>> {
+    let path = operation_path(paths.state_dir(), repo_id, op_id);
+    let Some(file) = read_json::<OperationFile>(&path)? else {
+        return Ok(None);
+    };
+    check_envelope(
+        &path,
+        file.v,
+        &file.kind,
+        &file.repo_id,
+        &file.machine_id,
+        &EnvelopeExpect {
+            kind: "operation",
+            repo_id,
+            machine_id,
+        },
+    )?;
+    if file.id != op_id {
+        return Err(state_error(&path, "its id does not match its file name"));
+    }
+    Ok(Some(file))
+}
+
+pub fn write_operation_durable(path: &Path, file: &OperationFile) -> Result<()> {
+    if let Some(existing) = read_json::<OperationFile>(path)? {
+        let allowed = existing.stage.can_move_to(file.stage);
+        debug_assert!(allowed, "illegal operation stage transition");
+        if !allowed {
+            return Err(Hinted::error(
+                format!(
+                    "operation {} cannot move from {:?} to {:?}",
+                    file.id, existing.stage, file.stage
+                ),
+                "inspect it with `tidepack operation show`; nothing was changed",
+            ));
+        }
+    } else if !matches!(file.stage, Stage::Prepared | Stage::Claiming) {
+        return Err(Hinted::error(
+            format!("operation {} cannot start at {:?}", file.id, file.stage),
+            "inspect it with `tidepack operation show`; nothing was changed",
+        ));
+    }
+    write_json(path, file, true)
+}
+
+/// Serialise apply and recovery for one repository. Lock order:
+/// this lock first, then any store lock; never held across a prompt
+/// by callers that prompt before locking the store.
+pub fn operation_lock(paths: &Paths, repo_id: &RepoId) -> Result<tidepack_store::StoreLock> {
+    let dir = paths
+        .state_dir()
+        .join("operations")
+        .join(repo_id.to_string());
+    ensure_dir(&dir)?;
+    tidepack_store::StoreLock::acquire(&dir.join(".lock"), tidepack_store::lock::LOCK_TIMEOUT)
+        .context("cannot lock operations for this repository")
+}
+
+/// Drop terminal records older than 30 days for one repository.
+pub fn prune_operations(paths: &Paths, repo_id: &RepoId, now_ms: u64) {
+    let dir = paths
+        .state_dir()
+        .join("operations")
+        .join(repo_id.to_string());
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let stage = value
+            .get("stage")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let created = value
+            .get("created_at_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_default();
+        let terminal = matches!(stage, "Released" | "Imported" | "Aborted" | "Expired");
+        if terminal && now_ms.saturating_sub(created) > 30 * 24 * 60 * 60 * 1000 {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Temp file plus rename without fsync, for records a later hook
@@ -155,6 +442,18 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         .map_err(|error| state_error(path, &error.to_string()))
 }
 
+fn ensure_dir(dir: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIR_MODE)
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))?;
+    if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+        return Err(state_error(dir, "it is a symlink"));
+    }
+    Ok(())
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T, durable: bool) -> Result<()> {
     let dir = path.parent().ok_or_else(|| {
         Hinted::error(
@@ -162,14 +461,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T, durable: bool) -> Result<()>
             "check the state directory setting",
         )
     })?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(DIR_MODE)
-        .create(dir)
-        .with_context(|| format!("cannot create {}", dir.display()))?;
-    if fs::symlink_metadata(dir)?.file_type().is_symlink() {
-        return Err(state_error(path, "its folder is a symlink"));
-    }
+    ensure_dir(dir)?;
     let bytes = serde_json::to_vec(value)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

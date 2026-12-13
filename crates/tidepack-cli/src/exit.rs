@@ -111,6 +111,7 @@ fn sync_code(error: &SyncError) -> Option<u8> {
         SyncError::Diverged { .. }
         | SyncError::HeadMoved { .. }
         | SyncError::Conflict { .. }
+        | SyncError::RemoteMoved { .. }
         | SyncError::Fenced { .. }
         | SyncError::OwnedElsewhere { .. } => Some(CONFLICT),
         SyncError::RemoteTampered { .. }
@@ -148,6 +149,9 @@ fn sync_hint(error: &SyncError) -> Option<String> {
         SyncError::Conflict { .. } => "someone pushed meanwhile: pull, then push again".to_owned(),
         SyncError::HeadMoved { .. } => {
             "a new snapshot landed meanwhile: run push again (it rescans first)".to_owned()
+        }
+        SyncError::RemoteMoved { .. } => {
+            "prepare or resume again from fresh instructions against the current ref".to_owned()
         }
         SyncError::Fenced { side_ref, .. } => match side_ref {
             Some(side) => format!(

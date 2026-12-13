@@ -26,7 +26,7 @@ pub const LEASE_TTL: Duration = Duration::from_secs(60 * 60);
 /// …and is renewed once it is this old.
 pub const LEASE_RENEW_AFTER: Duration = Duration::from_secs(20 * 60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushOptions {
     /// New packs are sealed near this many entry bytes.
     pub pack_target: u64,
@@ -49,6 +49,81 @@ pub struct PushOptions {
     /// Opportunistic renewal point during the upload loop, kept as a
     /// second path beside the background heartbeat.
     pub lease_renew_after: Duration,
+    /// A reviewed remote state this push must still find: checked
+    /// before any KEY file is published, again at the leased read, and
+    /// carried into the final CAS as its expected version.
+    pub expected_remote: Option<RemoteExpect>,
+}
+
+/// The reviewed state of a remote ref a guided operation binds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteExpect {
+    /// The repository or the ref does not exist yet.
+    Absent,
+    /// Exactly this record.
+    At {
+        version: u64,
+        fence: u64,
+        snapshot: ObjectId,
+        owner: Option<String>,
+    },
+}
+
+fn describe_expect(expect: &RemoteExpect) -> String {
+    match expect {
+        RemoteExpect::Absent => "absent".to_string(),
+        RemoteExpect::At {
+            version,
+            fence,
+            snapshot,
+            ..
+        } => format!(
+            "version {version}, fence {fence}, snapshot {}",
+            snapshot.short()
+        ),
+    }
+}
+
+fn describe_found(found: Option<&RefState>) -> String {
+    match found {
+        None => "absent".to_string(),
+        Some(state) => format!(
+            "version {}, fence {}, snapshot {}",
+            state.version,
+            state.fence,
+            state.snapshot.short()
+        ),
+    }
+}
+
+/// Compare a freshly read remote ref with a reviewed expectation.
+pub(crate) fn check_remote_expect(expect: &RemoteExpect, found: Option<&RefState>) -> Result<()> {
+    let matches = match (expect, found) {
+        (RemoteExpect::Absent, None) => true,
+        (
+            RemoteExpect::At {
+                version,
+                fence,
+                snapshot,
+                owner,
+            },
+            Some(state),
+        ) => {
+            state.version == *version
+                && state.fence == *fence
+                && state.snapshot == *snapshot
+                && state.owner.as_deref() == owner.as_deref()
+        }
+        _ => false,
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(SyncError::RemoteMoved {
+            expected: describe_expect(expect),
+            found: describe_found(found),
+        })
+    }
 }
 
 impl Default for PushOptions {
@@ -60,6 +135,7 @@ impl Default for PushOptions {
             expected_head: None,
             lease_ttl: LEASE_TTL,
             lease_renew_after: LEASE_RENEW_AFTER,
+            expected_remote: None,
         }
     }
 }
@@ -147,8 +223,22 @@ pub async fn push(
             name: target.ref_name.to_string(),
         });
     }
+    if let Some(expect) = &options.expected_remote {
+        // Check the reviewed state before publishing anything: the
+        // create=false hello and the checked read come first, and
+        // only a matching expectation reaches the KEY-uploading
+        // connect below.
+        let found = match connect(store, remote.as_ref(), false).await {
+            Ok(()) => {
+                read_remote_ref(store, remote.as_ref(), target.remote_name, target.ref_name).await?
+            }
+            Err(SyncError::NoRemoteRepo) => None,
+            Err(error) => return Err(error),
+        };
+        check_remote_expect(expect, found.as_ref())?;
+    }
     connect(store, remote.as_ref(), true).await?;
-    let mut lease = Leased::acquire(&remote, options).await?;
+    let mut lease = Leased::acquire(&remote, options.clone()).await?;
     let result = push_or_side(store, &remote, target, options, &local, &mut lease).await;
     lease.finish(remote.as_ref()).await;
     result
@@ -164,10 +254,27 @@ async fn push_or_side(
     local: &RefState,
     lease: &mut Leased,
 ) -> Result<PushReport> {
-    let owned = match push_leased(store, remote, target, options, local.snapshot, lease).await? {
+    let owned = match push_leased(
+        store,
+        remote,
+        target,
+        options.clone(),
+        local.snapshot,
+        lease,
+    )
+    .await?
+    {
         Pushed::Done(report) => return Ok(report),
         Pushed::Fenced(owned) => owned,
     };
+    // A reviewed push never redirects into a side-ref handoff: the
+    // movement is reported as the expectation failure it is.
+    if let Some(expect) = &options.expected_remote {
+        return Err(SyncError::RemoteMoved {
+            expected: describe_expect(expect),
+            found: describe_found(Some(&owned)),
+        });
+    }
     let owner_name = printable(owned.owner.as_ref().and(owned.owner_name.clone()));
     // A remote ref only ever moves forward, so a head this machine saw
     // there is still in its history: nothing needs keeping.
@@ -417,6 +524,9 @@ async fn push_leased(
     let held = crate::index::seen_remote_ref(store, target.remote_name, name)?
         .map_or(0, |seen| seen.fence);
     let remote_state = read_remote_ref(store, remote.as_ref(), target.remote_name, name).await?;
+    if let Some(expect) = &options.expected_remote {
+        check_remote_expect(expect, remote_state.as_ref())?;
+    }
     // When this store itself is the remote (a claim made locally, as
     // `resume` does there), the local ref's own ownership is the proof
     // of the held fence: no remote_refs row was ever written for it.

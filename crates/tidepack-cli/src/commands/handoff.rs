@@ -19,7 +19,8 @@ use tidepack_agents::{
 use tidepack_core::{Entry, ObjectId, RefName, Snapshot};
 use tidepack_engine::{Checkout, Engine, Machine, SnapMethod, SnapOptions, SnapOutcome};
 use tidepack_restore::{
-    GitLayout, RestoreOptions, apply_restore, live_layout, plan_restore, snapshot_layout,
+    DiffOptions, GitLayout, RestoreOptions, apply_restore, diff_trees, diff_with_folder,
+    live_layout, plan_restore, snapshot_layout,
 };
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{
@@ -28,9 +29,11 @@ use tidepack_store::{
 };
 use tidepack_transport::url::ConnectOptions;
 use tidepack_transport::{
-    PushOptions, Remote, RemoteUrl, S3Remote, SyncTarget, change_owner, connect, pull, push,
+    PushOptions, Remote, RemoteExpect, RemoteUrl, S3Remote, SyncError, SyncTarget, change_owner,
+    connect, pull, push, read_remote_ref,
 };
 
+use super::key::key_files;
 use super::snapshots;
 use super::sync;
 use crate::cli::{HandoffArgs, ResumeArgs};
@@ -38,6 +41,9 @@ use crate::config;
 use crate::context::Context;
 use crate::exit::{Hinted, portable_refusal};
 use crate::output;
+use crate::state::{
+    self, Achieved, CheckoutPath, Direction, ExpectRecord, OperationFile, SessionRecord, Stage,
+};
 
 /// Refuse a checkout whose Git metadata is outside it. Unreadable live
 /// metadata is refused as an unsupported layout, never treated as plain
@@ -254,10 +260,723 @@ fn preflight_conflicts(
     Ok(conflicts)
 }
 
+pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
+    if let Some(op_id) = &args.apply {
+        return apply_handoff(context, op_id);
+    }
+    if args.prepare {
+        return prepare_handoff(context, &args);
+    }
+    legacy_handoff(context, args)
+}
+
+fn abort_record(path: &Path, record: &mut OperationFile, reason: &str) {
+    record.stage = Stage::Aborted;
+    record.reason = Some(reason.to_string());
+    let _ = state::write_operation_durable(path, record);
+}
+
+fn owner_word(owner: &Option<String>, machine_id: &str) -> &'static str {
+    match owner.as_deref() {
+        None => "unowned",
+        Some(id) if id == machine_id => "self",
+        Some(_) => "other",
+    }
+}
+
+fn prepare_handoff(context: &Context, args: &HandoffArgs) -> Result<()> {
+    let workspace = config::discover(&context.start_dir()?)?;
+    guard_live(&workspace.root)?;
+    if let Some(text) = &args.ref_name {
+        let parsed = RefName::parse(text).map_err(|error| {
+            Hinted::error(
+                format!("'{text}' is not a ref name: {error}"),
+                "use lower-case letters, digits, '.', '_', '-' and '/'",
+            )
+        })?;
+        if parsed.is_side() {
+            return Err(Hinted::conflict(
+                "guided preparation cannot use a side ref",
+                "prepare the ref itself, after taking or pulling it",
+            ));
+        }
+    }
+    let choice = session_choice(&args.agent, &args.session)?;
+    let runtime = sync::runtime()?;
+    let _entered = runtime.enter();
+    let sync_args = crate::cli::SyncArgs {
+        remote: args.remote.clone(),
+        ref_name: args.ref_name.clone(),
+    };
+    let session = sync::start(context, &sync_args)?;
+    let opened = &session.opened;
+    let store = opened.engine.store();
+    if let Some(choice) = &choice {
+        let enabled = match choice.agent {
+            AgentKind::Claude => opened.config.agents.claude,
+            AgentKind::Codex => opened.config.agents.codex,
+        };
+        if !enabled {
+            return Err(selection_error(
+                SelectError::AgentDisabled {
+                    agent: choice.agent,
+                },
+                "enable it or choose another session; nothing was prepared".to_string(),
+            ));
+        }
+    }
+    warn_recent_session_writes(context, opened);
+    let sessions = snapshots::sessions_tree(
+        context,
+        opened,
+        choice
+            .as_ref()
+            .map(|choice| (choice.agent, choice.id.clone())),
+        tidepack_store::WriteOptions::default().lock_timeout,
+    )?;
+    let outcome = opened.engine.snap(
+        &opened.checkout,
+        SnapOptions {
+            message: args.message.clone().unwrap_or_default(),
+            method: SnapMethod::Manual,
+            sessions,
+            allow_empty: false,
+        },
+        &output::StageLines(context.out.progress),
+    )?;
+    let head = match outcome {
+        SnapOutcome::Created { id, side_ref, .. } => {
+            if let Some(side) = &side_ref {
+                return Err(Hinted::conflict(
+                    format!(
+                        "this workspace's snapshots go to {} because another machine owns {}",
+                        side.name.as_str(),
+                        session.ref_name.as_str()
+                    ),
+                    "take or pull the ref first, then prepare again",
+                ));
+            }
+            id
+        }
+        SnapOutcome::NoChanges { head } => head,
+        SnapOutcome::RefMoved { .. } => {
+            return Err(Hinted::conflict(
+                "the workspace kept changing while preparing; nothing was prepared",
+                "another tidepack process is snapshotting this workspace; run prepare again",
+            ));
+        }
+    };
+    guard_snapshot(store, head)?;
+    if let Some(choice) = &choice {
+        validate_captured_choice(context, opened, head, choice)?;
+    }
+    let key = session.url.to_string();
+    let (_scan, scanned_head) = sync::scan_before_push(
+        store,
+        &key,
+        &session.ref_name,
+        &session.secrets_allow,
+        &context.out,
+    )?;
+    if scanned_head != Some(head) {
+        return Err(Hinted::conflict(
+            "the ref moved while preparing; nothing was recorded",
+            "run prepare again",
+        ));
+    }
+
+    // Read the reviewed remote state without creating anything.
+    let expected: RemoteExpect = runtime.block_on(async {
+        let result: Result<RemoteExpect> = async {
+            match tidepack_transport::push::connect(store, session.remote.as_ref(), false).await {
+                Ok(()) => {}
+                Err(SyncError::NoRemoteRepo) => {
+                    if let Some(seen) =
+                        tidepack_transport::index::seen_remote_ref(store, &key, &session.ref_name)?
+                    {
+                        return Err(SyncError::RemoteRolledBack {
+                            name: session.ref_name.to_string(),
+                            seen: seen.version,
+                            found: 0,
+                        }
+                        .into());
+                    }
+                    return Ok(RemoteExpect::Absent);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            let found =
+                read_remote_ref(store, session.remote.as_ref(), &key, &session.ref_name).await?;
+            Ok(match found {
+                None => RemoteExpect::Absent,
+                Some(state) => RemoteExpect::At {
+                    version: state.version,
+                    fence: state.fence,
+                    snapshot: state.snapshot,
+                    owner: state.owner.clone(),
+                },
+            })
+        }
+        .await;
+        let _ = session.remote.close().await;
+        result
+    })?;
+
+    let repo_id = store.repo_id();
+    let machine_id = opened.engine.machine().id.clone();
+    let now = tidepack_store::store::now_ms();
+    state::prune_operations(&context.paths, &repo_id, now);
+    let op_id = state::new_operation_id()?;
+    let key_ids: Vec<String> = key_files(&store.dirs().keys())?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let record = OperationFile {
+        v: 1,
+        kind: "operation".to_string(),
+        repo_id: repo_id.to_string(),
+        machine_id: machine_id.clone(),
+        id: op_id.clone(),
+        direction: Direction::Send,
+        created_at_ms: now,
+        expires_at_ms: now + 15 * 60 * 1000,
+        stage: Stage::Prepared,
+        ref_name: session.ref_name.as_str().to_string(),
+        snapshot: head.to_string(),
+        checkout: CheckoutPath::from_bytes(opened.checkout.path.as_os_str().as_encoded_bytes()),
+        session: choice.as_ref().map(|choice| SessionRecord {
+            agent: choice.agent.as_str().to_string(),
+            id: choice.id.clone(),
+        }),
+        remote_name: session.remote_name.clone(),
+        remote_url: key.clone(),
+        key_ids: key_ids.clone(),
+        expected: ExpectRecord::from_transport(&expected),
+        achieved: None,
+        saved_ref: None,
+        reason: None,
+    };
+    let record_path = state::operation_path(context.paths.state_dir(), &repo_id, &op_id);
+    state::write_operation_durable(&record_path, &record)?;
+
+    // Human summary and the JSON contract share these facts.
+    let snapshot_rec = store.get_snapshot(&head)?;
+    let manifest = snapshot_rec
+        .sessions
+        .and_then(|root| read_captured_files(&opened.engine, store, root).ok())
+        .and_then(|files| captured_manifest(&files));
+    let total_sessions: usize = manifest
+        .as_ref()
+        .map_or(0, |m| m.agents.iter().map(|a| a.sessions.len()).sum());
+    let out = &context.out;
+    out.line(format!(
+        "prepared handoff of '{}' to {} (operation {op_id})",
+        workspace.name(),
+        session.remote_name
+    ));
+    let remote_line = match &expected {
+        RemoteExpect::Absent => format!("{}     no copy yet", session.remote_name),
+        RemoteExpect::At {
+            version,
+            fence,
+            owner,
+            ..
+        } => format!(
+            "{}     at version {version}, fence {fence}, owned by {}",
+            session.remote_name,
+            match owner_word(owner, &machine_id) {
+                "self" => "this machine",
+                "other" => "another machine",
+                _ => "no one",
+            }
+        ),
+    };
+    let scope_line = match &expected {
+        RemoteExpect::Absent => format!("(first copy to {})", session.remote_name),
+        RemoteExpect::At {
+            snapshot: remote_snap,
+            ..
+        } => {
+            if store.db().snapshot_row(remote_snap)?.is_some() {
+                let remote_root = store.get_snapshot(remote_snap)?.root;
+                let diffs = diff_trees(
+                    store.as_ref(),
+                    remote_root,
+                    snapshot_rec.root,
+                    DiffOptions::default(),
+                )?;
+                let mut sizes: std::collections::BTreeMap<Vec<u8>, u64> =
+                    std::collections::BTreeMap::new();
+                for item in opened.engine.walk_tree(snapshot_rec.root) {
+                    let (path, entry) = item?;
+                    if let Entry::File { size, .. } = entry {
+                        sizes.insert(path, size);
+                    }
+                }
+                let bytes: u64 = diffs
+                    .iter()
+                    .filter_map(|(path, _)| sizes.get(path).copied())
+                    .sum();
+                format!(
+                    "({} files changed since {}'s copy, {} to send at most)",
+                    diffs.len(),
+                    session.remote_name,
+                    output::bytes(bytes)
+                )
+            } else {
+                "(remote state recorded; send size not estimated)".to_string()
+            }
+        }
+    };
+    out.line(format!(
+        "  snapshot   {}  {scope_line}",
+        output::short(&head)
+    ));
+    match &choice {
+        Some(choice) => {
+            let others = total_sessions.saturating_sub(1);
+            out.line(format!(
+                "  session    {} {}  (complete; {} other session{} travel but won't launch)",
+                choice.agent,
+                mask_id(&choice.id),
+                others,
+                if others == 1 { "" } else { "s" }
+            ));
+        }
+        None => {
+            out.line(format!(
+                "  session    {total_sessions} session{} travel; none selected to launch",
+                if total_sessions == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    match state::read_pairing(&context.paths, &repo_id, &machine_id, &session.remote_name)? {
+        Some(rec) if !rec.key_id.is_empty() => {
+            out.line(format!(
+                "  readers    this machine, {} (key {})",
+                session.remote_name, rec.key_id
+            ));
+        }
+        _ => {
+            out.line(format!(
+                "  readers    {} key{} ({})",
+                key_ids.len(),
+                if key_ids.len() == 1 { "" } else { "s" },
+                key_ids.join(", ")
+            ));
+        }
+    }
+    out.line(remote_line);
+    out.line(format!(
+        "  expires    {} (15 minutes)",
+        &output::utc(record.expires_at_ms)[11..16]
+    ));
+    out.line("review, then run in a terminal:");
+    out.line(format!("    tidepack handoff --apply {op_id}"));
+
+    let (remote_state, remote_snapshot, remote_version, remote_fence, remote_owner, remote_reason) =
+        match &expected {
+            RemoteExpect::Absent => ("absent", None, None, None, "unknown", None),
+            RemoteExpect::At {
+                version,
+                fence,
+                snapshot,
+                owner,
+            } => {
+                let word = owner_word(owner, &machine_id);
+                if *snapshot == head {
+                    (
+                        "matches",
+                        Some(*snapshot),
+                        Some(*version),
+                        Some(*fence),
+                        word,
+                        None,
+                    )
+                } else if store.db().snapshot_row(snapshot)?.is_none() {
+                    (
+                        "unknown",
+                        Some(*snapshot),
+                        Some(*version),
+                        Some(*fence),
+                        word,
+                        Some("remote_head_not_local"),
+                    )
+                } else if tidepack_transport::is_ancestor(store, *snapshot, head)? {
+                    (
+                        "behind",
+                        Some(*snapshot),
+                        Some(*version),
+                        Some(*fence),
+                        word,
+                        None,
+                    )
+                } else if tidepack_transport::is_ancestor(store, head, *snapshot)? {
+                    (
+                        "ahead",
+                        Some(*snapshot),
+                        Some(*version),
+                        Some(*fence),
+                        word,
+                        None,
+                    )
+                } else {
+                    (
+                        "diverged",
+                        Some(*snapshot),
+                        Some(*version),
+                        Some(*fence),
+                        word,
+                        None,
+                    )
+                }
+            }
+        };
+    out.json(&json!({
+        "schema_version": 1,
+        "operation_id": op_id,
+        "state": "prepared",
+        "ref": session.ref_name.as_str(),
+        "snapshot": head.to_string(),
+        "session": choice.as_ref().map(|choice| json!({ "agent": choice.agent.as_str(), "id": choice.id })),
+        "remote": {
+            "name": session.remote_name,
+            "state": remote_state,
+            "snapshot": remote_snapshot.map(|id| id.to_string()),
+            "version": remote_version,
+            "fence": remote_fence,
+            "owner": remote_owner,
+            "reason": remote_reason,
+        },
+        "blockers": [],
+        "expires_at_ms": record.expires_at_ms,
+        "next_action": "apply",
+    }));
+    Ok(())
+}
+
+fn apply_handoff(context: &Context, op_id: &str) -> Result<()> {
+    let workspace = config::discover(&context.start_dir()?)?;
+    let opened = context.open()?;
+    let store = opened.engine.store();
+    let repo_id = store.repo_id();
+    let machine_id = opened.engine.machine().id.clone();
+    let record_path = state::operation_path(context.paths.state_dir(), &repo_id, op_id);
+    let _lock = state::operation_lock(&context.paths, &repo_id)?;
+    let Some(mut record) = state::read_operation(&context.paths, &repo_id, &machine_id, op_id)?
+    else {
+        return Err(Hinted::error(
+            format!("no operation {op_id} on this machine"),
+            "check the id from the prepare output",
+        ));
+    };
+    if record.direction != Direction::Send {
+        return Err(Hinted::error(
+            "that operation is a resume record, not a prepared handoff",
+            "inspect it with `tidepack operation show`",
+        ));
+    }
+    match record.stage {
+        Stage::Prepared | Stage::Sending => {}
+        Stage::OutcomeUnknown => {
+            return Err(Hinted::error(
+                "this handoff's outcome is unknown",
+                format!(
+                    "check with `tidepack operation show {op_id} --refresh` before doing anything else"
+                ),
+            ));
+        }
+        stage => {
+            return Err(Hinted::error(
+                format!("operation {op_id} is already {:?}", stage),
+                "inspect it with `tidepack operation show`",
+            ));
+        }
+    }
+    let now = tidepack_store::store::now_ms();
+    if record.stage == Stage::Prepared && now > record.expires_at_ms {
+        record.stage = Stage::Expired;
+        record.reason = Some("expired".to_string());
+        let _ = state::write_operation_durable(&record_path, &record);
+        return Err(Hinted::error(
+            "this prepared handoff has expired; nothing was sent",
+            "run `tidepack handoff --prepare` again",
+        ));
+    }
+
+    let snapshot_id: ObjectId = record.snapshot.parse().map_err(|_| {
+        Hinted::error(
+            "the operation record holds a bad snapshot id",
+            "inspect it with `tidepack operation show`",
+        )
+    })?;
+    let ref_name = RefName::parse(&record.ref_name).map_err(|error| {
+        Hinted::error(
+            format!("the operation record holds a bad ref: {error}"),
+            "inspect it with `tidepack operation show`",
+        )
+    })?;
+    let choice = record.session.as_ref().and_then(|session| {
+        AgentKind::parse(&session.agent).and_then(|kind| SessionChoice::new(kind, &session.id))
+    });
+
+    // Revalidate the reviewed bytes: workspace diff empty, chosen
+    // session bytes identical, scan clean, remote still configured
+    // to the reviewed endpoint.
+    let snapshot_rec = store.get_snapshot(&snapshot_id)?;
+    let workspace_changes = diff_with_folder(
+        &opened.engine,
+        snapshot_rec.root,
+        &opened.checkout,
+        DiffOptions::default(),
+    )?;
+    let inputs_changed = |record: &mut OperationFile| {
+        abort_record(&record_path, record, "inputs_changed");
+    };
+    if !workspace_changes.is_empty()
+        || opened.checkout.path.as_os_str().as_encoded_bytes()
+            != record.checkout.to_bytes().as_slice()
+    {
+        inputs_changed(&mut record);
+        return Err(Hinted::conflict(
+            "the workspace changed since prepare; nothing was sent",
+            "run `tidepack handoff --prepare` again",
+        ));
+    }
+    {
+        let owned = adapters(&context.paths);
+        let enabled: Vec<&dyn SessionAdapter> = owned
+            .iter()
+            .filter_map(|adapter| {
+                let on = match adapter.agent() {
+                    AgentKind::Claude => opened.config.agents.claude,
+                    AgentKind::Codex => opened.config.agents.codex,
+                };
+                on.then(|| adapter.as_ref())
+            })
+            .collect();
+        let hints: Vec<(AgentKind, String)> = choice
+            .as_ref()
+            .map(|choice| vec![(choice.agent, choice.id.clone())])
+            .unwrap_or_default();
+        let now_files = tidepack_agents::capture_files(&enabled, &opened.checkout.path, &hints)?;
+        let then_files: Vec<CapturedFile> = match snapshot_rec.sessions {
+            Some(root) => read_captured_files(&opened.engine, store, root)?,
+            None => Vec::new(),
+        };
+        let scoped = |files: &[CapturedFile]| -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+            let prefix: Option<Vec<u8>> = choice.as_ref().map(|choice| match choice.agent {
+                AgentKind::Claude => b"claude/".to_vec(),
+                AgentKind::Codex => b"codex/".to_vec(),
+            });
+            files
+                .iter()
+                .filter(|file| file.path != b"manifest.json")
+                .filter(|file| {
+                    prefix
+                        .as_ref()
+                        .is_none_or(|prefix| file.path.starts_with(prefix))
+                })
+                .map(|file| (file.path.clone(), file.bytes.clone()))
+                .collect()
+        };
+        let now_map = scoped(now_files.as_deref().unwrap_or_default());
+        let then_map = scoped(&then_files);
+        if now_map != then_map {
+            inputs_changed(&mut record);
+            return Err(Hinted::conflict(
+                "the workspace changed since prepare; nothing was sent",
+                "run `tidepack handoff --prepare` again",
+            ));
+        }
+    }
+    let fresh_config = config::discover(&context.start_dir()?)?;
+    match fresh_config.config.remotes.get(&record.remote_name) {
+        Some(section) => {
+            let current_url = RemoteUrl::parse(&section.url)
+                .map(|url| url.to_string())
+                .ok();
+            if current_url.as_deref() != Some(record.remote_url.as_str()) {
+                inputs_changed(&mut record);
+                return Err(Hinted::conflict(
+                    "the remote endpoint changed since prepare; nothing was sent",
+                    "run `tidepack handoff --prepare` again",
+                ));
+            }
+        }
+        None => {
+            inputs_changed(&mut record);
+            return Err(Hinted::conflict(
+                "the remote is no longer configured; nothing was sent",
+                "run `tidepack handoff --prepare` again",
+            ));
+        }
+    }
+    let scanned = sync::scan_before_push(
+        store,
+        &record.remote_url,
+        &ref_name,
+        &opened.config.secrets.allow,
+        &context.out,
+    );
+    let scanned_head = match scanned {
+        Ok((_, scanned_head)) => scanned_head,
+        Err(error) => {
+            abort_record(&record_path, &mut record, "scan_blocked");
+            return Err(error);
+        }
+    };
+    if scanned_head != Some(snapshot_id) {
+        inputs_changed(&mut record);
+        return Err(Hinted::conflict(
+            "the workspace changed since prepare; nothing was sent",
+            "run `tidepack handoff --prepare` again",
+        ));
+    }
+
+    let prompt = format!(
+        "send snapshot {} of '{}' to {} and give up ownership? [y/N] ",
+        output::short(&snapshot_id),
+        workspace.name(),
+        record.remote_name
+    );
+    match crate::confirm::confirm(&prompt) {
+        Ok(true) => {}
+        Ok(false) => {
+            abort_record(&record_path, &mut record, "declined");
+            return Err(Hinted::error(
+                "apply declined; nothing was sent",
+                "run `tidepack handoff --prepare` again when ready",
+            ));
+        }
+        Err(error) if error.downcast_ref::<crate::confirm::NoTerminal>().is_some() => {
+            return Err(Hinted::usage(
+                "no terminal available to confirm sending",
+                format!("run this in a terminal: tidepack handoff --apply {op_id}"),
+            ));
+        }
+        Err(error) => return Err(error),
+    }
+
+    record.stage = Stage::Sending;
+    state::write_operation_durable(&record_path, &record)?;
+    tidepack_store::failpoint("handoff.after_sending_intent");
+
+    let runtime = sync::runtime()?;
+    let _entered = runtime.enter();
+    let (url, remote) = sync::remote_for(
+        context,
+        &fresh_config,
+        &record.remote_name,
+        store.crypto().clone(),
+    )?;
+    let machine = opened.engine.machine();
+    let target = SyncTarget {
+        remote_name: &record.remote_url,
+        ref_name: &ref_name,
+        machine_id: &machine.id,
+        machine_name: &machine.name,
+    };
+    let expected = record.expected.to_transport()?;
+    let result = runtime.block_on(async {
+        let pushed = push(
+            store,
+            remote.clone(),
+            &target,
+            PushOptions {
+                release: true,
+                expected_head: Some(snapshot_id),
+                expected_remote: Some(expected),
+                ..PushOptions::default()
+            },
+        )
+        .await;
+        let _ = remote.close().await;
+        pushed
+    });
+    match result {
+        Ok(report) => {
+            tidepack_store::failpoint("handoff.after_cas_before_record");
+            record.stage = Stage::Released;
+            record.achieved = Some(Achieved {
+                version: report.version,
+                fence: report.fence,
+            });
+            record.reason = None;
+            state::write_operation_durable(&record_path, &record)?;
+            emit_handoff_success(
+                context,
+                &HandoffSuccess {
+                    first_line: format!(
+                        "released '{}' to {} (snapshot {}, {} sent)",
+                        workspace.name(),
+                        record.remote_name,
+                        output::short(&snapshot_id),
+                        output::bytes(report.bytes_sent)
+                    ),
+                    remote_name: &record.remote_name,
+                    url: &url,
+                    url_key: &record.remote_url,
+                    ref_name: &ref_name,
+                    repository: repo_id,
+                    snapshot_id,
+                    bytes_sent: report.bytes_sent,
+                    released: report.released,
+                    fence: report.fence,
+                    side_ref: None,
+                    choice: choice.as_ref(),
+                    expect_snapshot: Some(snapshot_id),
+                    extra: vec![("operation_id", json!(op_id))],
+                },
+            );
+            Ok(())
+        }
+        Err(error) => match &error {
+            SyncError::RemoteMoved { .. } => {
+                abort_record(&record_path, &mut record, "remote_moved");
+                Err(error.into())
+            }
+            SyncError::HeadMoved { .. } => {
+                abort_record(&record_path, &mut record, "inputs_changed");
+                Err(error.into())
+            }
+            SyncError::Fenced { .. }
+            | SyncError::Diverged { .. }
+            | SyncError::Conflict { .. }
+            | SyncError::LeaseLost
+            | SyncError::RemoteChangedDuringPush { .. } => {
+                abort_record(&record_path, &mut record, "conflict");
+                Err(error.into())
+            }
+            SyncError::Timeout { .. }
+            | SyncError::Disconnected { .. }
+            | SyncError::SshFailed { .. }
+            | SyncError::NoisyLogin { .. }
+            | SyncError::RemoteBinMissing { .. }
+            | SyncError::ProtocolMismatch { .. }
+            | SyncError::Remote { .. } => {
+                record.stage = Stage::OutcomeUnknown;
+                record.reason = Some("reply_lost".to_string());
+                let _ = state::write_operation_durable(&record_path, &record);
+                Err(Hinted::error(
+                    format!(
+                        "the handoff was sent but {}'s answer was lost; ownership may or may not have moved",
+                        record.remote_name
+                    ),
+                    format!(
+                        "check with `tidepack operation show {op_id} --refresh`; do not run the handoff again until it says what happened"
+                    ),
+                ))
+            }
+            _ => Err(error.into()),
+        },
+    }
+}
+
 /// `tidepack handoff <remote>`: warn about a just-touched session file,
 /// snapshot, scan, push with the release riding on the push's own
 /// compare-and-swap, and print how to resume on the other side.
-pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
+fn legacy_handoff(context: &Context, args: HandoffArgs) -> Result<()> {
     let workspace = config::discover(&context.start_dir()?)?;
     guard_live(&workspace.root)?;
     let runtime = sync::runtime()?;
@@ -365,53 +1084,104 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
 
     let name = workspace_display_name(opened);
     let snapshot_id = report.snapshot.unwrap_or(head);
-    let repository = opened.engine.store().repo_id();
-    let pickup = pickup_args(repository, &session.ref_name, &session.url, choice.as_ref());
+    emit_handoff_success(
+        context,
+        &HandoffSuccess {
+            first_line: format!(
+                "handed off '{name}' to {} (snapshot {}, {} sent)",
+                session.remote_name,
+                output::short(&snapshot_id),
+                output::bytes(report.bytes_sent)
+            ),
+            remote_name: &session.remote_name,
+            url: &session.url,
+            url_key: &key,
+            ref_name: &session.ref_name,
+            repository: opened.engine.store().repo_id(),
+            snapshot_id,
+            bytes_sent: report.bytes_sent,
+            released: report.released,
+            fence: report.fence,
+            side_ref: side_ref_name.clone(),
+            choice: choice.as_ref(),
+            expect_snapshot: None,
+            extra: Vec::new(),
+        },
+    );
+    Ok(())
+}
+
+struct HandoffSuccess<'a> {
+    first_line: String,
+    remote_name: &'a str,
+    url: &'a RemoteUrl,
+    url_key: &'a str,
+    ref_name: &'a RefName,
+    repository: RepoId,
+    snapshot_id: ObjectId,
+    bytes_sent: u64,
+    released: bool,
+    fence: u64,
+    side_ref: Option<String>,
+    choice: Option<&'a SessionChoice>,
+    expect_snapshot: Option<ObjectId>,
+    extra: Vec<(&'static str, Value)>,
+}
+
+fn emit_handoff_success(context: &Context, success: &HandoffSuccess<'_>) {
+    let pickup = pickup_args(
+        success.repository,
+        success.ref_name,
+        success.url,
+        success.choice,
+        success.expect_snapshot,
+    );
     let out = &context.out;
-    out.line(format!(
-        "handed off '{name}' to {} (snapshot {}, {} sent)",
-        session.remote_name,
-        output::short(&snapshot_id),
-        output::bytes(report.bytes_sent)
-    ));
+    out.line(success.first_line.clone());
     if pickup.needs_location {
         out.line(format!(
             "on {} run (replace RECEIVER_URL with a URL {} can reach the store at):",
-            session.remote_name, session.remote_name
+            success.remote_name, success.remote_name
         ));
     } else {
-        out.line(format!("on {} run:", session.remote_name));
+        out.line(format!("on {} run:", success.remote_name));
     }
     out.line(format!("    {}", pickup.display));
-    match &session.url {
+    match success.url {
         RemoteUrl::File { .. } => out.line(format!(
             "(this assumes {} mounts the same path; if not, change only the --from URL)",
-            session.remote_name
+            success.remote_name
         )),
         RemoteUrl::S3 { .. } => out.line(format!(
             "({} needs its own credentials for this bucket)",
-            session.remote_name
+            success.remote_name
         )),
         RemoteUrl::Ssh { .. } => {}
     }
-    if let Some(side) = &side_ref_name {
+    if let Some(side) = &success.side_ref {
         out.line(format!("this machine's own snapshot is kept as {side}"));
     }
-    out.json(&json!({
-        "remote": session.remote_name,
-        "url": key,
-        "ref": session.ref_name.as_str(),
-        "snapshot": snapshot_id.to_string(),
-        "bytes_sent": report.bytes_sent,
-        "released": report.released,
-        "fence": report.fence,
-        "side_ref": side_ref_name,
+    let mut object = json!({
+        "remote": success.remote_name,
+        "url": success.url_key,
+        "ref": success.ref_name.as_str(),
+        "snapshot": success.snapshot_id.to_string(),
+        "bytes_sent": success.bytes_sent,
+        "released": success.released,
+        "fence": success.fence,
+        "side_ref": success.side_ref,
         "resume_command": pickup.display,
-        "repository": repository.to_string(),
+        "repository": success.repository.to_string(),
         "resume_argv": pickup.argv,
         "needs_location": pickup.needs_location,
-    }));
-    Ok(())
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    for (name, value) in &success.extra {
+        object.insert((*name).to_string(), value.clone());
+    }
+    out.json(&Value::Object(object));
 }
 
 /// What a fresh receiver runs to pick this workspace up.
@@ -431,6 +1201,7 @@ fn pickup_args(
     ref_name: &RefName,
     url: &RemoteUrl,
     choice: Option<&SessionChoice>,
+    expect_snapshot: Option<ObjectId>,
 ) -> Pickup {
     let render = |words: &[String]| {
         std::iter::once("tidepack".to_string())
@@ -450,6 +1221,10 @@ fn pickup_args(
         base.push(choice.agent.as_str().to_string());
         base.push("--session".to_string());
         base.push(choice.id.clone());
+    }
+    if let Some(expect) = expect_snapshot {
+        base.push("--expect-snapshot".to_string());
+        base.push(expect.to_string());
     }
     match url {
         RemoteUrl::Ssh { root: None, .. } => {
@@ -1033,13 +1808,41 @@ fn discover_source_url(
 
 /// Claim a ref whose truth lives in this store (the ssh-remote case):
 /// the same fence bump and lease a remote claim would do.
-fn claim_local(store: &Store, name: &RefName, machine: &Machine, force: bool) -> Result<ObjectId> {
+fn claim_local(
+    store: &Store,
+    name: &RefName,
+    machine: &Machine,
+    force: bool,
+    expect: Option<&tidepack_transport::RemoteExpect>,
+) -> Result<ObjectId> {
     let state = store.db().read_ref(name, store.crypto())?.ok_or_else(|| {
         Hinted::error(
             format!("ref '{name}' is not in this store yet"),
             "pull it from a remote first, or take a snapshot here",
         )
     })?;
+    if let Some(expect) = expect {
+        let matches = match expect {
+            tidepack_transport::RemoteExpect::Absent => false,
+            tidepack_transport::RemoteExpect::At {
+                version,
+                fence,
+                snapshot,
+                owner,
+            } => {
+                state.version == *version
+                    && state.fence == *fence
+                    && state.snapshot == *snapshot
+                    && state.owner.as_deref() == owner.as_deref()
+            }
+        };
+        if !matches {
+            return Err(Hinted::conflict(
+                format!("ref '{name}' changed since it was selected; nothing was claimed"),
+                "run `tidepack resume` again",
+            ));
+        }
+    }
     let expires = store
         .db()
         .ref_lease_expires_ms(name, store.crypto())?
@@ -1127,6 +1930,17 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         })?,
         None => RefName::parse("main")?,
     };
+    let expect_snapshot_id: Option<ObjectId> = args
+        .expect_snapshot
+        .as_deref()
+        .map(|text| text.parse())
+        .transpose()
+        .map_err(|_| {
+            Hinted::usage(
+                "--expect-snapshot needs a full snapshot id",
+                "copy the 64-digit id from the pickup command",
+            )
+        })?;
     let identities = context.unlock_identities()?;
     let source: Option<(RemoteUrl, Option<String>)>;
     let store: Store;
@@ -1219,6 +2033,19 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         guard_snapshot(&store, snapshot_id)?;
     }
 
+    if let Some(want) = expect_snapshot_id
+        && selected != Some(want)
+    {
+        return Err(Hinted::conflict(
+            format!(
+                "this snapshot ({}) is not the reviewed snapshot ({})",
+                selected.map_or_else(|| "none".to_string(), |id| output::short(&id)),
+                output::short(&want)
+            ),
+            "ask the sender for fresh pickup instructions; nothing was claimed",
+        ));
+    }
+
     // Decide the launch and classify session destinations before
     // either claim branch: an invalid choice, an ambiguous --launch,
     // or a known import conflict leaves ownership untouched.
@@ -1309,6 +2136,97 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         ));
     }
 
+    // The tuple the pull selected, bound into the claim. For a remote
+    // source this is the authority's own tuple, read back from the
+    // remote: the local mirror's version numbering is its own (a
+    // dirty-checkout save above may have bumped it past the remote's).
+    let pulled_expect = match selected {
+        Some(_) => match &source {
+            Some((url, remote_bin)) => {
+                let remote = connect_remote(url, Some(store.crypto().clone()), remote_bin.clone())?;
+                let key = url.to_string();
+                let expect = runtime.block_on(async {
+                    let read = async {
+                        tidepack_transport::push::connect(&store, remote.as_ref(), false).await?;
+                        read_remote_ref(&store, remote.as_ref(), &key, &ref_name).await
+                    }
+                    .await;
+                    let _ = remote.close().await;
+                    read
+                })?;
+                expect.map(|state| tidepack_transport::RemoteExpect::At {
+                    version: state.version,
+                    fence: state.fence,
+                    snapshot: state.snapshot,
+                    owner: state.owner.clone(),
+                })
+            }
+            None => store
+                .db()
+                .read_ref(&ref_name, store.crypto())?
+                .map(|state| tidepack_transport::RemoteExpect::At {
+                    version: state.version,
+                    fence: state.fence,
+                    snapshot: state.snapshot,
+                    owner: state.owner.clone(),
+                }),
+        },
+        None => None,
+    };
+
+    // Receive-side record: durable Claiming intent before the claim.
+    let mut receive_record: Option<(String, PathBuf)> = None;
+    if let (Some(snapshot_id), Some(folder), Some(expect)) =
+        (selected, &resume_folder, &pulled_expect)
+    {
+        let op_id = state::new_operation_id()?;
+        let path = state::operation_path(context.paths.state_dir(), &repo_id, &op_id);
+        let (remote_name, remote_url) = match &source {
+            Some((url, _)) => (url.display_host(), url.to_string()),
+            None => (String::new(), String::new()),
+        };
+        let now = tidepack_store::store::now_ms();
+        let record = OperationFile {
+            v: 1,
+            kind: "operation".to_string(),
+            repo_id: repo_id.to_string(),
+            machine_id: machine.id.clone(),
+            id: op_id.clone(),
+            direction: Direction::Receive,
+            created_at_ms: now,
+            expires_at_ms: now,
+            stage: Stage::Claiming,
+            ref_name: ref_name.as_str().to_string(),
+            snapshot: snapshot_id.to_string(),
+            checkout: CheckoutPath::from_bytes(folder.as_os_str().as_encoded_bytes()),
+            session: choice.as_ref().map(|choice| SessionRecord {
+                agent: choice.agent.as_str().to_string(),
+                id: choice.id.clone(),
+            }),
+            remote_name,
+            remote_url,
+            key_ids: Vec::new(),
+            expected: ExpectRecord::from_transport(expect),
+            achieved: None,
+            saved_ref: saved_ref.as_ref().map(|saved| saved.as_str().to_string()),
+            reason: None,
+        };
+        state::write_operation_durable(&path, &record)?;
+        receive_record = Some((op_id, path));
+    }
+    let save_receive = |stage: Stage, achieved: Option<Achieved>| -> Result<()> {
+        if let Some((op_id, path)) = &receive_record {
+            let mut current = state::read_operation(&context.paths, &repo_id, &machine.id, op_id)?
+                .ok_or_else(|| anyhow::anyhow!("receive record vanished"))?;
+            current.stage = stage;
+            if achieved.is_some() {
+                current.achieved = achieved;
+            }
+            state::write_operation_durable(path, &current)?;
+        }
+        Ok(())
+    };
+
     if let Some((url, remote_bin)) = &source {
         let remote = connect_remote(url, Some(store.crypto().clone()), remote_bin.clone())?;
         let key = url.to_string();
@@ -1327,6 +2245,7 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
                     lease_ms: DEFAULT_LEASE_MS,
                 },
                 args.force,
+                pulled_expect.as_ref(),
             )
             .await;
             let _ = remote.close().await;
@@ -1337,11 +2256,29 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
             "remote ref changed between pull and claim; run resume again"
         );
     } else {
-        let claimed = claim_local(&store, &ref_name, &machine, args.force)?;
+        let claimed = claim_local(
+            &store,
+            &ref_name,
+            &machine,
+            args.force,
+            pulled_expect.as_ref(),
+        )?;
         anyhow::ensure!(
             Some(claimed) == selected,
             "local ref changed during resume; run resume again"
         );
+    }
+
+    if receive_record.is_some() {
+        let achieved = store
+            .db()
+            .read_ref(&ref_name, store.crypto())?
+            .map(|state| Achieved {
+                version: state.version,
+                fence: state.fence,
+            });
+        save_receive(Stage::Claimed, achieved)?;
+        tidepack_store::failpoint("resume.after_claim_before_restore");
     }
 
     let state = store
@@ -1424,6 +2361,9 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         }
     }
 
+    save_receive(Stage::Restored, None)?;
+    tidepack_store::failpoint("resume.after_restore_before_import");
+
     let mut warnings: Vec<String> = Vec::new();
     let mut commands: Vec<Vec<String>> = Vec::new();
     let mut written_sessions: Vec<Vec<u8>> = Vec::new();
@@ -1445,6 +2385,7 @@ fn resume_inner(context: &Context, args: &ResumeArgs) -> Result<ResumeOutcome> {
         warnings = imported.warnings;
         written_sessions = imported.written;
         launch_argv = imported.launch_argv;
+        save_receive(Stage::Imported, None)?;
     }
 
     let name = snapshot_workspace_name(&snapshot);
@@ -1735,7 +2676,7 @@ mod tests {
             ),
         ];
         for (url, argv, needs_location, display) in rows {
-            let pickup = pickup_args(repo, &reference, &url, None);
+            let pickup = pickup_args(repo, &reference, &url, None, None);
             assert_eq!(pickup.argv, argv, "{url}");
             assert_eq!(pickup.needs_location, needs_location, "{url}");
             assert_eq!(pickup.display, display, "{url}");
@@ -1749,7 +2690,7 @@ mod tests {
             port: None,
             root: Some("/srv/store".to_string()),
         };
-        let pickup = pickup_args(repo, &reference, &url, Some(&choice));
+        let pickup = pickup_args(repo, &reference, &url, Some(&choice), None);
         assert_eq!(pickup.argv, None);
         assert!(pickup.needs_location);
         assert_eq!(
