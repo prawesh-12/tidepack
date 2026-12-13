@@ -11,6 +11,7 @@ Task-focused pages for people using Tidepack. Each one is written when the featu
 | `agent-hooks.md` | Automatic snapshots from Claude Code and Codex | [Written](agent-hooks.md) |
 | `handoff.md` | Moving a workspace and its agent session to another machine | [Written](handoff.md) |
 | `pairing.md` | Enrolling an SSH compute host as a reader without copying its key | [Written](pairing.md) |
+| `claude-code-and-codex.md` | Installing Tidepack's Claude Code and Codex skills, hook trust, and hook health | [Written](claude-code-and-codex.md) |
 | `remotes.md` | `file://` and `ssh://` remotes, push and pull (`s3://` comes with S3 support) | [Written](remotes.md) |
 | `two-machines.md` | Ownership, side refs and what to do after a conflict | [Written](two-machines.md) |
 | `security.md` | Keys, recovery keys, hardware keys, verifying a download, default excludes and the secret scan | Not written yet |

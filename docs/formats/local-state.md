@@ -57,3 +57,18 @@ Path: `$TIDEPACK_STATE_DIR/operations/<repo_id>/<op_id>.json`, where `<op_id>` i
 Allowed transitions: `Prepared → Sending` (after confirmation and revalidation, fsynced before any remote write), `Prepared → Expired | Aborted` (expiry, revalidation failure, decline), `Sending → Released` (authenticated CAS success), `Sending → OutcomeUnknown` (transport failure after the CAS may have been sent), `Sending → Aborted` (refused before the CAS), `OutcomeUnknown → Released | Aborted` (only via `operation show --refresh` reconciling against the authority), `Claiming → Claimed | Aborted`, `Claimed → Restored → Imported`. Any other transition is a bug and is refused.
 
 Terminal records (`Released`, `Imported`, `Aborted`, `Expired`) are retained for 30 days and pruned locally on a later operation write for the same repository. No record authorizes deleting a snapshot, key, or remote object, and no record is a GC root: the local ref retains the snapshot.
+
+## Hook health records
+
+Path: `$TIDEPACK_STATE_DIR/hook-health/<repo_id>/<agent>.json` (`<agent>` is `claude` or `codex`), envelope `kind = "hook_health"`. One bounded file per repository and agent holds up to 16 entries, one per checkout (keyed by the checkout's `path_b64`), each `{"path_b64", "at_ms", "elapsed_ms", "outcome", "reason", "snapshot"}`:
+
+| Field | Meaning |
+|---|---|
+| `path_b64` | The checkout folder, base64 of its raw bytes. |
+| `at_ms` | When the hook ran (this machine's clock). |
+| `elapsed_ms` | Wall time the hook attempt took. |
+| `outcome` | `snapshot`, `no_changes`, `ref_moved`, or `skipped`. |
+| `reason` | For `skipped`: `busy` or `error`; otherwise `null`. |
+| `snapshot` | The snapshot created, 64 lower-case hex, or `null`. |
+
+The newest entry for a checkout replaces its previous one; the oldest entries are dropped past 16. Writes are temp file plus rename without fsync: two hooks racing may lose one observation, which is acceptable — failure to record degrades to unknown and never changes the hook's exit status or silence. No raw stdin, cwd text, prompts, or response text is stored. An absent or unreadable record is unknown evidence, never proof a hook did or did not run.

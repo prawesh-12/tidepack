@@ -1318,6 +1318,41 @@ fn hook_reads_cwd_and_session_id() {
     );
     let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
     assert!(hook_log.contains("snapshot"), "{hook_log}");
+
+    // Hook health: status shows this workspace's captured turn as
+    // evidence distinct from configuration (no target is installed in
+    // this test, so the event reads historical).
+    let status = json(&env, &ws, &["hooks", "status"]);
+    let events = status["recent_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{status}");
+    assert_eq!(events[0]["agent"], "claude");
+    assert_eq!(events[0]["outcome"], "snapshot");
+    assert_eq!(events[0]["snapshot"], snap["id"]);
+    assert_eq!(events[0]["historical"], true);
+
+    // A second workspace under the same agent keeps its own event.
+    let ws2 = env.workspace("other-api");
+    fs::create_dir_all(ws2.join("src")).unwrap();
+    fs::write(ws2.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    ok(&env, &ws2, &["init"]);
+    ok(&env, &ws2, &["snap", "-m", "first"]);
+    fs::write(ws2.join("src/main.rs"), b"fn main() { two(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        env.root(),
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws2, "sid-2"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let status_first = json(&env, &ws, &["hooks", "status"]);
+    let events_first = status_first["recent_events"].as_array().unwrap();
+    assert_eq!(events_first.len(), 1, "{status_first}");
+    assert_eq!(events_first[0]["snapshot"], snap["id"]);
+    let status_second = json(&env, &ws2, &["hooks", "status"]);
+    let events_second = status_second["recent_events"].as_array().unwrap();
+    assert_eq!(events_second.len(), 1, "{status_second}");
+    assert_eq!(events_second[0]["outcome"], "snapshot");
+    assert_ne!(events_second[0]["snapshot"], snap["id"]);
 }
 
 #[test]
@@ -1395,6 +1430,14 @@ fn hook_skips_when_busy() {
     assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
     let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
     assert!(hook_log.contains("writing to this store"), "{hook_log}");
+    // The busy skip is recorded as health evidence, distinct from a
+    // captured turn.
+    let status = json(&env, &ws, &["hooks", "status"]);
+    let events = status["recent_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{status}");
+    assert_eq!(events[0]["outcome"], "skipped");
+    assert_eq!(events[0]["reason"], "busy");
+    assert_eq!(events[0]["snapshot"], Value::Null);
 }
 
 fn repo_id_of(ws: &Path) -> RepoId {

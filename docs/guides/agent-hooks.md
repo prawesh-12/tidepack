@@ -34,6 +34,10 @@ After installing for Codex, open Codex and run `/hooks` to review and trust the 
 
 `hooks uninstall` removes only handlers whose command is Tidepack's, cleaning up containers Tidepack created and leaving the rest as parsed. `hooks status` prints one line per agent and target file: installed, not installed, or file unreadable.
 
+## Hook health
+
+Configuration is not evidence. Alongside the target lines, `hooks status` reports the latest recorded outcome per agent for the current workspace — a captured snapshot, a no-change turn, a ref that kept moving, or a skip (`busy`/`error`) — in human lines and in the `recent_events` JSON field (see [CLI exit codes](../formats/cli-exit-codes.md) and [local state](../formats/local-state.md#hook-health-records)). An event is `historical` when no target for that agent is currently installed. No recorded event means unknown: the hook may never have run, was uninstalled, or its record is absent — `hooks status` never upgrades configuration alone into "turns are captured".
+
 ## The hook itself
 
 `tidepack snap --hook <agent>` reads the JSON the agent sends on stdin (working folder, session id), finds the workspace from its `cwd`, and snapshots with the session captured and named in the snapshot message (`turn end (claude, session 3b5f9abc)`). Guarantees:

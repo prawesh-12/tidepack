@@ -409,12 +409,90 @@ pub fn prune_operations(paths: &Paths, repo_id: &RepoId, now_ms: u64) {
 
 /// Temp file plus rename without fsync, for records a later hook
 /// observation may overwrite freely.
-#[expect(
-    dead_code,
-    reason = "hook-health writes use the fast path when they land"
-)]
 pub fn write_fast<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_json(path, value, false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEntry {
+    pub path_b64: String,
+    pub at_ms: u64,
+    pub elapsed_ms: u64,
+    pub outcome: String,
+    pub reason: Option<String>,
+    pub snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookHealthFile {
+    pub v: u32,
+    pub kind: String,
+    pub repo_id: String,
+    pub machine_id: String,
+    pub entries: Vec<HookEntry>,
+}
+
+pub fn hook_health_path(state_dir: &Path, repo_id: &RepoId, agent: &str) -> PathBuf {
+    state_dir
+        .join("hook-health")
+        .join(repo_id.to_string())
+        .join(format!("{agent}.json"))
+}
+
+pub fn read_hook_health(
+    paths: &Paths,
+    repo_id: &RepoId,
+    machine_id: &str,
+    agent: &str,
+) -> Result<Option<HookHealthFile>> {
+    let path = hook_health_path(paths.state_dir(), repo_id, agent);
+    let Some(file) = read_json::<HookHealthFile>(&path)? else {
+        return Ok(None);
+    };
+    check_envelope(
+        &path,
+        file.v,
+        &file.kind,
+        &file.repo_id,
+        &file.machine_id,
+        &EnvelopeExpect {
+            kind: "hook_health",
+            repo_id,
+            machine_id,
+        },
+    )?;
+    Ok(Some(file))
+}
+
+/// Record one hook observation: replace this checkout's entry, keep
+/// at most the newest 16, write without fsync. Racing hooks may lose
+/// one observation; callers ignore failures.
+pub fn record_hook_observation(
+    paths: &Paths,
+    repo_id: &RepoId,
+    machine_id: &str,
+    agent: &str,
+    entry: HookEntry,
+) -> Result<()> {
+    let path = hook_health_path(paths.state_dir(), repo_id, agent);
+    let mut file = match read_hook_health(paths, repo_id, machine_id, agent)? {
+        Some(existing) => existing,
+        None => HookHealthFile {
+            v: 1,
+            kind: "hook_health".to_string(),
+            repo_id: repo_id.to_string(),
+            machine_id: machine_id.to_string(),
+            entries: Vec::new(),
+        },
+    };
+    file.entries.retain(|old| old.path_b64 != entry.path_b64);
+    file.entries.push(entry);
+    file.entries.sort_by_key(|entry| entry.at_ms);
+    while file.entries.len() > 16 {
+        file.entries.remove(0);
+    }
+    write_fast(&path, &file)
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -601,5 +679,52 @@ mod tests {
         let error = read_pairing(&env.paths(), &repo, "machine-a", "devbox").unwrap_err();
         assert!(format!("{error}").contains("symlink"), "{error}");
         assert_eq!(fs::read_to_string(&target).unwrap(), raw);
+
+        // Hook health: newest entry per checkout replaces the old one,
+        // other checkouts coexist, and the file is private.
+        let entry = |path_b64: &str, at_ms: u64, outcome: &str| HookEntry {
+            path_b64: path_b64.to_string(),
+            at_ms,
+            elapsed_ms: 12,
+            outcome: outcome.to_string(),
+            reason: None,
+            snapshot: None,
+        };
+        record_hook_observation(
+            &env.paths(),
+            &repo,
+            "machine-a",
+            "claude",
+            entry("L3dvcmtzcGFjZXMvYS9icg==", 100, "snapshot"),
+        )
+        .unwrap();
+        record_hook_observation(
+            &env.paths(),
+            &repo,
+            "machine-a",
+            "claude",
+            entry("L3dvcmtzcGFjZXMvYi9icg==", 200, "skipped"),
+        )
+        .unwrap();
+        record_hook_observation(
+            &env.paths(),
+            &repo,
+            "machine-a",
+            "claude",
+            entry("L3dvcmtzcGFjZXMvYS9icg==", 300, "no_changes"),
+        )
+        .unwrap();
+        let health = read_hook_health(&env.paths(), &repo, "machine-a", "claude")
+            .unwrap()
+            .unwrap();
+        assert_eq!(health.entries.len(), 2);
+        assert_eq!(health.entries[0].outcome, "skipped");
+        assert_eq!(health.entries[1].outcome, "no_changes");
+        assert_eq!(health.entries[1].at_ms, 300);
+        let health_path = hook_health_path(env.paths().state_dir(), &repo, "claude");
+        let mode = fs::metadata(&health_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Another machine's health file is not this machine's evidence.
+        assert!(read_hook_health(&env.paths(), &repo, "machine-b", "claude").is_err());
     }
 }
