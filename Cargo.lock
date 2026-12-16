@@ -3262,6 +3262,7 @@ dependencies = [
  "rand",
  "rand_chacha",
  "rusqlite",
+ "rustix",
  "serde_json",
  "tidepack-core",
  "tidepack-engine",

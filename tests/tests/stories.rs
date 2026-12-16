@@ -2942,8 +2942,11 @@ fn only_receive_record(env: &TestEnv, repo_id: &str) -> Value {
 
 /// The retry the refusal asks for: it saves `late` on a side ref, then
 /// restores the folder.
-fn resume_saves_late_edit(env: &TestEnv, ws: &Path, late: &[u8], row: &str) {
-    let resumed = json(env, env.root(), &["resume", "shop-api"]);
+fn resume_saves_late_edit(env: &TestEnv, ws: &Path, late: &[u8], ssh: &Path, row: &str) {
+    let output = run_ssh(env, env.root(), &["resume", "shop-api", "--json"], ssh);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "{row}: {stderr}");
+    let resumed: Value = serde_json::from_slice(&output.stdout).unwrap();
     let saved = resumed["saved_ref"].as_str().unwrap().to_owned();
     assert_eq!(fs::read(ws.join("a.txt")).unwrap(), b"one\n", "{row}");
     let recovered = env.root().join("late-edit");
@@ -2955,70 +2958,69 @@ fn resume_saves_late_edit(env: &TestEnv, ws: &Path, late: &[u8], row: &str) {
     assert_eq!(fs::read(recovered.join("a.txt")).unwrap(), late, "{row}");
 }
 
-/// Pause `child`. False when it finished first: the race was missed, and
-/// the caller sets its scenario up again.
-fn stop_child(child: &mut std::process::Child) -> bool {
-    let pid = child.id().to_string();
-    assert!(
-        std::process::Command::new("kill")
-            .args(["-STOP", pid.as_str()])
-            .status()
-            .unwrap()
-            .success()
+/// Where in a resume [`ssh_with_edit`] runs its edit. A resume connects
+/// three times: to find the repository, to pull, and to claim.
+enum EditAt {
+    /// The dirty checkout is saved, and nothing is pulled or claimed yet.
+    BeforePull,
+    /// The claim has landed. The resume waits for this connection to close
+    /// before it goes on to the folder.
+    AfterClaim,
+}
+
+/// A fake `ssh` that runs the remote command with `host`'s folders, and the
+/// shell command `edit` at one fixed point of the resume. The resume cannot
+/// pass that point until the edit is done, so nothing here is a race.
+fn ssh_with_edit(host: &TestEnv, name: &str, at: EditAt, edit: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = host.root().join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let count = dir.join(format!("{name}.count"));
+    let (before, after) = match at {
+        EditAt::BeforePull => (edit, ":"),
+        EditAt::AfterClaim => (":", edit),
+    };
+    let paths = host.paths();
+    let script = format!(
+        "#!/bin/sh\n\
+         while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\n\
+         n=$(cat '{count}' 2>/dev/null || echo 0)\nn=$((n + 1))\necho \"$n\" > '{count}'\n\
+         if [ \"$n\" -eq 2 ]; then\n{before}\nfi\n\
+         (\nexport HOME='{root}' TIDEPACK_HOME='{home}' TIDEPACK_CONFIG_DIR='{config}' \
+         TIDEPACK_STATE_DIR='{state}'\n\
+         tidepack() {{ '{binary}' \"$@\"; }}\neval \"$1\"\n)\nstatus=$?\n\
+         if [ \"$n\" -eq 3 ]; then\n{after}\nfi\nexit \"$status\"\n",
+        count = count.display(),
+        root = host.root().display(),
+        home = paths.home().display(),
+        config = paths.config_dir().display(),
+        state = paths.state_dir().display(),
+        binary = tidepack_binary().display(),
     );
-    // Confirm the stop actually landed before the test edits files.
-    // `ps`, because macOS has no `/proc`.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let output = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", pid.as_str()])
-            .output()
-            .unwrap();
-        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if state.starts_with('T') {
-            return true;
-        }
-        if state.starts_with('Z') {
-            child.wait().unwrap();
-            return false;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "child {pid} did not stop"
-        );
-        std::thread::yield_now();
-    }
+    let path = dir.join(name);
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }
 
-/// A spawned resume held with SIGSTOP until the test releases it, so a
-/// late edit can land at a chosen point without sleeps or test seams.
-struct Suspended(Option<std::process::Child>);
-
-impl Suspended {
-    fn resume_and_wait(&mut self) -> std::process::ExitStatus {
-        let pid = self.0.as_ref().unwrap().id().to_string();
-        assert!(
-            std::process::Command::new("kill")
-                .args(["-CONT", pid.as_str()])
-                .status()
-                .unwrap()
-                .success()
-        );
-        self.0.take().unwrap().wait().unwrap()
-    }
+fn run_ssh(env: &TestEnv, dir: &Path, args: &[&str], ssh: &Path) -> Output {
+    env.cmd()
+        .current_dir(dir)
+        .args(args)
+        .env("TIDEPACK_SSH_COMMAND", ssh)
+        .output()
+        .unwrap()
 }
 
-impl Drop for Suspended {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let pid = child.id().to_string();
-            let _ = std::process::Command::new("kill")
-                .args(["-CONT", pid.as_str()])
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
+/// A laptop that pushed `a.txt` and `b.txt`, a desk whose key can open
+/// them, the repository id, and the address the desk reaches over `ssh`.
+fn pushed_for_ssh(laptop: &TestEnv, desk: &TestEnv) -> (PathBuf, String, String) {
+    set_machine_name(laptop, "laptop");
+    set_machine_name(desk, "desk");
+    write_file(&laptop.workspace("shop-api"), "b.txt", b"two\n");
+    let (ws, _url, _pushed, repo) = pushed_workspace(laptop, desk);
+    let url = format!("ssh://laptop{}", laptop.root().join("remote").display());
+    (ws, repo, url)
 }
 
 #[test]
@@ -3186,356 +3188,160 @@ fn resume_reuses_existing_checkout() {
     // remote tuple is untouched, and the saved snapshot still forks.
     // The second row restores the file's mtime after a same-length edit;
     // only comparing bytes catches it.
-    let mut missed = 0;
     for restore_mtime in [false, true] {
-        loop {
-            let laptop3 = TestEnv::new();
-            let desk3 = TestEnv::new();
-            set_machine_name(&laptop3, "laptop");
-            set_machine_name(&desk3, "desk");
-            let ws3 = laptop3.workspace("shop-api");
-            write_file(&ws3, "a.txt", b"one\n");
-            // A wide tree makes the receiver's pull/planning long enough
-            // that the SIGSTOP reliably lands after the save, before the
-            // claim, even under full-suite load.
-            for n in 0..1200 {
-                write_file(&ws3, &format!("dir/f{n}.txt"), b"x\n");
-            }
-            let started3 = json(&laptop3, &ws3, &["init"]);
-            let repo3 = started3["repository"].as_str().unwrap().to_owned();
-            let desk3_key = ok(&desk3, desk3.root(), &["key", "show"]);
-            ok(&laptop3, &ws3, &["key", "add", desk3_key.trim()]);
-            let url3 = format!("file://{}", laptop3.root().join("remote").display());
-            ok(&laptop3, &ws3, &["remote", "add", "store", &url3]);
-            ok(&laptop3, &ws3, &["snap", "-m", "v1"]);
-            json(&laptop3, &ws3, &["push"]);
-            let desk3_ws = desk3.workspace("shop-api-desk");
-            ok(
-                &desk3,
-                desk3.root(),
-                &[
-                    "resume",
-                    &repo3,
-                    "--from",
-                    &url3,
-                    "--to",
-                    &desk3_ws.to_string_lossy(),
-                ],
-            );
-            write_file(&desk3_ws, "a.txt", b"desk dirty\n");
-            let row = format!("restore_mtime={restore_mtime}");
-            let ref_before3 = main_ref(&laptop3, &ws3);
+        let row = format!("restore_mtime={restore_mtime}");
+        let laptop3 = TestEnv::new();
+        let desk3 = TestEnv::new();
+        let (ws3, repo3, url3) = pushed_for_ssh(&laptop3, &desk3);
+        let desk3_ws = desk3.workspace("shop-api-desk");
+        let to3 = desk3_ws.to_string_lossy().into_owned();
+        let plain3 = ssh_with_edit(&laptop3, "plain", EditAt::BeforePull, ":");
+        let first3 = run_ssh(
+            &desk3,
+            desk3.root(),
+            &["resume", &repo3, "--from", &url3, "--to", &to3],
+            &plain3,
+        );
+        let first_err3 = String::from_utf8_lossy(&first3.stderr).into_owned();
+        assert!(first3.status.success(), "{row}: {first_err3}");
+        let a3 = desk3_ws.join("a.txt");
+        fs::write(&a3, b"desk dirty\n").unwrap();
+        let ref_before3 = main_ref(&laptop3, &ws3);
 
-            let identity3 =
-                tidepack_store::load_or_create_identity(desk3.paths().config_dir()).unwrap();
-            let repo3_id: tidepack_store::RepoId = repo3.parse().unwrap();
-            let store3 =
-                tidepack_store::Store::open(&desk3.paths(), repo3_id, &[Box::new(identity3)])
-                    .unwrap();
-            let known: std::collections::HashSet<String> = store3
-                .db()
-                .list_refs(store3.crypto())
-                .unwrap()
-                .iter()
-                .map(|state| state.name.as_str().to_owned())
-                .collect();
-
-            let stdout3 = desk3.root().join("resume3.stdout");
-            let stderr3 = desk3.root().join("resume3.stderr");
-            let mut command3 = desk3.command(&tidepack_binary());
-            command3
-                .current_dir(desk3.root())
-                .args(["resume", "shop-api"])
-                .stdout(std::process::Stdio::from(
-                    fs::File::create(&stdout3).unwrap(),
-                ))
-                .stderr(std::process::Stdio::from(
-                    fs::File::create(&stderr3).unwrap(),
-                ));
-            let mut child3 = command3.spawn().unwrap();
-            let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            let saved3 = loop {
-                let found = store3
-                    .db()
-                    .list_refs(store3.crypto())
-                    .unwrap()
-                    .into_iter()
-                    .find(|state| !known.contains(state.name.as_str()))
-                    .map(|state| state.name.as_str().to_owned());
-                if let Some(name) = found {
-                    break name;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline3,
-                    "{row}: the dirty checkout was never saved"
-                );
-                std::thread::yield_now();
-            };
-            if !stop_child(&mut child3) {
-                missed += 1;
-                assert!(missed < 10, "the receiver always finished before the edit");
-                continue;
-            }
-            let mut child3 = Suspended(Some(child3));
-
-            let a3 = desk3_ws.join("a.txt");
-            let mtime3 = fs::metadata(&a3).unwrap().modified().unwrap();
-            let late3: &[u8] = if restore_mtime {
-                b"late edit!\n"
-            } else {
-                b"late edit\n"
-            };
-            fs::write(&a3, late3).unwrap();
-            if restore_mtime {
-                set_mtime(&a3, mtime3);
-            }
-
-            let status3 = child3.resume_and_wait();
-            let err3 = fs::read_to_string(&stderr3).unwrap_or_default();
-            // The stop landed after the claim's own check: not this row's
-            // race. A receiver that never checked would miss every time.
-            if main_ref(&laptop3, &ws3) != ref_before3 {
-                missed += 1;
-                assert!(
-                    missed < 10,
-                    "{row}: always claimed despite the edit: {err3}"
-                );
-                continue;
-            }
-            assert_eq!(status3.code(), Some(3), "{row}: {err3}");
-            assert!(err3.contains("changed after it was saved"), "{row}: {err3}");
-            assert_eq!(fs::read(&a3).unwrap(), late3, "{row}");
-            let recovered3 = desk3.root().join("pre-resume3");
-            ok(
-                &desk3,
-                &desk3_ws,
-                &[
-                    "fork",
-                    "saved",
-                    &saved3,
-                    "--to",
-                    recovered3.to_str().unwrap(),
-                ],
-            );
-            assert_eq!(
-                fs::read(recovered3.join("a.txt")).unwrap(),
-                b"desk dirty\n",
-                "{row}"
-            );
-            resume_saves_late_edit(&desk3, &desk3_ws, late3, &row);
-            break;
-        }
+        let late3 = if restore_mtime {
+            "late edit!"
+        } else {
+            "late edit"
+        };
+        let stamp3 = desk3.root().join("stamp");
+        let second3 = desk3.root().join("second");
+        let keep_time3 = if restore_mtime {
+            format!("touch -r '{}' '{}'", stamp3.display(), a3.display())
+        } else {
+            ":".to_owned()
+        };
+        // A second resume meanwhile stops at once: two of them would
+        // each claim, and leave the folder with two unfinished records.
+        let edit3 = format!(
+            "touch -r '{a}' '{stamp}'\necho '{late3}' > '{a}'\n{keep_time3}\n\
+             '{binary}' resume shop-api > '{second}' 2>&1 </dev/null\necho \"exit $?\" >> '{second}'",
+            a = a3.display(),
+            stamp = stamp3.display(),
+            binary = tidepack_binary().display(),
+            second = second3.display(),
+        );
+        let ssh3 = ssh_with_edit(&laptop3, "late", EditAt::BeforePull, &edit3);
+        let output3 = run_ssh(&desk3, desk3.root(), &["resume", "shop-api"], &ssh3);
+        let err3 = String::from_utf8_lossy(&output3.stderr).into_owned();
+        assert_eq!(output3.status.code(), Some(3), "{row}: {err3}");
+        assert!(
+            err3.contains("changed after it was saved; nothing was claimed"),
+            "{row}: {err3}"
+        );
+        assert_eq!(main_ref(&laptop3, &ws3), ref_before3, "{row}");
+        let late3 = format!("{late3}\n").into_bytes();
+        assert_eq!(fs::read(&a3).unwrap(), late3, "{row}");
+        let second_text3 = fs::read_to_string(&second3).unwrap();
+        assert!(
+            second_text3.contains("another resume") && second_text3.ends_with("exit 6\n"),
+            "{row}: {second_text3}"
+        );
+        let saved3 = err3
+            .lines()
+            .find_map(|line| line.split("saved previous checkout on ").nth(1))
+            .unwrap_or_else(|| panic!("{row}: the dirty checkout was never saved: {err3}"));
+        let recovered3 = desk3.root().join("pre-resume3");
+        ok(
+            &desk3,
+            &desk3_ws,
+            &[
+                "fork",
+                "saved",
+                saved3,
+                "--to",
+                recovered3.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            fs::read(recovered3.join("a.txt")).unwrap(),
+            b"desk dirty\n",
+            "{row}"
+        );
+        resume_saves_late_edit(&desk3, &desk3_ws, &late3, &plain3, &row);
     }
 
     // An edit landing after the claim but before the restore is stopped
     // by the same baseline comparison, with the edit left in place.
-    loop {
+    {
         let laptop4 = TestEnv::new();
         let desk4 = TestEnv::new();
-        set_machine_name(&laptop4, "laptop");
-        set_machine_name(&desk4, "desk");
-        let ws4 = laptop4.workspace("shop-api");
-        write_file(&ws4, "a.txt", b"one\n");
-        write_file(&ws4, "b.txt", b"two\n");
-        for n in 0..1200 {
-            write_file(&ws4, &format!("dir/f{n}.txt"), b"x\n");
-        }
-        let started4 = json(&laptop4, &ws4, &["init"]);
-        let repo4 = started4["repository"].as_str().unwrap().to_owned();
-        let desk4_key = ok(&desk4, desk4.root(), &["key", "show"]);
-        ok(&laptop4, &ws4, &["key", "add", desk4_key.trim()]);
-        let url4 = format!("file://{}", laptop4.root().join("remote").display());
-        ok(&laptop4, &ws4, &["remote", "add", "store", &url4]);
-        ok(&laptop4, &ws4, &["snap", "-m", "v1"]);
-        json(&laptop4, &ws4, &["push"]);
+        let (ws4, repo4, url4) = pushed_for_ssh(&laptop4, &desk4);
         let desk4_ws = desk4.workspace("shop-api-desk");
-        ok(
+        let to4 = desk4_ws.to_string_lossy().into_owned();
+        let plain4 = ssh_with_edit(&laptop4, "plain", EditAt::BeforePull, ":");
+        let first4 = run_ssh(
             &desk4,
             desk4.root(),
-            &[
-                "resume",
-                &repo4,
-                "--from",
-                &url4,
-                "--to",
-                &desk4_ws.to_string_lossy(),
-            ],
+            &["resume", &repo4, "--from", &url4, "--to", &to4],
+            &plain4,
         );
-        write_file(&desk4_ws, "a.txt", b"desk dirty\n");
+        let first_err4 = String::from_utf8_lossy(&first4.stderr).into_owned();
+        assert!(first4.status.success(), "{first_err4}");
+        let a4 = desk4_ws.join("a.txt");
+        fs::write(&a4, b"desk dirty\n").unwrap();
+        let ref_before4 = main_ref(&laptop4, &ws4);
 
-        let identity4 =
-            tidepack_store::load_or_create_identity(desk4.paths().config_dir()).unwrap();
-        let repo4_id: tidepack_store::RepoId = repo4.parse().unwrap();
-        let store4 =
-            tidepack_store::Store::open(&desk4.paths(), repo4_id, &[Box::new(identity4)]).unwrap();
-        let main4 = tidepack_core::RefName::parse("main").unwrap();
-        let version4 = store4
-            .db()
-            .read_ref(&main4, store4.crypto())
-            .unwrap()
-            .unwrap()
-            .version;
-
-        let stdout4 = desk4.root().join("resume4.stdout");
-        let stderr4 = desk4.root().join("resume4.stderr");
-        let mut command4 = desk4.command(&tidepack_binary());
-        command4
-            .current_dir(desk4.root())
-            .args(["resume", "shop-api"])
-            .stdout(std::process::Stdio::from(
-                fs::File::create(&stdout4).unwrap(),
-            ))
-            .stderr(std::process::Stdio::from(
-                fs::File::create(&stderr4).unwrap(),
-            ));
-        let mut child4 = command4.spawn().unwrap();
-        let deadline4 = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            let now = store4
-                .db()
-                .read_ref(&main4, store4.crypto())
-                .unwrap()
-                .map(|state| state.version);
-            if now.is_some_and(|version| version != version4) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline4,
-                "the receiver never reached its claim"
-            );
-            std::thread::yield_now();
-        }
-        if !stop_child(&mut child4) {
-            missed += 1;
-            assert!(missed < 10, "the receiver always finished before the edit");
-            continue;
-        }
-        let mut child4 = Suspended(Some(child4));
-        // A second resume meanwhile stops at once: two of them would
-        // each claim, and leave the folder with two unfinished records.
-        let second = run(&desk4, desk4.root(), &["resume", "shop-api"]);
-        let second_err = String::from_utf8_lossy(&second.stderr).into_owned();
-        assert_eq!(second.status.code(), Some(6), "{second_err}");
-        assert!(second_err.contains("another resume"), "{second_err}");
-        // Already restored: an edit now is ordinary later work.
-        if fs::read(desk4_ws.join("a.txt")).ok().as_deref() != Some(b"desk dirty\n") {
-            missed += 1;
-            assert!(missed < 10, "the receiver always restored before the edit");
-            continue;
-        }
-        write_file(&desk4_ws, "a.txt", b"after claim edit\n");
-
-        let status4 = child4.resume_and_wait();
-        let err4 = fs::read_to_string(&stderr4).unwrap_or_default();
-        assert_eq!(status4.code(), Some(3), "{err4}");
-        // Two guards can legitimately stop this edit depending on
-        // where the SIGSTOP landed: the baseline comparison before
-        // replacement, or guarded restore preserving the displaced
-        // bytes under a kept name. Either way the exit is 3 and the
-        // edited bytes survive intact somewhere in the workspace.
+        let edit4 = format!("echo 'after claim edit' > '{}'", a4.display());
+        let ssh4 = ssh_with_edit(&laptop4, "late", EditAt::AfterClaim, &edit4);
+        let output4 = run_ssh(&desk4, desk4.root(), &["resume", "shop-api"], &ssh4);
+        let err4 = String::from_utf8_lossy(&output4.stderr).into_owned();
+        assert_eq!(output4.status.code(), Some(3), "{err4}");
         assert!(
-            err4.contains("changed after it was saved") || err4.contains("kept at"),
+            err4.contains("changed after it was saved; ownership was claimed"),
             "{err4}"
         );
-        let preserved = fs::read_dir(&desk4_ws)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().contains(".tidepack-kept-"))
-            })
-            .any(|path| fs::read(&path).is_ok_and(|bytes| bytes == b"after claim edit\n"));
-        assert!(
-            preserved || fs::read(desk4_ws.join("a.txt")).unwrap() == b"after claim edit\n",
-            "the after-claim edit was lost: {err4}"
-        );
+        assert_ne!(main_ref(&laptop4, &ws4), ref_before4);
+        assert_eq!(fs::read(&a4).unwrap(), b"after claim edit\n");
         assert_eq!(fs::read(desk4_ws.join("b.txt")).unwrap(), b"two\n");
-        // Whichever guard stopped it, the hinted retry finishes.
-        json(&desk4, desk4.root(), &["resume", "shop-api"]);
-        assert_eq!(fs::read(desk4_ws.join("a.txt")).unwrap(), b"one\n");
-        break;
+        // The hinted retry finishes.
+        resume_saves_late_edit(
+            &desk4,
+            &desk4_ws,
+            b"after claim edit\n",
+            &plain4,
+            "after claim",
+        );
     }
 
     // A brand-new target binds as absent: a file created there after
-    // the receiver bound the empty folder but before its claim is
-    // detected before ownership moves.
-    loop {
+    // the receiver bound it but before its claim is detected before
+    // ownership moves.
+    {
         let laptop5 = TestEnv::new();
         let desk5 = TestEnv::new();
-        set_machine_name(&laptop5, "laptop");
-        set_machine_name(&desk5, "desk");
-        let ws5 = laptop5.workspace("shop-api");
-        write_file(&ws5, "a.txt", b"one\n");
-        // A wide tree makes the receiver's pre-claim planning long
-        // enough to stop deterministically after it bound the folder.
-        for n in 0..1200 {
-            write_file(&ws5, &format!("dir/f{n}.txt"), b"x\n");
-        }
-        let started5 = json(&laptop5, &ws5, &["init"]);
-        let repo5 = started5["repository"].as_str().unwrap().to_owned();
-        let desk5_key = ok(&desk5, desk5.root(), &["key", "show"]);
-        ok(&laptop5, &ws5, &["key", "add", desk5_key.trim()]);
-        let url5 = format!("file://{}", laptop5.root().join("remote").display());
-        ok(&laptop5, &ws5, &["remote", "add", "store", &url5]);
-        ok(&laptop5, &ws5, &["snap", "-m", "v1"]);
-        json(&laptop5, &ws5, &["push"]);
+        let (ws5, repo5, url5) = pushed_for_ssh(&laptop5, &desk5);
         let ref_before5 = main_ref(&laptop5, &ws5);
         let desk5_ws = desk5.root().join("ws").join("copy-new");
-
-        let stdout5 = desk5.root().join("resume5.stdout");
-        let stderr5 = desk5.root().join("resume5.stderr");
-        let mut command5 = desk5.command(&tidepack_binary());
-        command5
-            .current_dir(desk5.root())
-            .args([
-                "resume",
-                &repo5,
-                "--from",
-                &url5,
-                "--to",
-                &desk5_ws.to_string_lossy(),
-            ])
-            .stdout(std::process::Stdio::from(
-                fs::File::create(&stdout5).unwrap(),
-            ))
-            .stderr(std::process::Stdio::from(
-                fs::File::create(&stderr5).unwrap(),
-            ));
-        let mut child5 = command5.spawn().unwrap();
-        let deadline5 = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
-            if desk5_ws.exists() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline5,
-                "the receiver never created the target folder"
-            );
-            std::thread::yield_now();
-        }
-        if !stop_child(&mut child5) {
-            missed += 1;
-            assert!(missed < 10, "the receiver always finished before the edit");
-            continue;
-        }
-        let mut child5 = Suspended(Some(child5));
-        write_file(&desk5_ws, "a.txt", b"created meanwhile\n");
-
-        let status5 = child5.resume_and_wait();
-        let err5 = fs::read_to_string(&stderr5).unwrap_or_default();
-        if main_ref(&laptop5, &ws5) != ref_before5 {
-            missed += 1;
-            assert!(missed < 10, "always claimed despite the new file: {err5}");
-            continue;
-        }
-        assert_eq!(status5.code(), Some(3), "{err5}");
-        assert!(err5.contains("changed after it was saved"), "{err5}");
+        let to5 = desk5_ws.to_string_lossy().into_owned();
+        let edit5 = format!("mkdir -p '{to5}'\necho 'created meanwhile' > '{to5}/a.txt'");
+        let ssh5 = ssh_with_edit(&laptop5, "late", EditAt::BeforePull, &edit5);
+        let output5 = run_ssh(
+            &desk5,
+            desk5.root(),
+            &["resume", &repo5, "--from", &url5, "--to", &to5],
+            &ssh5,
+        );
+        let err5 = String::from_utf8_lossy(&output5.stderr).into_owned();
+        assert_eq!(output5.status.code(), Some(3), "{err5}");
+        assert!(
+            err5.contains("changed after it was saved; nothing was claimed"),
+            "{err5}"
+        );
+        assert_eq!(main_ref(&laptop5, &ws5), ref_before5);
         assert_eq!(
             fs::read(desk5_ws.join("a.txt")).unwrap(),
             b"created meanwhile\n"
         );
-        break;
     }
 
     // Restore losses are preflighted before claiming: an excluded file

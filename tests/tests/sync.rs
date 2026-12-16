@@ -2308,27 +2308,36 @@ fn handoff_checks_the_head_it_publishes() {
 /// a head whose layout and session selection were never checked.
 #[test]
 fn handoff_refuses_head_moved_after_snap() {
+    // A stop that lands after the check proves nothing, so set it up again.
+    let refused = (0..10).any(|_| head_moved_after_snap_is_refused());
+    assert!(
+        refused,
+        "every handoff published before it could be stopped"
+    );
+}
+
+/// One try. False when the handoff had already published the head it
+/// checked, before the second writer moved the ref. Publishing the second
+/// writer's head instead is the defect, and fails here.
+fn head_moved_after_snap_is_refused() -> bool {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    // A system call, not `kill(1)`: starting a program takes longer than
+    // the gap this has to hit.
+    fn signal(child: &std::process::Child, signal: Signal) {
+        kill_process(Pid::from_child(child), signal).unwrap();
+    }
     struct Stopped(Option<std::process::Child>);
     impl Stopped {
         fn resume_and_wait(&mut self) -> std::process::ExitStatus {
-            let pid = self.0.as_ref().unwrap().id().to_string();
-            assert!(
-                std::process::Command::new("kill")
-                    .args(["-CONT", pid.as_str()])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            signal(self.0.as_ref().unwrap(), Signal::CONT);
             self.0.take().unwrap().wait().unwrap()
         }
     }
     impl Drop for Stopped {
         fn drop(&mut self) {
             if let Some(mut child) = self.0.take() {
-                let pid = child.id().to_string();
-                let _ = std::process::Command::new("kill")
-                    .args(["-CONT", pid.as_str()])
-                    .status();
+                signal(&child, Signal::CONT);
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -2415,7 +2424,6 @@ fn handoff_refuses_head_moved_after_snap() {
         .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
         .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()));
     let child = command.spawn().unwrap();
-    let pid = child.id().to_string();
 
     let deadline = Instant::now() + Duration::from_secs(60);
     let handed = loop {
@@ -2446,13 +2454,7 @@ fn handoff_refuses_head_moved_after_snap() {
         );
         std::thread::yield_now();
     };
-    assert!(
-        std::process::Command::new("kill")
-            .args(["-STOP", pid.as_str()])
-            .status()
-            .unwrap()
-            .success()
-    );
+    signal(&child, Signal::STOP);
     drop(idle);
     let mut child = Stopped(Some(child));
 
@@ -2472,18 +2474,23 @@ fn handoff_refuses_head_moved_after_snap() {
     let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
     let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
     let after = listed_ref(&json(&laptop, &ws, &["refs", "devbox"], Some(&ssh)), "main");
+    if after["snapshot"].as_str() == Some(handed.as_str()) {
+        return false;
+    }
     assert_eq!(status.code(), Some(3), "stdout={stdout} stderr={stderr}");
+    // The scan's check, or the push's own when the stop landed between them.
     assert!(
-        stderr.contains("changed while it was being saved for handoff"),
+        stderr.contains("changed while it was being saved for handoff")
+            || stderr.contains("moved since it was scanned"),
         "{stderr}"
     );
     assert_eq!(after, before, "the refusal published the unchecked head");
-    assert_ne!(after["snapshot"].as_str(), Some(handed.as_str()));
     assert_eq!(
         json(&laptop, &ws, &["show", &concurrent], None)["id"],
         concurrent,
         "the concurrent local snapshot was lost"
     );
+    true
 }
 
 fn set_machine_name(env: &TestEnv, name: &str) {
