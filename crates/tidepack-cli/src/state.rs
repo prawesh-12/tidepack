@@ -1201,7 +1201,7 @@ fn write_record<T: Serialize>(
                 .union(rustix::fs::OFlags::EXCL)
                 .union(rustix::fs::OFlags::NOFOLLOW)
                 .union(rustix::fs::OFlags::CLOEXEC),
-            rustix::fs::Mode::from_raw_mode(FILE_MODE),
+            rustix::fs::Mode::from_raw_mode(FILE_MODE as _),
         );
         let mut file = match opened {
             Ok(fd) => File::from(fd),

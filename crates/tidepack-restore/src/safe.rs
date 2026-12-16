@@ -144,16 +144,10 @@ impl SafeRoot {
     }
 
     /// The root folder's identity (device, inode).
-    #[cfg_attr(
-        target_os = "linux",
-        expect(
-            clippy::useless_conversion,
-            reason = "st_dev and st_ino are u64 on Linux but narrower on macOS"
-        )
-    )]
     pub(crate) fn identity(&self) -> Result<(u64, u64)> {
         let stat = rustix::fs::fstat(&self.root).map_err(|errno| io_at(b"")(errno.into()))?;
-        Ok((stat.st_dev.into(), stat.st_ino.into()))
+        // `st_dev` is `i32` on macOS, so `into()` would not compile there.
+        Ok((stat.st_dev as u64, stat.st_ino as u64))
     }
 
     /// Remove `relative` and everything below it. A symlink is removed

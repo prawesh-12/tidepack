@@ -2219,17 +2219,15 @@ fn prepare_handoff_table() {
     // apply refuses rather than publishing a different set than shown.
     {
         let (laptop, _desk, ws, repo, _url) = scenario();
+        let third = TestEnv::new();
+        let third_key = ok(&third, third.root(), &["key", "show"]);
+        let added = json(&laptop, &ws, &["key", "add", third_key.trim()]);
+        let third_id = added["key_id"].as_str().unwrap();
         let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
         let op = prepared["operation_id"].as_str().unwrap().to_owned();
         let repo_id: tidepack_store::RepoId = repo.parse().unwrap();
         let keys_dir = tidepack_store::StoreDirs::new(&laptop.paths(), repo_id).keys();
-        let victim = fs::read_dir(&keys_dir)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        fs::remove_file(&victim).unwrap();
+        fs::remove_file(keys_dir.join(format!("{third_id}.age"))).unwrap();
 
         let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -2967,21 +2965,20 @@ fn stop_child(child: &mut std::process::Child) -> bool {
             .success()
     );
     // Confirm the stop actually landed before the test edits files.
-    let stat_path = format!("/proc/{pid}/stat");
+    // `ps`, because macOS has no `/proc`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        match fs::read_to_string(&stat_path) {
-            Ok(stat) => {
-                let state = stat.rsplit(')').next().unwrap_or("").trim();
-                if state.starts_with('T') {
-                    return true;
-                }
-                if state.starts_with('Z') {
-                    child.wait().unwrap();
-                    return false;
-                }
-            }
-            Err(error) => panic!("cannot read the state of child {pid}: {error}"),
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.as_str()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if state.starts_with('T') {
+            return true;
+        }
+        if state.starts_with('Z') {
+            child.wait().unwrap();
+            return false;
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -3293,9 +3290,18 @@ fn resume_reuses_existing_checkout() {
 
             let status3 = child3.resume_and_wait();
             let err3 = fs::read_to_string(&stderr3).unwrap_or_default();
+            // The stop landed after the claim's own check: not this row's
+            // race. A receiver that never checked would miss every time.
+            if main_ref(&laptop3, &ws3) != ref_before3 {
+                missed += 1;
+                assert!(
+                    missed < 10,
+                    "{row}: always claimed despite the edit: {err3}"
+                );
+                continue;
+            }
             assert_eq!(status3.code(), Some(3), "{row}: {err3}");
             assert!(err3.contains("changed after it was saved"), "{row}: {err3}");
-            assert_eq!(main_ref(&laptop3, &ws3), ref_before3, "{row}");
             assert_eq!(fs::read(&a3).unwrap(), late3, "{row}");
             let recovered3 = desk3.root().join("pre-resume3");
             ok(
@@ -3409,6 +3415,12 @@ fn resume_reuses_existing_checkout() {
         let second_err = String::from_utf8_lossy(&second.stderr).into_owned();
         assert_eq!(second.status.code(), Some(6), "{second_err}");
         assert!(second_err.contains("another resume"), "{second_err}");
+        // Already restored: an edit now is ordinary later work.
+        if fs::read(desk4_ws.join("a.txt")).ok().as_deref() != Some(b"desk dirty\n") {
+            missed += 1;
+            assert!(missed < 10, "the receiver always restored before the edit");
+            continue;
+        }
         write_file(&desk4_ws, "a.txt", b"after claim edit\n");
 
         let status4 = child4.resume_and_wait();
@@ -3510,9 +3522,13 @@ fn resume_reuses_existing_checkout() {
 
         let status5 = child5.resume_and_wait();
         let err5 = fs::read_to_string(&stderr5).unwrap_or_default();
+        if main_ref(&laptop5, &ws5) != ref_before5 {
+            missed += 1;
+            assert!(missed < 10, "always claimed despite the new file: {err5}");
+            continue;
+        }
         assert_eq!(status5.code(), Some(3), "{err5}");
         assert!(err5.contains("changed after it was saved"), "{err5}");
-        assert_eq!(main_ref(&laptop5, &ws5), ref_before5);
         assert_eq!(
             fs::read(desk5_ws.join("a.txt")).unwrap(),
             b"created meanwhile\n"
