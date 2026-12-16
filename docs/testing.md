@@ -1,6 +1,24 @@
 # Testing
 
-What is tested, how to run it, what the last full run showed, and what nobody has tested yet. House rules for writing tests are in [CONTRIBUTING](../CONTRIBUTING.md#testing).
+What was tested end to end, the automated suites and their latest results, and what nobody has tested yet. House rules for writing tests are in [CONTRIBUTING](../CONTRIBUTING.md#testing).
+
+## Tested end to end
+
+These ran with the real `tidepack` command on two real machines: a Linux laptop on a home connection, and an Ubuntu 24.04 server on AWS, with a private Amazon S3 bucket. Large uploads ran on the upload changes in `7c4d47c` and `afece57`, and using both remotes on `e848211`. The other journeys ran on `c33f6ee`, earlier the same day. Everything on AWS was deleted afterwards.
+
+| Journey | How it was checked | Result |
+|---|---|---|
+| **Pair** the laptop with the server over SSH | A different expected key was tried first | Wrong key refused, right key added |
+| **Hand off over SSH**, work on the server, bring it back | Compared every file's contents and mode, links, Git commits, uncommitted files and a deleted file | All matched, both ways |
+| **Hand off through Amazon S3** and back | The same project, with the server allowed into that one bucket only | Work arrived, both ways |
+| **Move a live Claude Code chat** to the server and back over SSH | Gave it a code word on the laptop, then asked for it on the server and again at home | It remembered both times, and the file it made on the server came home |
+| **Large uploads** on a slow home line | 130 MB to S3 in one run; a 200 MB project over SSH, with the last 66 MB sent in one run after interrupted ones | Both finished, and the 200 MB file matched on the server |
+| **Use the server and the bucket** for one project | Went there and back through each, then used the server again | Worked |
+| **Resume work another machine still owns** | Tried from the laptop while the server had it | Refused, naming the owner |
+| **Resume over unsaved edits** | Edited a file on the laptop first | The edit was kept on a side ref |
+| **Lose the network during an S3 upload** | Blocked it after 61 MB, then killed the command | The bucket kept the older snapshot; running it again finished, file intact |
+| **Lose the network during an SSH download** | Silenced it for 45 seconds; separately, killed the connection | The first carried on; the second left the folder as it was and finished when run again |
+| **Read the bucket as an outsider** | Searched every stored object for names, file contents and chat text | Nothing readable |
 
 ## The suites
 
@@ -13,13 +31,13 @@ What is tested, how to run it, what the last full run showed, and what nobody ha
 | Power loss | A confirmed snapshot survives losing every unsynced write | Weekly, on Linux | [`tests/lazyfs/run.sh`](../tests/lazyfs/README.md) |
 | Compatibility | This version and an older one read each other's stores and talk to each other | By hand, before a release | `.github/scripts/compat-check.sh OLD NEW` |
 | Fuzzing | Random bytes never crash the decoders of untrusted data | By hand ([ADR 0017](adr/0017-release-supply-chain.md)) | `cargo +nightly fuzz run TARGET` |
-| Two real machines | The whole journey with a real server, a real bucket and a real agent | By hand, before a release | [Below](#two-real-machines) |
+| Two real machines | The whole journey with a real server, a real bucket and a real agent | By hand, before a release | [Below](#repeating-the-two-machine-test) |
 
 Run the slow suite after changing garbage collection or sync, and the Docker suite after changing a transport.
 
 ## Last results
 
-For version 0.3.0, on 2026-12-16. "Final code" is commit `e848211`, which has all the fixes listed below.
+For version 0.3.0, on 2026-12-16. "Final code" is commit `e848211`.
 
 | Check | Result | Code |
 |---|---|---|
@@ -28,45 +46,15 @@ For version 0.3.0, on 2026-12-16. "Final code" is commit `e848211`, which has al
 | Crash, Linux | 35 passed, 3 skipped | Final code |
 | Slow | 390 passed with the long cases on, plus the 6 big or concurrent tests | Final code |
 | Docker | Both passed: OpenSSH, and MinIO including a 600 KB/s line | Final code |
-| Two real machines | Passed, after three fixes | Final code |
 | Licences and security advisories | Passed | Final code |
-| Ordinary and crash, macOS | Passed | `c33f6ee`, before the three fixes |
+| Ordinary and crash, macOS | Passed | `c33f6ee`, an earlier commit |
 | Compatibility with v0.2.0 | Passed | Final code |
 | Fuzzing | 102 million inputs over six targets, two minutes each, no crash | `d02e258` |
 | Power loss | Passed on 2026-12-12 | `fd06e23` (v0.2.0); not yet run on 0.3.0 |
 
 A code review of encryption, pairing, handoff, restore and remote input at `d02e258` found no way in. An AI agent did it, so it doesn't replace the outside review planned before 1.0 ([security](security.md)).
 
-## Two real machines
-
-A Linux laptop on a home connection (uploads of about 0.6 to 1.2 MB/s), a small Ubuntu 24.04 server on AWS, and a private Amazon S3 bucket. The server could reach only that bucket. The server's SSH key was checked through AWS before the first connection. Everything was deleted afterwards.
-
-### What worked
-
-| Case | Result |
-|---|---|
-| Pair with the server | The reader was added. A different expected key was refused and nothing was added |
-| Laptop to server and back over SSH | File contents, modes, links, Git commits, uncommitted files and a deleted file all matched |
-| The same journey through S3 | Matched, with the server using credentials for that one bucket |
-| Resume while the server still owns the work | Refused (exit 3), naming the owner |
-| Laptop file edited before resuming | The edit was kept on a side ref |
-| A real Claude Code chat (2.1.347 and 2.1.348), over SSH | Given a code word on the laptop, it recalled the word on the server, created a file there, and recalled both back on the laptop |
-| S3 upload cut off after 61 MB, then killed | The bucket kept the older snapshot; running the command again sent a 400 MB file that arrived intact |
-| SSH network silent for 45 seconds during a download | The download carried on and finished |
-| SSH connection killed during a download | The folder was left as it was; running the command again finished |
-| What the bucket can read | A search of every stored object for names, file contents and chat text found nothing |
-
-### What broke, and the fixes
-
-| Problem | Cause | Fix |
-|---|---|---|
-| A 200 MB handoff over SSH failed every time with "stopped responding" | A two-minute limit counted from when each piece was queued, even while data was moving | `7c4d47c`: the limit counts only time in which nothing moves |
-| A 130 MB push to S3 failed after 34 seconds | The S3 library allows 30 seconds for a whole request, upload included | `afece57`: requests that carry pack bytes get 15 minutes |
-| Using the server and the bucket for one project made the laptop report the server as tampered with | Syncing with the bucket lowered the ownership counter in the server's own store | `e848211`: a sync never lowers it ([ADR 0029](adr/0029-a-store-never-lowers-its-own-fence.md)) |
-
-Each fix has a test that fails without it. All three cases were then repeated on the same server and bucket, and passed: the S3 push took 117 seconds and the SSH handoff finished. The project whose counter had already been lowered worked again after its next handoff.
-
-### Repeating it
+## Repeating the two-machine test
 
 1. Install the same `tidepack` version on both machines, and make sure `ssh HOST` works without a prompt.
 2. In a throwaway project on the laptop, run `tidepack init`, then `tidepack pair HOST --ssh HOST`.
