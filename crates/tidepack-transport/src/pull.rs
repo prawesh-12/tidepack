@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use tidepack_core::{Decode, Entry, ObjectId, ObjectKind, RefName, Snapshot, Tree};
 use tidepack_store::storage::{MAX_RANGE_BYTES, MAX_RANGES};
 use tidepack_store::{
-    CommitOutcome, CommitRequest, PackId, PackInfo, RefState, RefUpdate, SnapshotRow, Store,
-    StoredEntry, open_verified,
+    CommitOutcome, CommitRequest, Ownership, PackId, PackInfo, RefState, RefUpdate, SnapshotRow,
+    Store, StoredEntry, open_verified,
 };
 
 use crate::SyncTarget;
@@ -84,8 +84,8 @@ pub async fn pull(
         && is_ancestor(store, wanted, local.snapshot)?
     {
         // Nothing to fetch, but a handoff may have changed the owner.
-        if local.ownership() != state.ownership() {
-            mirror_owner(store, local, &state)?;
+        if let Some(ownership) = local.adopt_ownership(&state) {
+            mirror_owner(store, local, ownership)?;
         }
         record_seen(store, target.remote_name, name, &state)?;
         return Ok(report);
@@ -219,7 +219,7 @@ pub async fn pull(
                 name: name.clone(),
                 expect_version: Some(local.version),
                 new_snapshot: wanted,
-                ownership: Some(state.ownership()),
+                ownership: local.adopt_ownership(&state),
             };
             if behind {
                 (
@@ -444,14 +444,15 @@ fn holding_side_ref(store: &Store, name: &RefName, snapshot: ObjectId) -> Result
     }
 }
 
-/// Give the local ref the remote's owner and fence; its snapshot stays.
-fn mirror_owner(store: &Store, local: &RefState, remote: &RefState) -> Result<()> {
+/// Give the local ref the owner and fence a remote brought; its snapshot
+/// stays.
+fn mirror_owner(store: &Store, local: &RefState, ownership: Ownership) -> Result<()> {
     let outcome = store.begin_write()?.commit(CommitRequest {
         ref_update: Some(RefUpdate {
             name: local.name.clone(),
             expect_version: Some(local.version),
             new_snapshot: local.snapshot,
-            ownership: Some(remote.ownership()),
+            ownership: Some(ownership),
         }),
         ..CommitRequest::default()
     })?;

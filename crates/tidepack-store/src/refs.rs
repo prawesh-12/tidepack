@@ -51,6 +51,29 @@ impl RefState {
         }
     }
 
+    /// What this local ref's ownership becomes after syncing with a remote
+    /// whose copy is `remote`, or `None` when nothing changes.
+    ///
+    /// This store may itself be another machine's remote, and a fence counts
+    /// for one remote only. So `remote`'s fence never lowers this one, and a
+    /// new owner always raises it. A remote where the ref was never handed
+    /// off (fence 0) says nothing about who owns it.
+    pub fn adopt_ownership(&self, remote: &Self) -> Option<Ownership> {
+        if remote.fence == 0 {
+            return None;
+        }
+        let least = if remote.owner == self.owner {
+            self.fence
+        } else {
+            self.fence + 1
+        };
+        let adopted = Ownership {
+            fence: remote.fence.max(least),
+            ..remote.ownership()
+        };
+        (adopted != self.ownership()).then_some(adopted)
+    }
+
     /// Whether a snapshot taken by `machine` belongs on this ref: the ref
     /// was never handed off, or `machine` owns it.
     pub fn writable_by(&self, machine: &str) -> bool {

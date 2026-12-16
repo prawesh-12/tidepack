@@ -277,7 +277,7 @@ cas_ref(expect R's version, the held fence, a new sealed record: version + 1, sa
 
 - If the head is the remote head this machine last saw (or before it), the remote already has it: nothing more is sent.
 - Otherwise the head goes to a side ref on the remote: this machine's active side ref (below) if the remote's copy of it is on the head's line, else the first `<ref>@<machine>-<n>` free both here and on the remote. It is pushed like any ref, and a side ref has no owner or fence.
-- Locally, the side ref holds the head too and becomes the active one, and the local ref takes the remote's owner and fence, so later snapshots here go to the side ref.
+- Locally, the side ref holds the head too and becomes the active one, and the local ref adopts the remote's [ownership](#ownership), so later snapshots here go to the side ref.
 
 The command reports both names and exits 3. Nothing is merged.
 
@@ -291,7 +291,7 @@ The command reports both names and exits 3. Nothing is merged.
 
 ```text
 hello (the remote must hold this repository); refresh the index; read the remote ref R, with the checks above
-R in the local store and an ancestor of the local head: up to date (the local ref takes R's owner and fence if they differ)
+R in the local store and an ancestor of the local head: up to date (the local ref adopts R's ownership)
 fetch R's snapshots back to one the local store has (first parents, at most 100,000);
     an ancestor the remote no longer holds ends the chain there
 for each fetched snapshot, newest first, its closure: trees the local store lacks, level by level;
@@ -305,7 +305,7 @@ commit checked objects in batches; in a final transaction publish snapshot rows 
     the local head is R's ancestor, or is the remote head this machine last saw: move it to R
     otherwise: keep the local head under the side ref <ref>@<machine>-<n> (or under this machine's
         active side ref, if that already holds it), then move the ref to R
-    the local ref takes R's owner and fence
+    the local ref adopts R's ownership
 record R in remote_refs
 ```
 
@@ -318,6 +318,7 @@ A ref (never a side ref) can have an owner: the one machine whose snapshots and 
 - **Claim** (`tidepack take`): `cas_ref` with the ref's own fence and `claim` (default lease 7 days). It succeeds if nobody owns the ref, its lease ran out, it is this machine's already, or with `force`. On success this machine holds the new fence, its local copy of the ref takes the new owner, and its active side ref is forgotten. Refused against a live owner, the command names the owner and when the lease runs out.
 - **Release** (a handoff): `cas_ref` with the held fence and `release`. Nobody owns the ref afterwards, and the fence is one higher than anything held.
 - **Release in the local store** (`tidepack handoff --here`): the same change made by a local commit instead of `cas_ref`, on the machine whose own store is the remote. The commit expects the version it read, clears the owner and raises the fence by one, so the next claim over the wire finds an ordinary released ref.
+- **Adopt** (after any sync): the local ref takes the remote's owner, unless the remote's fence is 0. Its fence becomes the remote's, but never lower than it was, and at least one higher when the owner changes. This store may be another machine's remote, and that machine must never see its fence go back ([ADR 0029](../adr/0029-a-store-never-lowers-its-own-fence.md)).
 - **Renew:** every push by the owner that moves the ref renews its lease.
 - **Listing** (`tidepack refs <remote>`): `list_refs`, with every record opened and checked as above; refs it shows are sorted by name and appear once.
 

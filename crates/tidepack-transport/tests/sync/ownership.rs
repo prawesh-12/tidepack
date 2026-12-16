@@ -2,6 +2,7 @@
 //! Nothing is merged and nothing is lost.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tidepack_core::{ObjectId, RefName};
@@ -9,8 +10,8 @@ use tidepack_engine::{Engine, SideRef};
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{HiddenRef, OwnerChange, RemoteRef};
 use tidepack_transport::{
-    OwnerReport, PullOutcome, PushOptions, PushReport, RemoteExpect, SyncError, change_owner,
-    list_remote_refs, pull, push,
+    LocalRemote, OwnerReport, PullOutcome, PushOptions, PushReport, Remote, RemoteExpect,
+    SyncError, SyncTarget, change_owner, list_remote_refs, pull, push,
 };
 
 use crate::support::{REMOTE, World, head, main_ref, snap, target, write};
@@ -389,6 +390,85 @@ async fn take_table() {
         .await
         .unwrap();
     assert_eq!(reclaimed.state.fence, now.fence + 1);
+}
+
+/// IF a machine whose own store is another machine's remote also syncs
+/// the ref with a second remote THEN its store SHALL never lower the
+/// ref's fence, nor change its owner without raising it: either would
+/// read as a rollback, or pass unnoticed, on the first machine.
+#[tokio::test]
+async fn second_remote_never_lowers_a_fence() {
+    let world = super::world();
+    let main = main_ref();
+    let desk = world.machine("desk");
+    // The desk's own store, as the laptop reaches it.
+    let desk_remote: Arc<dyn Remote> = Arc::new(LocalRemote::new(
+        world.env.root.path().join("desk"),
+        Some(desk.machine().id.clone()),
+    ));
+    let via_desk = SyncTarget {
+        remote_name: "ssh://desk",
+        ..target(&world.a, &main)
+    };
+    let on_desk = async |change| {
+        change_owner(
+            world.a.store(),
+            desk_remote.as_ref(),
+            &via_desk,
+            change,
+            false,
+            None,
+        )
+        .await
+    };
+    let desk_main = || {
+        let store = desk.store();
+        let state = store.db().read_ref(&main, store.crypto()).unwrap().unwrap();
+        (state.owner_name, state.fence)
+    };
+    write(&world.ws, "a.txt", b"one");
+    snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        desk_remote.clone(),
+        &via_desk,
+        PushOptions::default(),
+    )
+    .await
+    .unwrap();
+    on_desk(claim()).await.unwrap();
+    on_desk(OwnerChange::Release).await.unwrap();
+    on_desk(claim()).await.unwrap();
+    assert_eq!(desk_main(), (Some("laptop".to_owned()), 3));
+
+    // never_handed_off: the second remote has no owner to report.
+    push_ref(&world, &world.a, &main).await.unwrap();
+    let from_second = async || {
+        pull(desk.store(), world.remote().as_ref(), &target(&desk, &main))
+            .await
+            .unwrap()
+    };
+    from_second().await;
+    assert_eq!(desk_main(), (Some("laptop".to_owned()), 3));
+
+    // same_owner_lower_fence, then new_owner_lower_fence.
+    owner(&world, &world.a, claim(), false).await.unwrap();
+    from_second().await;
+    assert_eq!(desk_main(), (Some("laptop".to_owned()), 3));
+    owner(&world, &world.a, OwnerChange::Release, false)
+        .await
+        .unwrap();
+    from_second().await;
+    assert_eq!(desk_main(), (None, 4));
+    owner(&world, &desk, claim(), false).await.unwrap();
+    assert_eq!(desk_main(), (Some("desk".to_owned()), 5));
+
+    // The laptop is told the ref moved on, not that the desk tampered.
+    let refused = on_desk(OwnerChange::Release).await;
+    assert!(
+        matches!(&refused, Err(SyncError::Fenced { owner_name, .. }) if owner_name.as_deref() == Some("desk")),
+        "{refused:?}"
+    );
 }
 
 /// One thing that happened to the remote's `main`, at the version the

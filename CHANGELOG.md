@@ -69,6 +69,9 @@ version interoperate.
 - Large pushes and pulls over a slow line finish on S3. Each pack had
   30 seconds to transfer, the client library's default; it now has
   15 minutes, and `AWS_TIMEOUT` sets another limit.
+- Using an SSH machine and a second remote for the same project no longer
+  makes the machine look tampered with. Syncing with the second remote
+  could lower the ownership counter in the machine's own store (ADR 0029).
 - `resume --to` and `fork --to` use the folder's real path. A trailing
   slash, `.` or `..` used to be recorded as typed, so the agent could
   not find the restored conversation and a later resume did not
