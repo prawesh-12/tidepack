@@ -1,0 +1,39 @@
+---
+source: crates/tidepack-cli/tests/cli.rs
+expression: pretty
+---
+{
+  "schema_version": 1,
+  "state": "changes_pending",
+  "ref": "main",
+  "workspace": {
+    "git": "none",
+    "changed_files": 2
+  },
+  "local": {
+    "snapshot": "<snapshot>",
+    "created_at_ms": 0
+  },
+  "session": {
+    "files_newer_than_snapshot": 0,
+    "settling": false,
+    "partial_tail": false
+  },
+  "remote": {
+    "name": "store",
+    "state": "matches",
+    "snapshot": "<snapshot>",
+    "version": 1,
+    "fence": 0,
+    "owner": "unowned",
+    "reason": null
+  },
+  "observed_at_ms": 0,
+  "blockers": [
+    {
+      "reason": "local_changes"
+    }
+  ],
+  "next_action": "review_local_changes",
+  "resume_argv": null
+}

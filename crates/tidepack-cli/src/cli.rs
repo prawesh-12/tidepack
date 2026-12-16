@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand};
+use tidepack_agents::{AgentKind, SessionChoice};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -97,6 +98,83 @@ pub enum Command {
     Rekey(RekeyArgs),
     /// Print shell code defining the `tp` alias when `tp` is still free
     ShellInit(ShellInitArgs),
+    /// Show what is saved, sent and still only here (changes nothing)
+    Ready(ReadyArgs),
+    /// Enroll an SSH host's public key as a reader of this workspace
+    Pair(PairArgs),
+    /// Inspect one local handoff or resume operation record
+    Operation(OperationArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct OperationArgs {
+    /// Show subcommand
+    #[command(subcommand)]
+    pub command: OperationCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OperationCommand {
+    /// Show one operation record; --refresh reconciles it with the remote authority
+    Show {
+        /// The operation id from prepare or resume output
+        #[arg(value_parser = operation_id_arg)]
+        id: String,
+        /// Read the remote authority and reconcile the record
+        #[arg(long)]
+        refresh: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PairArgs {
+    /// The remote name to create or verify
+    pub name: String,
+    /// The compute host: [user@]host[:port], not a URL
+    #[arg(long = "ssh", value_name = "HOST", value_parser = pair_ssh_arg)]
+    pub ssh: String,
+    /// The tidepack binary on the host (default: tidepack on its PATH)
+    #[arg(long = "remote-bin", value_name = "PATH")]
+    pub remote_bin: Option<String>,
+    /// Enroll only if the host offers exactly this public recipient
+    #[arg(long = "expect-recipient", value_name = "RECIPIENT")]
+    pub expect_recipient: Option<String>,
+    /// Show the full recipient at the prompt instead of a short form
+    #[arg(long = "show-full-recipient")]
+    pub show_full_recipient: bool,
+}
+
+fn pair_ssh_arg(text: &str) -> Result<String, String> {
+    if text.contains("://") {
+        return Err("a remote URL is not an ssh host; give [user@]host[:port]".to_string());
+    }
+    Ok(text.to_string())
+}
+
+#[derive(Debug, Args)]
+pub struct ReadyArgs {
+    /// The configured remote to check (none: local facts only)
+    #[arg(value_parser = ready_remote_arg)]
+    pub remote: Option<String>,
+    /// The ref to check (default: this workspace's)
+    #[arg(long = "ref", value_name = "REF")]
+    pub ref_name: Option<String>,
+    /// List this workspace's session candidates locally (no remote)
+    #[arg(long = "list-sessions", conflicts_with_all = ["remote", "ref_name"])]
+    pub list_sessions: bool,
+    /// Continue a session listing from this cursor
+    #[arg(long = "cursor", value_name = "CURSOR", requires = "list_sessions")]
+    pub cursor: Option<String>,
+}
+
+fn ready_remote_arg(text: &str) -> Result<String, String> {
+    if text.contains("://") {
+        return Err(
+            "a remote URL is not a remote name; add it with `tidepack remote add` first"
+                .to_string(),
+        );
+    }
+    Ok(text.to_string())
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +257,43 @@ pub struct HandoffArgs {
     /// also accepts a finding fingerprint from push --json block output
     #[arg(long = "allow-secret", value_name = "GLOB_OR_FINGERPRINT")]
     pub allow_secret: Vec<String>,
+    /// The agent whose conversation to continue there (needs --session)
+    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"], requires = "session")]
+    pub agent: Option<String>,
+    /// The exact session id to continue (needs --agent)
+    #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
+    pub session: Option<String>,
+    /// Release the workspace in this machine's own store, for a machine
+    /// that resumes from here over SSH. Sends nothing
+    #[arg(long = "here", conflicts_with_all = ["remote", "prepare", "apply"])]
+    pub here: bool,
+    /// Prepare a reviewed handoff without sending anything
+    #[arg(long = "prepare", conflicts_with_all = ["apply", "allow_secret"])]
+    pub prepare: bool,
+    /// Apply a prepared handoff by operation id
+    #[arg(
+        long = "apply",
+        value_name = "OP_ID",
+        value_parser = operation_id_arg,
+        conflicts_with_all = ["remote", "ref_name", "message", "allow_secret", "agent", "session", "prepare"]
+    )]
+    pub apply: Option<String>,
+}
+
+fn operation_id_arg(text: &str) -> Result<String, String> {
+    if crate::state::valid_operation_id(text) {
+        Ok(text.to_string())
+    } else {
+        Err("an operation id is 32 lower-case hex characters".to_string())
+    }
+}
+
+fn session_id_arg(text: &str) -> Result<String, String> {
+    if SessionChoice::new(AgentKind::Claude, text).is_some() {
+        Ok(text.to_string())
+    } else {
+        Err("a session id is 1 to 128 letters, digits, '-' or '_' (full id, no prefix)".to_string())
+    }
 }
 
 #[derive(Debug, Args)]
@@ -198,11 +313,32 @@ pub struct ResumeArgs {
     #[arg(long)]
     pub launch: bool,
     /// Restore the files but do not place agent session files
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["agent", "session", "launch"])]
     pub no_sessions: bool,
     /// Claim the ref even from a live owner, and back up conflicting session files
     #[arg(long)]
     pub force: bool,
+    /// The agent whose conversation to continue (needs --session)
+    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"], requires = "session")]
+    pub agent: Option<String>,
+    /// The exact session id to continue (needs --agent)
+    #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
+    pub session: Option<String>,
+    /// Refuse unless the pulled snapshot is exactly this id (from reviewed pickup arguments)
+    #[arg(long = "expect-snapshot", value_name = "SNAPSHOT_ID", value_parser = expect_snapshot_arg)]
+    pub expect_snapshot: Option<String>,
+}
+
+fn expect_snapshot_arg(text: &str) -> Result<String, String> {
+    let valid = text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if valid {
+        Ok(text.to_string())
+    } else {
+        Err("a snapshot id is 64 lower-case hex characters".to_string())
+    }
 }
 
 #[derive(Debug, Args)]
@@ -380,7 +516,11 @@ pub struct RestoreArgs {
 #[derive(Debug, Subcommand)]
 pub enum KeyCommand {
     /// Print this machine's public key (an age recipient)
-    Show,
+    Show {
+        /// Fail instead of creating an identity file if none exists yet
+        #[arg(long = "existing-only")]
+        existing_only: bool,
+    },
     /// Let one more key open the store
     Add(KeyAddArgs),
     /// List the key files and their key types

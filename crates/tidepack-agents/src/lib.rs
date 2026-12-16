@@ -7,7 +7,7 @@
 //! never written.
 
 mod import;
-use import::import_into;
+use import::{import_into, verdicts};
 pub mod claude;
 pub mod codex;
 mod rewrite;
@@ -45,6 +45,11 @@ pub enum AgentsError {
     /// nor a prefix of the incoming ones. Nothing was written.
     #[error("existing session files differ from the imported ones: {}", show_paths(.paths))]
     Conflict { paths: Vec<Vec<u8>> },
+    /// A destination is a directory, a symlink, unreadable, or otherwise
+    /// unsafe to replace with a file. `--force` cannot override this and
+    /// nothing was written.
+    #[error("session destinations cannot be imported: {}", show_paths(.paths))]
+    Unsupported { paths: Vec<Vec<u8>> },
 }
 
 fn show_paths(paths: &[Vec<u8>]) -> String {
@@ -99,6 +104,203 @@ impl AgentKind {
     pub fn version_known(&self, version: &str) -> bool {
         self.known_versions().contains(&version)
     }
+}
+
+impl std::fmt::Display for AgentKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// An explicit conversation choice: one agent and one exact session id.
+/// The id alphabet is closed so the value is safe in argv and file
+/// names alike; anything else is not a choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionChoice {
+    pub agent: AgentKind,
+    pub id: String,
+}
+
+impl SessionChoice {
+    pub fn new(agent: AgentKind, id: &str) -> Option<Self> {
+        let valid = !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+        valid.then(|| Self {
+            agent,
+            id: id.to_string(),
+        })
+    }
+}
+
+/// How an incoming snapshot's sessions may be launched.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaunchPlan {
+    /// The one argv to exec, when exactly one conversation launches.
+    pub argv: Option<Vec<String>>,
+    /// How many launchable `(agent, last_session_id)` pairs exist.
+    pub candidates: usize,
+    /// The launchable pairs, for warnings and listings.
+    pub pairs: Vec<(AgentKind, String)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SelectError {
+    #[error("session {id} is not in this snapshot's {agent} sessions")]
+    NotInSnapshot { agent: AgentKind, id: String },
+    #[error("the {agent} adapter is not enabled on this machine")]
+    AgentDisabled { agent: AgentKind },
+    #[error("the selected {agent} session's format is not recognised; it cannot be launched")]
+    UnknownFormat { agent: AgentKind },
+    #[error("session {id} appears more than once in this snapshot's {agent} sessions")]
+    Duplicate { agent: AgentKind, id: String },
+}
+
+/// Decide what a manifest may launch. With an explicit choice, only
+/// that pair launches. Without one, a single launchable pair launches
+/// and several launch none (the caller refuses `--launch` then).
+pub fn launch_plan(
+    manifest: &Manifest,
+    choice: Option<&SessionChoice>,
+    adapters: &[&dyn SessionAdapter],
+    captured: &[CapturedFile],
+) -> std::result::Result<LaunchPlan, SelectError> {
+    let pairs = implicit_pairs(manifest, captured, adapters);
+    if let Some(choice) = choice {
+        let adapter = adapters
+            .iter()
+            .find(|adapter| adapter.agent() == choice.agent)
+            .ok_or(SelectError::AgentDisabled {
+                agent: choice.agent,
+            })?;
+        let entry = manifest
+            .agent(choice.agent)
+            .ok_or_else(|| SelectError::NotInSnapshot {
+                agent: choice.agent,
+                id: choice.id.clone(),
+            })?;
+        let found: Vec<&ManifestSession> = entry
+            .sessions
+            .iter()
+            .filter(|session| session.id == choice.id)
+            .collect();
+        let session = match found.as_slice() {
+            [] => {
+                return Err(SelectError::NotInSnapshot {
+                    agent: choice.agent,
+                    id: choice.id.clone(),
+                });
+            }
+            [session] => session,
+            _ => {
+                return Err(SelectError::Duplicate {
+                    agent: choice.agent,
+                    id: choice.id.clone(),
+                });
+            }
+        };
+        // The conversation's own primary bytes decide eligibility;
+        // the agent-wide manifest format flag never does.
+        let files = session_files(captured, choice.agent, &session.files);
+        if !adapter.primary_format_known(&choice.id, &files) {
+            return Err(SelectError::UnknownFormat {
+                agent: choice.agent,
+            });
+        }
+        return Ok(LaunchPlan {
+            argv: Some(adapter.resume_command(&choice.id)),
+            candidates: pairs.len(),
+            pairs,
+        });
+    }
+    let argv = match pairs.as_slice() {
+        [(kind, id)] => adapters
+            .iter()
+            .find(|adapter| adapter.agent() == *kind)
+            .map(|adapter| adapter.resume_command(id)),
+        _ => None,
+    };
+    Ok(LaunchPlan {
+        argv,
+        candidates: pairs.len(),
+        pairs,
+    })
+}
+
+/// Sessions an unchosen launch may pick from: each adapter's
+/// `last_session_id` when it is present exactly once and its own
+/// primary bytes are recognised. (Recorded versions newer than the
+/// fixture list still launch on byte evidence; the untested-version
+/// warning lives at import.)
+pub fn launchable_sessions(
+    manifest: &Manifest,
+    captured: &[CapturedFile],
+    adapters: &[&dyn SessionAdapter],
+) -> Vec<(AgentKind, String)> {
+    implicit_pairs(manifest, captured, adapters)
+}
+
+fn implicit_pairs(
+    manifest: &Manifest,
+    captured: &[CapturedFile],
+    adapters: &[&dyn SessionAdapter],
+) -> Vec<(AgentKind, String)> {
+    let mut pairs = Vec::new();
+    for adapter in adapters {
+        let kind = adapter.agent();
+        let Some(entry) = manifest.agent(kind) else {
+            continue;
+        };
+        let Some(last) = &entry.last_session_id else {
+            continue;
+        };
+        let found: Vec<&ManifestSession> = entry
+            .sessions
+            .iter()
+            .filter(|session| &session.id == last)
+            .collect();
+        let [session] = found.as_slice() else {
+            continue;
+        };
+        let files = session_files(captured, kind, &session.files);
+        if adapter.primary_format_known(last, &files) {
+            pairs.push((kind, last.clone()));
+        }
+    }
+    pairs
+}
+
+fn session_files<'a>(
+    captured: &'a [CapturedFile],
+    kind: AgentKind,
+    files: &[String],
+) -> Vec<&'a CapturedFile> {
+    let prefix = match kind {
+        AgentKind::Claude => "claude/",
+        AgentKind::Codex => "codex/",
+    };
+    files
+        .iter()
+        .filter_map(|file| {
+            let wanted = format!("{prefix}{file}");
+            captured
+                .iter()
+                .find(|candidate| candidate.path == wanted.as_bytes())
+        })
+        .collect()
+}
+
+/// What importing one file would do at its destination, classified
+/// before anything is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Create,
+    Identical,
+    PrefixGrowth,
+    Conflict,
+    Unsupported,
 }
 
 /// An agent found on this machine.
@@ -235,6 +437,12 @@ pub trait SessionAdapter: Send + Sync {
     fn agent(&self) -> AgentKind;
     /// Home folder and version, when the agent or its home is present.
     fn detect(&self) -> Option<AgentInstall>;
+    /// Whether the agent program resolves on PATH at all — distinct
+    /// from a version probe that answers nothing.
+    fn program_present(&self) -> bool {
+        program_found(self.program_name())
+    }
+    fn program_name(&self) -> &str;
     /// The session files belonging to `workspace`.
     fn discover(&self, workspace: &Path) -> Result<Vec<SessionFiles>>;
     /// Read each file stably, trimmed to its last complete line, at its
@@ -251,8 +459,29 @@ pub trait SessionAdapter: Send + Sync {
         new_ws: &Path,
         opts: &ImportOpts,
     ) -> Result<ImportReport>;
+    /// Classify each file's destination without writing, using the
+    /// same rewrite rules as `import`. Paths are sessions-tree-relative
+    /// (with this agent's prefix), matching `ImportReport` paths.
+    fn preflight(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Result<Vec<(Vec<u8>, Verdict)>>;
     /// The command that continues session `session_id` in the workspace.
     fn resume_command(&self, session_id: &str) -> Vec<String>;
+    /// Whether this session's own primary file, among its captured
+    /// files, has a recognised format. A known sibling never confers
+    /// eligibility on an unknown conversation.
+    fn primary_format_known(&self, id: &str, files: &[&CapturedFile]) -> bool;
+    /// Whether adapter-relative `rel` is one of session `id`'s own
+    /// files (exact primary or its support subtree — never a
+    /// substring match against another session's files).
+    fn owns_file(&self, id: &str, rel: &[u8]) -> bool;
+    /// Whether session `id`'s own primary file in `group` currently
+    /// reads as a recognised format (listing state; unreadable or
+    /// unrecognised reads false).
+    fn session_format_known(&self, id: &str, group: &SessionFiles) -> bool;
 }
 
 /// Both adapters for this machine's resolved agent homes.
@@ -263,18 +492,28 @@ pub fn adapters(paths: &Paths) -> Vec<Box<dyn SessionAdapter>> {
     ]
 }
 
-/// `<program> --version` (five seconds at most), first version-shaped
-/// token of its first line.
-pub(crate) fn program_version(program: &str) -> Option<String> {
-    let mut found: Option<PathBuf> = None;
+pub(crate) fn program_found(program: &str) -> bool {
+    program_path(program).is_some()
+}
+
+fn program_path(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return path.is_file().then_some(path);
+    }
     for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
         let candidate = dir.join(program);
         if candidate.is_file() {
-            found = Some(candidate);
-            break;
+            return Some(candidate);
         }
     }
-    let path = found?;
+    None
+}
+
+/// `<program> --version` (five seconds at most), first version-shaped
+/// token of its first line.
+pub(crate) fn program_version(program: &str) -> Option<String> {
+    let path = program_path(program)?;
     let mut child = Command::new(path)
         .arg("--version")
         .stdin(Stdio::null())
@@ -558,13 +797,18 @@ fn agent_manifest(
             }
         }
         AgentKind::Codex => {
-            for (group, rel) in groups.iter().zip(&rels) {
-                let id = group
-                    .session_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| codex_id_from_name(rel_string(rel).as_str()));
-                sessions.entry(id).or_default().push(rel_string(rel));
+            // Attribute by the group that exported each file, never by
+            // zipping independently-ordered lists.
+            for group in groups {
+                let group_id = group.session_ids.first().cloned().unwrap_or_default();
+                for rel in &group.files {
+                    let id = if group_id.is_empty() {
+                        codex_id_from_name(rel_string(rel).as_str())
+                    } else {
+                        group_id.clone()
+                    };
+                    sessions.entry(id).or_default().push(rel_string(rel));
+                }
             }
             if sessions.is_empty() {
                 for rel in &rels {

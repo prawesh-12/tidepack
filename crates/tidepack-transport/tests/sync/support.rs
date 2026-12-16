@@ -341,6 +341,10 @@ pub struct Recorder {
     /// the push has already counted on (verify-before-commit tests).
     vanish_target: Mutex<Option<PackId>>,
     vanish_armed: AtomicBool,
+    /// Drop the next successful CAS reply instead of returning it.
+    lose_cas_reply: AtomicBool,
+    /// Run once after the next successful CAS on the inner remote.
+    cas_ok_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Recorder {
@@ -360,6 +364,8 @@ impl Recorder {
             put_delay: Duration::ZERO,
             vanish_target: Mutex::default(),
             vanish_armed: AtomicBool::new(false),
+            lose_cas_reply: AtomicBool::new(false),
+            cas_ok_hook: Mutex::default(),
         })
     }
 
@@ -379,6 +385,8 @@ impl Recorder {
             put_delay,
             vanish_target: Mutex::default(),
             vanish_armed: AtomicBool::new(false),
+            lose_cas_reply: AtomicBool::new(false),
+            cas_ok_hook: Mutex::default(),
         })
     }
 
@@ -393,6 +401,17 @@ impl Recorder {
     /// Apply `request` to the remote right before the next client CAS.
     pub fn race_next_cas(&self, request: CasRequest) {
         *self.race.lock().unwrap() = Some(request);
+    }
+
+    /// Apply the next client CAS on the inner remote, then lose its
+    /// reply: the client sees a timeout for a change that landed.
+    pub fn lose_next_cas_reply(&self) {
+        self.lose_cas_reply.store(true, Ordering::SeqCst);
+    }
+
+    /// Run `hook` right after the next successful inner CAS.
+    pub fn on_next_cas_ok(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.cas_ok_hook.lock().unwrap() = Some(hook);
     }
 
     pub fn methods(&self) -> Vec<String> {
@@ -617,7 +636,18 @@ impl Remote for Recorder {
             },
             request.new_sealed.clone(),
         );
-        self.inner.cas_ref(request).await
+        let outcome = self.inner.cas_ref(request).await;
+        if outcome.is_ok()
+            && let Some(hook) = self.cas_ok_hook.lock().unwrap().take()
+        {
+            hook();
+        }
+        if outcome.is_ok() && self.lose_cas_reply.swap(false, Ordering::SeqCst) {
+            return Err(SyncError::Timeout {
+                host: "recorder".to_owned(),
+            });
+        }
+        outcome
     }
 
     async fn acquire_upload_lease(&self, ttl: Duration) -> Result<Lease> {

@@ -1,6 +1,6 @@
 # Automatic snapshots from agent hooks
 
-Snapshot at the end of every agent turn, so every state you might want back exists, and `tidepack restore @-1` undoes exactly one turn. That includes edits the agent made through its shell, which the agent's own rewind cannot see.
+Snapshot at the end of every agent turn, so every state you might want back exists. Take a baseline snapshot first (`tidepack snap` before the agent starts): `@-1` names the parent of the newest snapshot, so after one captured turn `tidepack restore @-1` returns to that baseline. Without a baseline, the first hook snapshot has no parent to restore to; and if the hook skipped a turn (see `hook.log`), `@-1` spans more than one turn. That includes edits the agent made through its shell, which the agent's own rewind cannot see.
 
 ```sh
 tidepack hooks install claude
@@ -34,6 +34,10 @@ After installing for Codex, open Codex and run `/hooks` to review and trust the 
 
 `hooks uninstall` removes only handlers whose command is Tidepack's, cleaning up containers Tidepack created and leaving the rest as parsed. `hooks status` prints one line per agent and target file: installed, not installed, or file unreadable.
 
+## Hook health
+
+Configuration is not evidence. Alongside the target lines, `hooks status` reports the latest recorded outcome per agent for the current workspace — a captured snapshot, a no-change turn, a ref that kept moving, or a skip (`busy`/`error`) — in human lines and in the `recent_events` JSON field (see [CLI exit codes](../formats/cli-exit-codes.md) and [local state](../formats/local-state.md#hook-health-records)). An event is `historical` when no target for that agent is currently installed. No recorded event means unknown: the hook may never have run, was uninstalled, or its record is absent — `hooks status` never upgrades configuration alone into "turns are captured".
+
 ## The hook itself
 
 `tidepack snap --hook <agent>` reads the JSON the agent sends on stdin (working folder, session id), finds the workspace from its `cwd`, and snapshots with the session captured and named in the snapshot message (`turn end (claude, session 3b5f9abc)`). Guarantees:
@@ -44,4 +48,4 @@ After installing for Codex, open Codex and run `/hooks` to review and trust the 
 - Errors and timings go to `$TIDEPACK_STATE_DIR/hook.log` (one line each, rotated at 1 MiB keeping one old file). With `--quiet` (as installed), the only stderr output ever is one line on failure: `tidepack: snapshot skipped (see <log path>)`.
 - If this machine no longer owns the ref (after a handoff), the snapshot goes to the side ref, noted in the log.
 
-The per-turn budget is under 300 ms for small changes with a warm stat cache; a rebuild that rewrites a 100 MB binary costs a second or two of chunking and compression. Leave such folders out of `[include].ignored` if you don't want them in every turn's snapshot.
+The per-turn budget is under 300 ms for small changes with a warm stat cache. A rebuild that rewrites a 100 MB binary is the expensive case: on the reference laptop it took 9.5 s, almost all of it chunking, compressing and sealing the new binary (see [benchmark results](../../bench/results/2026-12-06-prawesh-asus-vivobook.md)). Leave such folders out of `[include].ignored` if you don't want them in every turn's snapshot.

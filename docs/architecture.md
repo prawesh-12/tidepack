@@ -203,6 +203,8 @@ sequenceDiagram
 
 Every ref has a version (for compare-and-swap) and a fencing token (a number that only goes up). A machine that no longer owns the workspace can't overwrite it; its work is kept under a side ref instead, and so are its local snapshots once it knows another machine owns the ref. Lease expiry is decided by the remote's clock only. Nothing is merged silently ([ADR 0011](adr/0011-refs-cas-ownership-fencing.md)).
 
+When the remote is the devbox's own store, the devbox hands back by releasing the ref there (`handoff --here`), and the laptop claims it over its usual route. The devbox never needs to reach the laptop ([ADR 0028](adr/0028-release-in-this-machines-own-store.md)).
+
 ## Agent sessions
 Adapters find an agent's session files for the workspace, store them in the snapshot, and on another machine place them where the agent expects, rewriting only the recorded working-folder fields. Tidepack never edits the agent's own databases ([ADR 0013](adr/0013-agent-sessions-copy-and-rewrite-cwd.md)).
 

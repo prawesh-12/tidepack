@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tidepack_scan::ScanRules;
 use tidepack_store::RepoId;
 
-use crate::exit::Hinted;
+use crate::exit::{Because, Hinted};
 
 pub const CONFIG_FILE: &str = ".tidepack.toml";
 const MACHINE_FILE: &str = "machine.toml";
@@ -178,7 +178,8 @@ pub fn discover(start: &Path) -> Result<Workspace> {
     Err(Hinted::error(
         format!("not a Tidepack workspace (no {CONFIG_FILE} here or above)"),
         "run `tidepack init` in the workspace folder",
-    ))
+    )
+    .because("no_workspace"))
 }
 
 pub fn load(file: &Path) -> Result<WorkspaceConfig> {
@@ -267,6 +268,16 @@ pub fn set_workspace_binding(
 /// Change the config file through `change`, check the result still loads,
 /// and replace the file atomically.
 fn edit(file: &Path, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
+    // Serialize the read-modify-write across processes: the lock sits
+    // beside the config and is held only for this edit, so unrelated
+    // sections edited concurrently are re-read, never lost.
+    let mut lock_path = file.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let _lock = tidepack_store::StoreLock::acquire(
+        &std::path::PathBuf::from(lock_path),
+        tidepack_store::lock::LOCK_TIMEOUT,
+    )
+    .context("cannot lock the workspace config")?;
     let text =
         fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
     let mut document: toml_edit::DocumentMut = text.parse().map_err(|error| {

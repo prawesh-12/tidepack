@@ -21,6 +21,8 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     ".netrc",
     ".pgpass",
     "*.tidepack-tmp-*",
+    "*.tidepack-new-*",
+    "*.tidepack-kept-*",
 ];
 
 /// `.git/` is always captured whole, as plain files, without ignore rules,

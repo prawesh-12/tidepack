@@ -16,6 +16,7 @@ snapshots taken inside it go to fork/try-redis; the original stays on main
 - Start the second agent in the new folder. `tidepack snap`, `log`, `restore` inside it work on `fork/try-redis`; the original folder stays on `main`. Both use the same store, so files they share are stored once.
 - See the fork's history from anywhere in the workspace with `tidepack log --all-refs` or `tidepack show fork/try-redis`.
 - When you're done, delete the folder. The ref and its snapshots stay until gc forgets them.
+- Forking a snapshot whose recorded `.git` is a file, shares a common directory, or is a symlink is refused (exit 1): the copy would arrive with Git metadata pointing at the original machine. No folder is created and no `fork/<name>` ref is published. Make a standalone clone, re-apply your changes there, and fork that instead. Snapshotting a linked worktree for backup on the same machine still works.
 
 ## How much disk it takes
 

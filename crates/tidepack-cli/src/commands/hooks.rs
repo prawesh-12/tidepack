@@ -281,12 +281,17 @@ fn uninstall(context: &Context, args: &HookAgentArgs) -> Result<()> {
 
 fn status(context: &Context) -> Result<()> {
     let mut rows: Vec<Value> = Vec::new();
+    let mut installed_agents: std::collections::HashSet<&'static str> =
+        std::collections::HashSet::new();
     for target in all_targets(context) {
         let state = match read_settings(&target.file) {
             Ok(Some(value)) if contains_ours(&value) => "installed",
             Ok(_) => "not installed",
             Err(_) => "file unreadable",
         };
+        if state == "installed" {
+            installed_agents.insert(target.agent.name());
+        }
         context.out.line(format!(
             "{} {}: {} ({})",
             target.agent.name(),
@@ -301,8 +306,155 @@ fn status(context: &Context) -> Result<()> {
             "state": state,
         }));
     }
-    context.out.json(&json!({ "targets": rows }));
+    let events = recent_events(context, &installed_agents);
+    context
+        .out
+        .json(&json!({ "targets": rows, "recent_events": events }));
     Ok(())
+}
+
+/// Latest recorded hook outcomes for the current workspace only.
+/// Absent or unreadable evidence yields no events: unknown, never a
+/// manufactured status.
+fn recent_events(
+    context: &Context,
+    installed_agents: &std::collections::HashSet<&str>,
+) -> Vec<Value> {
+    use data_encoding::BASE64;
+
+    let Ok(start) = context.start_dir() else {
+        return Vec::new();
+    };
+    let Ok(workspace) = config::discover(&start) else {
+        return Vec::new();
+    };
+    let (Ok(machine), Ok(repo_id)) = (
+        config::read_machine(context.paths.config_dir()),
+        workspace.config.repo_id(),
+    ) else {
+        return Vec::new();
+    };
+    let root_bytes = workspace.root.as_os_str().as_encoded_bytes();
+    let now_ms = tidepack_store::store::now_ms();
+    let mut events = Vec::new();
+    for agent in ["claude", "codex"] {
+        let file = match crate::state::read_hook_health(
+            &context.paths,
+            &repo_id,
+            &machine.id,
+            agent,
+        ) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(error) => {
+                context.out.warn(format!(
+                    "hook health evidence for {agent} could not be read ({error}); treating it as unknown"
+                ));
+                continue;
+            }
+        };
+        for entry in &file.entries {
+            let Ok(decoded) = BASE64.decode(entry.path_b64.as_bytes()) else {
+                continue;
+            };
+            if decoded != root_bytes {
+                continue;
+            }
+            let historical = !installed_agents.contains(agent);
+            context
+                .out
+                .line(event_line(agent, entry, now_ms, historical));
+            events.push(json!({
+                "agent": agent,
+                "checkout": output::path_json(root_bytes),
+                "at_ms": entry.at_ms,
+                "elapsed_ms": entry.elapsed_ms,
+                "outcome": entry.outcome,
+                "reason": entry.reason,
+                "snapshot": entry.snapshot,
+                "historical": historical,
+            }));
+        }
+    }
+    events
+}
+
+fn event_line(
+    agent: &str,
+    entry: &crate::state::HookEntry,
+    now_ms: u64,
+    historical: bool,
+) -> String {
+    let utc = output::utc(entry.at_ms);
+    let (date, time) = utc.split_at(10.min(utc.len()));
+    let time = &time[1..time.len().min(6)];
+    let delta = now_ms.saturating_sub(entry.at_ms);
+    let age = if delta < 60_000 {
+        "just now".to_string()
+    } else if delta < 3_600_000 {
+        format!("{}m ago", delta / 60_000)
+    } else if delta < 86_400_000 {
+        format!("{}h ago", delta / 3_600_000)
+    } else {
+        format!("{}d ago", delta / 86_400_000)
+    };
+    let historical_note = if historical {
+        "; agent no longer installed, historical evidence"
+    } else {
+        ""
+    };
+    let prefix = format!("{agent}: last observation {date} {time} ({age}){historical_note}");
+    match entry.outcome.as_str() {
+        "snapshot" => {
+            let short: String = entry
+                .snapshot
+                .as_deref()
+                .unwrap_or_default()
+                .chars()
+                .take(12)
+                .collect();
+            format!("{prefix} saved snapshot {short} ({} ms)", entry.elapsed_ms)
+        }
+        "no_changes" => format!("{prefix} no changes ({} ms)", entry.elapsed_ms),
+        "ref_moved" => format!("{prefix} skipped (ref kept moving)"),
+        "skipped" => {
+            let reason = match entry.reason.as_deref() {
+                Some("busy") => "store busy",
+                _ => "error",
+            };
+            format!("{prefix} skipped ({reason})")
+        }
+        other => format!("{prefix} {other} ({} ms)", entry.elapsed_ms),
+    }
+}
+
+fn record_observation(
+    context: &Context,
+    opened: &crate::context::Opened,
+    agent: HookAgent,
+    outcome: &str,
+    reason: Option<&str>,
+    snapshot: Option<tidepack_core::ObjectId>,
+    elapsed_ms: u64,
+) {
+    use data_encoding::BASE64;
+
+    let store = opened.engine.store();
+    let entry = crate::state::HookEntry {
+        path_b64: BASE64.encode(opened.checkout.path.as_os_str().as_encoded_bytes()),
+        at_ms: tidepack_store::store::now_ms(),
+        elapsed_ms,
+        outcome: outcome.to_string(),
+        reason: reason.map(str::to_string),
+        snapshot: snapshot.map(|id| id.to_string()),
+    };
+    let _ = crate::state::record_hook_observation(
+        &context.paths,
+        &store.repo_id(),
+        &opened.engine.machine().id,
+        agent.name(),
+        entry,
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -606,41 +758,44 @@ fn hook_snap_inner(context: &Context, agent_text: &str) -> Result<()> {
         return Ok(());
     }
     let opened = context.open_at(&start)?;
+    let started = Instant::now();
     // Bound the whole hook by the short lock wait: capture and snap
     // each take the lock, so check once here and skip the turn quickly
     // when another writer holds it.
-    let lock_file = opened.engine.store().dirs().lock_file();
-    drop(tidepack_store::StoreLock::acquire(
-        &lock_file,
-        HOOK_LOCK_WAIT,
-    )?);
-    let started = Instant::now();
-    let hint = session_id
-        .as_ref()
-        .filter(|id| !id.is_empty())
-        .map(|id| (agent.kind(), id.clone()));
-    let sessions = snapshots::sessions_tree(context, &opened, hint, HOOK_LOCK_WAIT)?;
-    let message = match &session_id {
-        Some(id) if !id.is_empty() => {
-            let short: String = id.chars().take(8).collect();
-            format!("turn end ({}, session {short})", agent.name())
-        }
-        _ => format!("turn end ({})", agent.name()),
-    };
-    let outcome = opened.engine.snap_with_lock_timeout(
-        &opened.checkout,
-        SnapOptions {
-            message,
-            method: SnapMethod::Hook,
-            sessions,
-            allow_empty: false,
-        },
-        &NoProgress,
-        HOOK_LOCK_WAIT,
-    )?;
-    let elapsed = started.elapsed().as_millis();
-    match outcome {
-        SnapOutcome::Created { id, side_ref, .. } => {
+    let result = (|| -> Result<SnapOutcome> {
+        let lock_file = opened.engine.store().dirs().lock_file();
+        drop(tidepack_store::StoreLock::acquire(
+            &lock_file,
+            HOOK_LOCK_WAIT,
+        )?);
+        let hint = session_id
+            .as_ref()
+            .filter(|id| !id.is_empty())
+            .map(|id| (agent.kind(), id.clone()));
+        let sessions = snapshots::sessions_tree(context, &opened, hint, HOOK_LOCK_WAIT)?;
+        let message = match &session_id {
+            Some(id) if !id.is_empty() => {
+                let short: String = id.chars().take(8).collect();
+                format!("turn end ({}, session {short})", agent.name())
+            }
+            _ => format!("turn end ({})", agent.name()),
+        };
+        Ok(opened.engine.snap_with_lock_timeout(
+            &opened.checkout,
+            SnapOptions {
+                message,
+                method: SnapMethod::Hook,
+                sessions,
+                allow_empty: false,
+            },
+            &NoProgress,
+            HOOK_LOCK_WAIT,
+        )?)
+    })();
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(SnapOutcome::Created { id, side_ref, .. }) => {
+            record_observation(context, &opened, agent, "snapshot", None, Some(id), elapsed);
             let side = side_ref
                 .as_ref()
                 .map(|side| format!(" (side ref {})", side.name.as_str()))
@@ -650,13 +805,33 @@ fn hook_snap_inner(context: &Context, agent_text: &str) -> Result<()> {
                 &format!("snapshot {} in {elapsed}ms{side}", output::short(&id)),
             );
         }
-        SnapOutcome::NoChanges { .. } => {
+        Ok(SnapOutcome::NoChanges { .. }) => {
+            record_observation(context, &opened, agent, "no_changes", None, None, elapsed);
             append_log(context, &format!("no changes in {elapsed}ms"));
         }
-        SnapOutcome::RefMoved { .. } => {
+        Ok(SnapOutcome::RefMoved { .. }) => {
+            record_observation(context, &opened, agent, "ref_moved", None, None, elapsed);
             return Err(anyhow::anyhow!(
                 "the ref kept moving; this turn's snapshot was skipped"
             ));
+        }
+        Err(error) => {
+            let busy = error.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<tidepack_store::StoreError>(),
+                    Some(tidepack_store::StoreError::StoreBusy { .. })
+                )
+            });
+            record_observation(
+                context,
+                &opened,
+                agent,
+                "skipped",
+                Some(if busy { "busy" } else { "error" }),
+                None,
+                elapsed,
+            );
+            return Err(error);
         }
     }
     Ok(())

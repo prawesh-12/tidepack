@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # Other branches are tested by their pull request; both would run it twice.
   push:
-    branches: ["**"]
+    branches: [main]
     paths-ignore: ["README.md"]
   pull_request:
   workflow_dispatch:
@@ -89,8 +90,8 @@ jobs:
       - name: release binary excludes test seams
         run: |
           cargo tree --locked -p tidepack-cli --edges normal,build --prefix none --format '{p} {f}' > "$RUNNER_TEMP/release-features"
-          if grep -Eq '^tidepack-testkit |[ ,](testkit|failpoints)(,| |$)' "$RUNNER_TEMP/release-features"; then
-            echo "testkit/failpoints features leak into the release binary graph"
+          if grep -Eq '^tidepack-testkit |[ ,](testkit|failpoints|confirm-env)(,| |$)' "$RUNNER_TEMP/release-features"; then
+            echo "testkit/failpoints/confirm-env features leak into the release binary graph"
             exit 1
           fi
 
@@ -113,9 +114,9 @@ jobs:
         with:
           tool: cargo-nextest
       - name: cargo nextest
-        run: cargo nextest run --workspace
+        run: cargo nextest run --profile ci --workspace
       - name: crash tests (every crash point, a short kill loop)
-        run: cargo nextest run -p tidepack-e2e --features failpoints
+        run: cargo nextest run --profile ci -p tidepack-e2e --features failpoints
 
   test-macos:
     name: Test (macos-latest)

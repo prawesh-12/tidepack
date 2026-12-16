@@ -9,6 +9,8 @@ repository.workspace = true
 homepage = "https://github.com/prawesh-12/tidepack#readme"
 description = "Tidepack: snapshot, undo and hand off a coding agent's workspace"
 readme = "README.md"
+keywords = ["claude-code", "codex", "ssh", "snapshot", "handoff"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "tidepack"
@@ -25,6 +27,7 @@ tidepack-transport = { workspace = true }
 tidepack-agents = { workspace = true }
 age = { workspace = true }
 anyhow = { workspace = true }
+blake3 = { workspace = true }
 clap = { workspace = true }
 data-encoding = { workspace = true }
 getrandom = { workspace = true }
@@ -47,6 +50,7 @@ tempfile = { workspace = true }
 
 [features]
 failpoints = ["tidepack-store/failpoints", "tidepack-restore/failpoints"]
+confirm-env = []
 
 [lints]
 workspace = true

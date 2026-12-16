@@ -11,7 +11,39 @@ use rustix::fs::{
 use rustix::io::Errno;
 use tidepack_scan::beneath;
 
-use super::{AgentsError, ImportOpts, ImportReport, Result, io_at, os_str};
+use super::{AgentsError, ImportOpts, ImportReport, Result, Verdict, io_at, os_str};
+
+/// Classify each `(relative path, bytes)` pair at its destination under
+/// `home/subdir`, exactly as `import_into` would treat it, without
+/// writing anything.
+pub(super) fn verdicts(
+    home: &Path,
+    subdir: &Path,
+    files: &[(Vec<u8>, Vec<u8>)],
+) -> Vec<(Vec<u8>, Verdict)> {
+    files
+        .iter()
+        .map(|(rel, bytes)| {
+            let relative = Path::new(os_str(rel));
+            let valid = relative.components().next().is_some()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !valid {
+                return (rel.clone(), Verdict::Unsupported);
+            }
+            let path = subdir.join(relative);
+            let verdict = match existing(home, &path) {
+                Ok(None) => Verdict::Create,
+                Ok(Some(before)) if before == *bytes => Verdict::Identical,
+                Ok(Some(before)) if bytes.starts_with(&before) => Verdict::PrefixGrowth,
+                Ok(Some(_)) => Verdict::Conflict,
+                Err(_) => Verdict::Unsupported,
+            };
+            (rel.clone(), verdict)
+        })
+        .collect()
+}
 
 fn existing(root: &Path, path: &Path) -> io::Result<Option<Vec<u8>>> {
     let result = (|| {
@@ -35,6 +67,7 @@ pub(super) fn import_into(
     now_ms: u64,
 ) -> Result<ImportReport> {
     let mut conflicts = Vec::new();
+    let mut unsupported = Vec::new();
     let mut report = ImportReport::default();
     let mut pending = Vec::new();
     for (rel, bytes) in files {
@@ -44,14 +77,17 @@ pub(super) fn import_into(
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
         {
-            return Err(io_at(relative)(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid relative session path",
-            )));
+            unsupported.push(rel.clone());
+            continue;
         }
         let path = subdir.join(relative);
-        let target = home.join(&path);
-        let before = existing(home, &path).map_err(io_at(&target))?;
+        let before = match existing(home, &path) {
+            Ok(before) => before,
+            Err(_) => {
+                unsupported.push(rel.clone());
+                continue;
+            }
+        };
         if before.as_ref() == Some(bytes) {
             report.skipped.push(rel.clone());
         } else if !opts.force && before.as_ref().is_some_and(|b| !bytes.starts_with(b)) {
@@ -60,11 +96,32 @@ pub(super) fn import_into(
             pending.push((rel, bytes, path, before));
         }
     }
+    // A directory, symlink or unreadable destination can never be
+    // replaced by a file. `--force` authorizes backing up a regular
+    // file, not turning an unsafe entry into one.
+    if !unsupported.is_empty() {
+        return Err(AgentsError::Unsupported { paths: unsupported });
+    }
     if !conflicts.is_empty() {
         return Err(AgentsError::Conflict { paths: conflicts });
     }
     for (rel, bytes, path, before) in pending {
         let target = home.join(&path);
+        // Reclassify at publication: a target that changed after the
+        // preflight refusal is not silently overwritten.
+        match existing(home, &path) {
+            Ok(observed) if observed == before => {}
+            Ok(_) => {
+                return Err(io_at(&target)(io::Error::other(
+                    "session changed after preflight; retry",
+                )));
+            }
+            Err(_) => {
+                return Err(AgentsError::Unsupported {
+                    paths: vec![rel.clone()],
+                });
+            }
+        }
         let (dir, name) = beneath::parent(home, &path, true).map_err(io_at(&target))?;
         let (candidate, mut file) = candidate(&dir, name, now_ms).map_err(io_at(&target))?;
         let mut place = || -> io::Result<()> {

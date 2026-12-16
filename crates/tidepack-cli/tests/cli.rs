@@ -211,6 +211,74 @@ fn config_rejects_unknown_key() {
     assert!(stderr.contains("hint:"), "{stderr}");
 }
 
+/// Every failure with `--json` is one error object whose kind matches the
+/// exit code, with stderr as before; a command that already printed its
+/// result adds nothing, and the hook stays silent.
+#[test]
+fn json_errors_table() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let bare = env.root().join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    let unknown_op = "0".repeat(32);
+    type Row<'a> = (&'a Path, Vec<&'a str>, i32, &'a str, Option<&'a str>);
+    let rows: [Row; 6] = [
+        (
+            &ws,
+            vec!["snap", "--nope"],
+            2,
+            "usage",
+            Some("bad_arguments"),
+        ),
+        (&bare, vec!["status"], 1, "error", Some("no_workspace")),
+        (&ws, vec!["push"], 1, "error", Some("no_remote")),
+        (&ws, vec!["push", "nas"], 1, "error", Some("no_remote")),
+        (
+            &ws,
+            vec!["ready", "file:///nas"],
+            2,
+            "usage",
+            Some("bad_arguments"),
+        ),
+        (
+            &ws,
+            vec!["handoff", "--apply", &unknown_op],
+            1,
+            "error",
+            None,
+        ),
+    ];
+    for (dir, args, code, kind, reason) in rows {
+        let mut all = args.clone();
+        all.push("--json");
+        let output = run(&env, dir, &all);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let object: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {}", text(&output.stdout)));
+        assert_eq!(object["schema_version"], 1, "{args:?}");
+        let error = &object["error"];
+        assert_eq!(error["exit_code"], code, "{args:?}: {object}");
+        assert_eq!(error["kind"], kind, "{args:?}: {object}");
+        assert_eq!(error["reason"].as_str(), reason, "{args:?}: {object}");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains(&format!("error: {message}")),
+            "{args:?}: {stderr}"
+        );
+        // Without --json, stdout stays empty.
+        let plain = run(&env, dir, &args);
+        assert_eq!(plain.status.code(), Some(code), "{args:?}");
+        assert!(plain.stdout.is_empty(), "{args:?}");
+    }
+    let help = run(&env, &ws, &["snap", "--json", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(text(&help.stdout).contains("Usage"));
+    let hook = run(&env, &ws, &["snap", "--hook", "nobody", "--json"]);
+    assert!(hook.stdout.is_empty(), "{}", text(&hook.stdout));
+}
+
 #[test]
 fn discovers_from_subfolder() {
     let env = TestEnv::new();
@@ -680,6 +748,300 @@ fn snap_in_fork_uses_fork_ref() {
     assert!(text(&again.stderr).contains("hint:"));
 }
 
+/// Forking a snapshot whose recorded `.git` is a gitfile is refused with
+/// the standalone-clone guidance, even when the live folder has since
+/// become standalone: no folder is created.
+#[test]
+fn fork_refuses_linked_snapshot() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    fs::write(
+        ws.join(".git"),
+        b"gitdir: /elsewhere/.git/worktrees/shop-api\n",
+    )
+    .unwrap();
+    let snapped = json(&env, &ws, &["snap"]);
+    let snapshot = snapped["snapshot"].as_str().unwrap().to_owned();
+    fs::remove_file(ws.join(".git")).unwrap();
+    fs::create_dir(ws.join(".git")).unwrap();
+
+    let target = env.root().join("linked-fork");
+    let output = run(
+        &env,
+        &ws,
+        &[
+            "fork",
+            "linked",
+            &snapshot,
+            "--to",
+            target.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr={}",
+        text(&output.stderr)
+    );
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("this checkout's Git metadata is outside it (.git is a file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hint: make a standalone clone"), "{stderr}");
+    assert!(!target.exists());
+}
+
+/// Local readiness: clean, dirty, excluded-only, session-only, no
+/// baseline, and linked-checkout rows. A remote is configured but never
+/// named, and a fake SSH command records any attempt to run it. Log and
+/// refs must be identical before and after: ready takes no snapshot.
+#[test]
+fn ready_creates_nothing() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let remote_url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &remote_url]);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+
+    // Remove the machine identity and machine record: inspection must
+    // refuse rather than mint replacements, on both ready paths.
+    let config_dir = env.paths().config_dir().to_path_buf();
+    let identity = config_dir.join("identity.txt");
+    let machine = config_dir.join("machine.toml");
+    assert!(identity.is_file() && machine.is_file());
+    fs::remove_file(&identity).unwrap();
+    fs::remove_file(&machine).unwrap();
+    for args in [&["ready", "--json"][..], &["ready", "store", "--json"][..]] {
+        let output = env
+            .cmd()
+            .current_dir(&ws)
+            .args(args.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            !identity.exists() && !machine.exists(),
+            "ready created identity/machine state: {args:?}"
+        );
+    }
+}
+
+#[test]
+fn ready_local_table() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let signal = env.root().join("ssh-ran");
+    let fake_ssh = format!("touch {}; exit 1", signal.display());
+    let remote_url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &remote_url]);
+    let snapped = json(&env, &ws, &["snap", "-m", "first"]);
+    let snapshot_id = snapped["snapshot"].as_str().unwrap().to_owned();
+    let log_before = json(&env, &ws, &["log"]);
+    let refs_before = json(&env, &ws, &["refs"]);
+
+    let ready = |dir: &Path| -> Value {
+        let output = env
+            .cmd()
+            .current_dir(dir)
+            .env("TIDEPACK_SSH_COMMAND", &fake_ssh)
+            .args(["ready", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ready failed: {}",
+            text(&output.stderr)
+        );
+        serde_json::from_str(&text(&output.stdout)).unwrap()
+    };
+    let reasons = |value: &Value| -> Vec<String> {
+        value["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|blocker| blocker["reason"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Clean: nothing changed, no remote requested.
+    let clean = ready(&ws);
+    assert_eq!(clean["schema_version"], 1);
+    assert_eq!(clean["state"], "local_only");
+    assert_eq!(clean["ref"], "main");
+    assert_eq!(clean["workspace"]["git"], "none");
+    assert_eq!(clean["workspace"]["changed_files"], 0);
+    assert_eq!(clean["local"]["snapshot"], snapshot_id);
+    assert_eq!(clean["session"]["files_newer_than_snapshot"], 0);
+    assert_eq!(clean["remote"], Value::Null);
+    assert!(clean["observed_at_ms"].is_number());
+    assert_eq!(reasons(&clean), Vec::<String>::new());
+    assert_eq!(clean["next_action"], "name_a_remote");
+    assert!(!signal.exists(), "ready without a remote ran ssh");
+
+    // An excluded file does not count as a change.
+    fs::write(ws.join(".env"), b"TOKEN=not-a-change\n").unwrap();
+    let excluded = ready(&ws);
+    assert_eq!(excluded["workspace"]["changed_files"], 0);
+    assert_eq!(excluded["state"], "local_only");
+    fs::remove_file(ws.join(".env")).unwrap();
+
+    // Dirty: one modified and one added file.
+    fs::write(ws.join("src/main.rs"), b"fn main() { changed(); }\n").unwrap();
+    fs::write(ws.join("new.txt"), b"new\n").unwrap();
+    let dirty = ready(&ws);
+    assert_eq!(dirty["workspace"]["changed_files"], 2);
+    assert_eq!(dirty["state"], "changes_pending");
+    assert_eq!(reasons(&dirty), vec!["local_changes".to_string()]);
+    assert_eq!(dirty["next_action"], "review_local_changes");
+    fs::write(ws.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    fs::remove_file(ws.join("new.txt")).unwrap();
+
+    // Session-only: workspace files clean, a session file newer.
+    let encoded: String = ws
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() {
+                (*byte) as char
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let folder = env
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encoded);
+    fs::create_dir_all(&folder).unwrap();
+    let session_file = folder.join("sid-ready.jsonl");
+    fs::write(
+        &session_file,
+        format!(
+            "{{\"sessionId\":\"sid-ready\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"x\"}}}}\n",
+            ws.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::File::open(&session_file)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(future))
+        .unwrap();
+    let session_only = ready(&ws);
+    assert_eq!(session_only["workspace"]["changed_files"], 0);
+    assert_eq!(session_only["session"]["files_newer_than_snapshot"], 1);
+    assert_eq!(session_only["state"], "changes_pending");
+    assert_eq!(
+        reasons(&session_only),
+        vec!["session_newer".to_string(), "session_settling".to_string()]
+    );
+    fs::remove_file(&session_file).unwrap();
+
+    // No baseline snapshot yet.
+    let fresh = env.workspace("fresh");
+    fs::write(fresh.join("a.txt"), b"a\n").unwrap();
+    ok(&env, &fresh, &["init"]);
+    let no_baseline = ready(&fresh);
+    assert_eq!(no_baseline["local"]["snapshot"], Value::Null);
+    assert_eq!(no_baseline["workspace"]["changed_files"], Value::Null);
+    assert_eq!(
+        no_baseline["session"]["files_newer_than_snapshot"],
+        Value::Null
+    );
+    assert_eq!(no_baseline["state"], "local_only");
+    assert_eq!(reasons(&no_baseline), vec!["no_snapshot".to_string()]);
+    assert_eq!(no_baseline["next_action"], "snapshot");
+
+    // Linked checkout layout.
+    let linked = env.workspace("linked");
+    fs::write(linked.join("a.txt"), b"a\n").unwrap();
+    ok(&env, &linked, &["init"]);
+    fs::write(
+        linked.join(".git"),
+        b"gitdir: /elsewhere/.git/worktrees/linked\n",
+    )
+    .unwrap();
+    ok(&env, &linked, &["snap", "-m", "linked"]);
+    let linked_ready = ready(&linked);
+    assert_eq!(linked_ready["workspace"]["git"], "git_file");
+    assert!(
+        reasons(&linked_ready)
+            .iter()
+            .any(|reason| reason == "not_portable")
+    );
+    assert_eq!(linked_ready["next_action"], "fix_git_layout");
+
+    // A URL in place of a remote name is a usage error.
+    let output = run(&env, &ws, &["ready", "ssh://devbox"]);
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("remote add"));
+
+    // Nothing above connected, snapshotted, or moved a ref.
+    assert!(!signal.exists(), "ready without a remote ran ssh");
+    assert_eq!(json(&env, &ws, &["log"]), log_before);
+    assert_eq!(json(&env, &ws, &["refs"]), refs_before);
+}
+
+/// The `--json` shape is an external contract (golden below, with ids
+/// and times normalised). An edit after a matching push is disclosed as
+/// a local change, not hidden by the match, and a secret-shaped file
+/// name appears nowhere in either view.
+#[test]
+fn ready_json_contract() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let remote_url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &remote_url]);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    let pushed = json(&env, &ws, &["push"]);
+    assert_eq!(pushed["up_to_date"], false);
+
+    let matched = json(&env, &ws, &["ready", "store"]);
+    assert_eq!(matched["remote"]["state"], "matches");
+    assert_eq!(matched["state"], "remote_matches");
+
+    // One ordinary edit and one secret-shaped file name, built at run
+    // time from pieces like every fake secret in this suite.
+    let token_name = format!("{}-{}.txt", "ghp", "x".repeat(36));
+    fs::write(ws.join("src/main.rs"), b"fn main() { edited(); }\n").unwrap();
+    fs::write(ws.join(&token_name), b"contents\n").unwrap();
+
+    let ready = json(&env, &ws, &["ready", "store"]);
+    assert_eq!(ready["remote"]["state"], "matches");
+    assert_eq!(ready["state"], "changes_pending");
+    assert_eq!(ready["workspace"]["changed_files"], 2);
+    assert_eq!(ready["next_action"], "review_local_changes");
+    let rendered = serde_json::to_string(&ready).unwrap();
+    assert!(
+        !rendered.contains(&token_name) && !rendered.contains("ghp-"),
+        "secret-shaped name leaked into JSON: {rendered}"
+    );
+
+    let human = ok(&env, &ws, &["ready", "store"]);
+    assert!(human.contains("matches"), "{human}");
+    assert!(
+        !human.contains("ghp-"),
+        "secret-shaped name leaked into human output: {human}"
+    );
+
+    // Golden shape with volatile values normalised.
+    let mut normalized = ready.clone();
+    normalized["local"]["snapshot"] = serde_json::json!("<snapshot>");
+    normalized["local"]["created_at_ms"] = serde_json::json!(0);
+    normalized["observed_at_ms"] = serde_json::json!(0);
+    normalized["remote"]["snapshot"] = serde_json::json!("<snapshot>");
+    let pretty = serde_json::to_string_pretty(&normalized).unwrap();
+    insta::assert_snapshot!(pretty);
+}
+
 #[test]
 fn doctor_json_has_every_check() {
     let env = TestEnv::new();
@@ -1063,6 +1425,48 @@ fn hook_reads_cwd_and_session_id() {
     );
     let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
     assert!(hook_log.contains("snapshot"), "{hook_log}");
+
+    // Hook health: status shows this workspace's captured turn as
+    // evidence distinct from configuration (no target is installed in
+    // this test, so the event reads historical).
+    let status = json(&env, &ws, &["hooks", "status"]);
+    let events = status["recent_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{status}");
+    assert_eq!(events[0]["agent"], "claude");
+    assert_eq!(events[0]["outcome"], "snapshot");
+    assert_eq!(events[0]["snapshot"], snap["id"]);
+    assert_eq!(events[0]["historical"], true);
+    assert!(
+        events[0]["elapsed_ms"].as_u64().is_some(),
+        "elapsed_ms missing: {events:?}"
+    );
+    let human_status = ok(&env, &ws, &["hooks", "status"]);
+    assert!(human_status.contains("last observation"), "{human_status}");
+    assert!(human_status.contains("historical"), "{human_status}");
+
+    // A second workspace under the same agent keeps its own event.
+    let ws2 = env.workspace("other-api");
+    fs::create_dir_all(ws2.join("src")).unwrap();
+    fs::write(ws2.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    ok(&env, &ws2, &["init"]);
+    ok(&env, &ws2, &["snap", "-m", "first"]);
+    fs::write(ws2.join("src/main.rs"), b"fn main() { two(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        env.root(),
+        &["snap", "--hook", "claude", "--quiet"],
+        &hook_json(&ws2, "sid-2"),
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let status_first = json(&env, &ws, &["hooks", "status"]);
+    let events_first = status_first["recent_events"].as_array().unwrap();
+    assert_eq!(events_first.len(), 1, "{status_first}");
+    assert_eq!(events_first[0]["snapshot"], snap["id"]);
+    let status_second = json(&env, &ws2, &["hooks", "status"]);
+    let events_second = status_second["recent_events"].as_array().unwrap();
+    assert_eq!(events_second.len(), 1, "{status_second}");
+    assert_eq!(events_second[0]["outcome"], "snapshot");
+    assert_ne!(events_second[0]["snapshot"], snap["id"]);
 }
 
 #[test]
@@ -1093,6 +1497,108 @@ fn hook_never_fails() {
     assert!(stderr.contains("snapshot skipped (see"), "{stderr}");
     let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
     assert!(hook_log.contains("error:"), "{hook_log}");
+}
+
+#[test]
+fn hook_recovers_corrupt_health() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let config_text = fs::read_to_string(ws.join(".tidepack.toml")).unwrap();
+    let repo_id: RepoId = config_text
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("id = ")
+                .and_then(|rest| rest.split('"').nth(1))
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    let health = env
+        .paths()
+        .state_dir()
+        .join("hook-health")
+        .join(repo_id.to_string())
+        .join("claude.json");
+    assert!(health.is_file(), "health evidence was not recorded");
+
+    // Truncated (unparseable) health evidence is quarantined and
+    // rebuilt by the next hook; the capture itself still succeeds.
+    fs::write(&health, "{").unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    let siblings: Vec<_> = fs::read_dir(health.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("claude.json.corrupt-")
+        })
+        .collect();
+    assert_eq!(
+        siblings.len(),
+        1,
+        "corrupt evidence not quarantined: {siblings:?}"
+    );
+    assert_eq!(fs::read_to_string(&siblings[0]).unwrap(), "{");
+    let rebuilt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&health).unwrap()).unwrap();
+    assert_eq!(rebuilt["entries"].as_array().unwrap().len(), 1, "{rebuilt}");
+
+    // A future-version file is never quarantined or replaced: the
+    // hook still captures, and the foreign record stays untouched.
+    let future = "{\"v\":99,\"kind\":\"hook_health\"}\n";
+    fs::write(&health, future).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v3(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&health).unwrap(), future);
+
+    // A symlinked health file is likewise never followed or replaced.
+    let outside = env.root().join("outside.json");
+    fs::write(&outside, "{}\n").unwrap();
+    fs::remove_file(&health).unwrap();
+    std::os::unix::fs::symlink(&outside, &health).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v4(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        fs::symlink_metadata(&health)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "{}\n");
 }
 
 #[test]
@@ -1140,6 +1646,14 @@ fn hook_skips_when_busy() {
     assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
     let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
     assert!(hook_log.contains("writing to this store"), "{hook_log}");
+    // The busy skip is recorded as health evidence, distinct from a
+    // captured turn.
+    let status = json(&env, &ws, &["hooks", "status"]);
+    let events = status["recent_events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{status}");
+    assert_eq!(events[0]["outcome"], "skipped");
+    assert_eq!(events[0]["reason"], "busy");
+    assert_eq!(events[0]["snapshot"], Value::Null);
 }
 
 fn repo_id_of(ws: &Path) -> RepoId {

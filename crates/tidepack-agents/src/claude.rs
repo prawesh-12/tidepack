@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use super::{
     AgentInstall, AgentKind, CapturedFile, ImportOpts, ImportReport, Result, SessionAdapter,
-    SessionFiles, detect, import_into, read_session_file, rel_string, walk_files,
+    SessionFiles, Verdict, detect, import_into, read_session_file, rel_string, verdicts,
+    walk_files,
 };
 use crate::rewrite::{claude_format_known, rewrite_claude};
 
@@ -41,25 +42,87 @@ impl ClaudeAdapter {
         self.projects().join(encode_workspace_path(workspace))
     }
 
-    fn group(&self, folder: &Path) -> Result<SessionFiles> {
+    fn group(&self, folder: &Path, workspace: &Path) -> Result<SessionFiles> {
         let files = walk_files(&self.home, folder)?;
+        // The encoded folder name is lossy (two workspaces can share
+        // it), so a primary session file belongs to this group only
+        // when its own records corroborate the workspace — or carry
+        // no cwd metadata at all (unknown shapes stay, opaque).
+        let mut primary_stems: Vec<String> = Vec::new();
         let mut session_ids: Vec<String> = Vec::new();
+        let mut kept: Vec<Vec<u8>> = Vec::new();
         for rel in &files {
-            if !rel.contains(&b'/')
-                && rel.ends_with(b".jsonl")
-                && let Some(stem) = rel_string(rel).strip_suffix(".jsonl")
-                && !session_ids.iter().any(|id| id == stem)
+            let text = rel_string(rel);
+            if !text.contains('/')
+                && let Some(stem) = text.strip_suffix(".jsonl")
             {
-                session_ids.push(stem.to_owned());
+                primary_stems.push(stem.to_owned());
+                let corroborated = match read_session_file(&self.home, folder, rel)? {
+                    Some(bytes) => records_workspace(&bytes, workspace) || !has_any_cwd(&bytes),
+                    None => true,
+                };
+                if corroborated {
+                    session_ids.push(stem.to_owned());
+                    kept.push(rel.clone());
+                }
+            }
+        }
+        for rel in &files {
+            if kept.contains(rel) {
+                continue;
+            }
+            let text = rel_string(rel);
+            if !text.contains('/') {
+                // Top-level primaries were decided above; other
+                // top-level files (notes, indexes) stay as extras.
+                if !text.ends_with(".jsonl") {
+                    kept.push(rel.clone());
+                }
+                continue;
+            }
+            let first = text.split('/').next().unwrap_or_default();
+            // Support files of included sessions and non-session
+            // extras (memory/ and friends) stay; everything under an
+            // excluded session's stem goes with its session.
+            let keep = session_ids.iter().any(|id| id == first)
+                || !primary_stems.iter().any(|id| id == first);
+            if keep {
+                kept.push(rel.clone());
             }
         }
         session_ids.sort();
+        session_ids.dedup();
+        kept.sort();
         Ok(SessionFiles {
             agent: AgentKind::Claude,
             root: folder.to_path_buf(),
-            files,
+            files: kept,
             session_ids,
         })
+    }
+
+    /// The `(relative path, rewritten bytes)` pairs `import` would place.
+    fn placed(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let new_bytes: Vec<u8> = new_ws.as_os_str().as_encoded_bytes().to_vec();
+        let mut placed = Vec::new();
+        for file in files
+            .iter()
+            .filter(|file| file.path.starts_with(b"claude/"))
+        {
+            let rel = &file.path[b"claude/".len()..];
+            let bytes = if file.path.ends_with(b".jsonl") && claude_format_known(&file.bytes) {
+                rewrite_claude(&file.bytes, old_ws, &new_bytes)
+            } else {
+                file.bytes.clone()
+            };
+            placed.push((rel.to_vec(), bytes));
+        }
+        placed
     }
 }
 
@@ -97,7 +160,15 @@ pub(crate) fn same_workspace(recorded: &str, workspace: &Path) -> bool {
     }
 }
 
-/// Whether any of the first 50 lines of `file` records `workspace` as cwd.
+/// Whether any of the first 50 lines records a cwd at all.
+fn has_any_cwd(bytes: &[u8]) -> bool {
+    bytes.split(|byte| *byte == b'\n').take(50).any(|line| {
+        serde_json::from_slice::<serde_json::Value>(line)
+            .is_ok_and(|value| value.get("cwd").is_some_and(|v| v.is_string()))
+    })
+}
+
+/// Whether any of the first 50 lines records `workspace` as cwd.
 fn records_workspace(bytes: &[u8], workspace: &Path) -> bool {
     for line in bytes.split(|byte| *byte == b'\n').take(50) {
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line)
@@ -115,6 +186,10 @@ impl SessionAdapter for ClaudeAdapter {
         AgentKind::Claude
     }
 
+    fn program_name(&self) -> &str {
+        &self.program
+    }
+
     fn detect(&self) -> Option<AgentInstall> {
         detect(AgentKind::Claude, &self.home, &self.program)
     }
@@ -129,7 +204,7 @@ impl SessionAdapter for ClaudeAdapter {
             }
             let folder = projects.join(super::os_str(&name));
             if folder == direct {
-                groups.push(self.group(&folder)?);
+                groups.push(self.group(&folder, workspace)?);
                 continue;
             }
             for (file, kind) in super::child_names(&self.home, &folder)? {
@@ -138,7 +213,7 @@ impl SessionAdapter for ClaudeAdapter {
                     && let Some(bytes) = read_session_file(&self.home, &folder, &file)?
                     && records_workspace(&bytes, workspace)
                 {
-                    groups.push(self.group(&folder)?);
+                    groups.push(self.group(&folder, workspace)?);
                     break;
                 }
             }
@@ -192,17 +267,7 @@ impl SessionAdapter for ClaudeAdapter {
                 "untested Claude Code version {version}; session paths were rewritten"
             ));
         }
-        let new_bytes: Vec<u8> = new_ws.as_os_str().as_encoded_bytes().to_vec();
-        let mut placed: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(rel_files.len());
-        for file in &rel_files {
-            let rel = &file.path[b"claude/".len()..];
-            let bytes = if file.path.ends_with(b".jsonl") && claude_format_known(&file.bytes) {
-                rewrite_claude(&file.bytes, old_ws, &new_bytes)
-            } else {
-                file.bytes.clone()
-            };
-            placed.push((rel.to_vec(), bytes));
-        }
+        let placed = self.placed(files, old_ws, new_ws);
         let subdir = Path::new("projects").join(encode_workspace_path(new_ws));
         let mut report = import_into(
             &self.home,
@@ -215,6 +280,40 @@ impl SessionAdapter for ClaudeAdapter {
         all_warnings.append(&mut report.warnings);
         report.warnings = all_warnings;
         Ok(report)
+    }
+
+    fn preflight(
+        &self,
+        files: &[CapturedFile],
+        old_ws: &[u8],
+        new_ws: &Path,
+    ) -> Result<Vec<(Vec<u8>, Verdict)>> {
+        let subdir = Path::new("projects").join(encode_workspace_path(new_ws));
+        Ok(verdicts(
+            &self.home,
+            &subdir,
+            &self.placed(files, old_ws, new_ws),
+        ))
+    }
+
+    fn owns_file(&self, id: &str, rel: &[u8]) -> bool {
+        let text = rel_string(rel);
+        text == format!("{id}.jsonl") || text.starts_with(&format!("{id}/"))
+    }
+
+    fn session_format_known(&self, id: &str, group: &SessionFiles) -> bool {
+        let rel = format!("{id}.jsonl");
+        match read_session_file(&self.home, &group.root, rel.as_bytes()) {
+            Ok(Some(bytes)) => claude_format_known(&bytes),
+            _ => false,
+        }
+    }
+
+    fn primary_format_known(&self, id: &str, files: &[&CapturedFile]) -> bool {
+        let wanted = format!("claude/{id}.jsonl");
+        files
+            .iter()
+            .any(|file| file.path == wanted.as_bytes() && claude_format_known(&file.bytes))
     }
 
     fn resume_command(&self, session_id: &str) -> Vec<String> {

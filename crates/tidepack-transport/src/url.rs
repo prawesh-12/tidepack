@@ -258,12 +258,87 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
         remote_command.push_str(&shell_quote(root));
     }
 
+    let mut ssh_args = ssh_base_args(user, host, *port, false);
+    ssh_args.push("--".into());
+    ssh_args.push(remote_command.into());
+    Ok(wrap_ssh_command(options.ssh_command.as_deref(), ssh_args))
+}
+
+/// The program and arguments that run the fixed public-recipient lookup
+/// (`<bin> key show --json`) on an `ssh://` host with no custom root.
+/// This is the pairing purpose only; storage keeps using `ssh_argv`.
+pub fn key_show_argv(
+    url: &RemoteUrl,
+    remote_bin: Option<&str>,
+    ssh_command: Option<&str>,
+) -> Result<Vec<OsString>> {
+    key_show_argv_inner(url, remote_bin, ssh_command, false)
+}
+
+/// Like [`key_show_argv`], but the receiver is asked only for its
+/// *existing* identity (`key show --existing-only`): revalidation
+/// during prepare/apply must write nothing on the receiver, unlike
+/// explicit enrollment pairing, which may initialize an identity.
+pub fn key_show_argv_existing(
+    url: &RemoteUrl,
+    remote_bin: Option<&str>,
+    ssh_command: Option<&str>,
+) -> Result<Vec<OsString>> {
+    key_show_argv_inner(url, remote_bin, ssh_command, true)
+}
+
+fn key_show_argv_inner(
+    url: &RemoteUrl,
+    remote_bin: Option<&str>,
+    ssh_command: Option<&str>,
+    existing_only: bool,
+) -> Result<Vec<OsString>> {
+    let RemoteUrl::Ssh {
+        user,
+        host,
+        port,
+        root,
+    } = url
+    else {
+        return Err(SyncError::BadUrl(format!("{url} is not an ssh:// URL")));
+    };
+    if root.is_some() {
+        return Err(SyncError::BadUrl(
+            "recipient lookup needs the host's default store, not a custom root".to_string(),
+        ));
+    }
+    let remote_bin = remote_bin.unwrap_or("tidepack");
+    check_remote_bin(remote_bin)?;
+    // Enrollment grants historical decryption access, so the lookup
+    // connection must verify the host key strictly — unlike storage,
+    // whose SSH configuration stays compatible with existing setups.
+    let mut ssh_args = ssh_base_args(user, host, *port, true);
+    ssh_args.push("--".into());
+    if existing_only {
+        ssh_args.push(format!("{remote_bin} key show --existing-only --json").into());
+    } else {
+        ssh_args.push(format!("{remote_bin} key show --json").into());
+    }
+    Ok(wrap_ssh_command(ssh_command, ssh_args))
+}
+
+/// Shared SSH options and target, before the `--` and remote command.
+fn ssh_base_args(
+    user: &Option<String>,
+    host: &str,
+    port: Option<u16>,
+    strict_host_key_checking: bool,
+) -> Vec<OsString> {
     let mut ssh_args: Vec<OsString> = vec![
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
         "ServerAliveInterval=15".into(),
     ];
+    if strict_host_key_checking {
+        ssh_args.push("-o".into());
+        ssh_args.push("StrictHostKeyChecking=yes".into());
+    }
     if let Some(port) = port {
         ssh_args.push("-p".into());
         ssh_args.push(port.to_string().into());
@@ -272,10 +347,11 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
         Some(user) => format!("{user}@{host}").into(),
         None => host.into(),
     });
-    ssh_args.push("--".into());
-    ssh_args.push(remote_command.into());
+    ssh_args
+}
 
-    Ok(match &options.ssh_command {
+fn wrap_ssh_command(ssh_command: Option<&str>, ssh_args: Vec<OsString>) -> Vec<OsString> {
+    match ssh_command {
         Some(ssh_command) => {
             let mut argv: Vec<OsString> = vec![
                 "sh".into(),
@@ -291,7 +367,7 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
             argv.extend(ssh_args);
             argv
         }
-    })
+    }
 }
 
 /// `remote_bin` comes from a config file and ends up in a remote shell

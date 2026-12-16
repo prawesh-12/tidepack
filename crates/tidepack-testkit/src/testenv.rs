@@ -26,8 +26,13 @@ impl TestEnv {
         reason = "the test environment cannot function without a temporary directory"
     )]
     pub fn new() -> Self {
+        // The real path, as agents and the tool record it: macOS keeps its
+        // temporary folder behind the `/var` symlink.
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .expect("real path of the temporary directory");
         Self {
-            root: TempDir::new().expect("temporary directory for TestEnv"),
+            root: TempDir::new_in(parent).expect("temporary directory for TestEnv"),
         }
     }
 

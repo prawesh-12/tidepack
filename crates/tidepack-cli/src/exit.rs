@@ -2,13 +2,15 @@
 
 use std::fmt;
 
+use serde_json::{Value, json};
 use tidepack_engine::EngineError;
-use tidepack_restore::RestoreError;
+use tidepack_restore::{GitLayout, RestoreError};
 use tidepack_store::{KeyError, StoreError};
 use tidepack_transport::SyncError;
 use tidepack_transport::proto::ErrorCode;
 
 pub const ERROR: u8 = 1;
+pub const USAGE: u8 = 2;
 pub const CONFLICT: u8 = 3;
 pub const CORRUPT: u8 = 4;
 pub const SECRET_BLOCKED: u8 = 5;
@@ -20,11 +22,20 @@ pub struct Hinted {
     message: String,
     hint: String,
     code: u8,
+    reason: Option<&'static str>,
 }
 
 impl Hinted {
     pub fn error(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
         Self::with_code(ERROR, message, hint)
+    }
+
+    pub fn usage(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+        Self::with_code(USAGE, message, hint)
+    }
+
+    pub fn busy(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+        Self::with_code(BUSY, message, hint)
     }
 
     pub fn conflict(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
@@ -44,7 +55,43 @@ impl Hinted {
             message: message.into(),
             hint: hint.into(),
             code,
+            reason: None,
         })
+    }
+}
+
+/// What to do when a checkout's Git metadata is outside it.
+pub const NOT_PORTABLE_HINT: &str = "make a standalone clone, re-apply your changes there, and run `tidepack init` in it; \
+     nothing was sent or claimed";
+
+/// The refusal for a non-portable checkout layout (exit 1).
+pub fn portable_refusal(layout: GitLayout) -> anyhow::Error {
+    let detail = match layout {
+        GitLayout::GitFile => ".git is a file: a linked worktree, submodule or separate git dir",
+        GitLayout::SharedCommonDir => ".git shares a common directory with another checkout",
+        GitLayout::Unsupported | GitLayout::NoGit | GitLayout::Standalone => {
+            ".git is not a regular directory"
+        }
+    };
+    Hinted::error(
+        format!("this checkout's Git metadata is outside it ({detail})"),
+        NOT_PORTABLE_HINT,
+    )
+    .because("not_portable")
+}
+
+/// Give an error raised with [`Hinted`] its stable `reason` code, one
+/// of those listed in docs/formats/cli-exit-codes.md.
+pub trait Because {
+    fn because(self, reason: &'static str) -> Self;
+}
+
+impl Because for anyhow::Error {
+    fn because(mut self, reason: &'static str) -> Self {
+        if let Some(hinted) = self.downcast_mut::<Hinted>() {
+            hinted.reason = Some(reason);
+        }
+        self
     }
 }
 
@@ -87,6 +134,7 @@ fn sync_code(error: &SyncError) -> Option<u8> {
         SyncError::Diverged { .. }
         | SyncError::HeadMoved { .. }
         | SyncError::Conflict { .. }
+        | SyncError::RemoteMoved { .. }
         | SyncError::Fenced { .. }
         | SyncError::OwnedElsewhere { .. } => Some(CONFLICT),
         SyncError::RemoteTampered { .. }
@@ -125,6 +173,13 @@ fn sync_hint(error: &SyncError) -> Option<String> {
         SyncError::HeadMoved { .. } => {
             "a new snapshot landed meanwhile: run push again (it rescans first)".to_owned()
         }
+        SyncError::RemoteMoved { .. } => {
+            "prepare or resume again from fresh instructions against the current ref".to_owned()
+        }
+        SyncError::Published { .. } => "the remote accepted the change; run `tidepack pull` to \
+             repair this machine's record, then check the operation with \
+             `tidepack operation show --refresh`"
+            .to_owned(),
         SyncError::Fenced { side_ref, .. } => match side_ref {
             Some(side) => format!(
                 "nothing is lost. `tidepack pull` gets the new owner's work, `tidepack diff {side}` \
@@ -174,6 +229,129 @@ fn sync_hint(error: &SyncError) -> Option<String> {
     })
 }
 
+/// Re-wrap an error with extra hint text, preserving its exit class
+/// and any hint it already carries.
+pub fn with_appended_hint(error: anyhow::Error, extra: &str) -> anyhow::Error {
+    let code = exit_code(&error);
+    let hint = hint(&error).map_or_else(
+        || extra.to_string(),
+        |existing| format!("{existing}; {extra}"),
+    );
+    let reason = reason(&error);
+    let wrapped = Hinted::with_code(code, error.to_string(), hint);
+    match reason {
+        Some(reason) => wrapped.because(reason),
+        None => wrapped,
+    }
+}
+
+/// The stable code for a sync error's cause, if it has one.
+fn sync_reason(error: &SyncError) -> Option<&'static str> {
+    Some(match error {
+        SyncError::SshFailed { .. } => "ssh_failed",
+        SyncError::RemoteBinMissing { .. } => "remote_tidepack_missing",
+        SyncError::NoisyLogin { .. } => "noisy_login",
+        SyncError::Timeout { .. } | SyncError::Disconnected { .. } => "connection_lost",
+        SyncError::ProtocolMismatch { .. } => "protocol_mismatch",
+        SyncError::NoRemoteRepo | SyncError::RefNotOnRemote { .. } => "remote_empty",
+        SyncError::NoLocalRef { .. } => "no_snapshot",
+        SyncError::Diverged { .. } => "remote_ahead",
+        SyncError::Fenced { .. } => "handed_off",
+        SyncError::OwnedElsewhere { .. } => "owned_elsewhere",
+        SyncError::Conflict { .. }
+        | SyncError::RemoteMoved { .. }
+        | SyncError::HeadMoved { .. } => "ref_moved",
+        SyncError::Published { .. } => "recorded_remotely",
+        SyncError::RemoteTampered { .. }
+        | SyncError::RemoteRolledBack { .. }
+        | SyncError::CorruptRemote { .. }
+        | SyncError::RemoteIncomplete { .. } => "remote_untrusted",
+        SyncError::Remote { code, .. } => match code {
+            ErrorCode::RepoMismatch => "wrong_repository",
+            ErrorCode::Busy => "store_busy",
+            ErrorCode::ProtocolMismatch | ErrorCode::Protocol => "protocol_mismatch",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+fn reason(error: &anyhow::Error) -> Option<&'static str> {
+    for cause in error.chain() {
+        if let Some(hinted) = cause.downcast_ref::<Hinted>() {
+            return hinted.reason;
+        }
+        if let Some(reason) = cause.downcast_ref::<SyncError>().and_then(sync_reason) {
+            return Some(reason);
+        }
+        if matches!(
+            cause.downcast_ref::<RestoreError>(),
+            Some(RestoreError::NotPortable { .. })
+        ) {
+            return Some("not_portable");
+        }
+        match store_error(cause) {
+            Some(StoreError::StoreBusy { .. }) => return Some("store_busy"),
+            Some(StoreError::Corrupt { .. } | StoreError::Decode(_) | StoreError::Crypto(_)) => {
+                return Some("store_corrupt");
+            }
+            Some(StoreError::NoStore(_)) => return Some("no_store"),
+            Some(StoreError::Key(KeyError::NoMatchingIdentity { .. })) => {
+                return Some("key_not_enrolled");
+            }
+            _ => {}
+        }
+        if let Some(KeyError::NoMatchingIdentity { .. }) = cause.downcast_ref::<KeyError>() {
+            return Some("key_not_enrolled");
+        }
+    }
+    None
+}
+
+/// The object a failed `--json` command prints. The shape, the kinds
+/// and the reasons are pinned in docs/formats/cli-exit-codes.md.
+pub fn error_json(error: &anyhow::Error) -> Value {
+    object(
+        exit_code(error),
+        reason(error),
+        &format!("{error:#}"),
+        hint(error).as_deref(),
+    )
+}
+
+/// The same object for a command line clap refused.
+pub fn usage_json(error: &clap::Error) -> Value {
+    let text = error.to_string();
+    let first = text.lines().next().unwrap_or_default();
+    object(
+        USAGE,
+        Some("bad_arguments"),
+        first.strip_prefix("error: ").unwrap_or(first),
+        Some("run the command with --help to see its options"),
+    )
+}
+
+fn object(code: u8, reason: Option<&str>, message: &str, hint: Option<&str>) -> Value {
+    let kind = match code {
+        USAGE => "usage",
+        CONFLICT => "conflict",
+        CORRUPT => "corrupt",
+        SECRET_BLOCKED => "secret_blocked",
+        BUSY => "busy",
+        _ => "error",
+    };
+    json!({
+        "schema_version": 1,
+        "error": {
+            "kind": kind,
+            "reason": reason,
+            "exit_code": code,
+            "message": message,
+            "hint": hint,
+        },
+    })
+}
+
 pub fn exit_code(error: &anyhow::Error) -> u8 {
     for cause in error.chain() {
         if let Some(hinted) = cause.downcast_ref::<Hinted>() {
@@ -197,6 +375,12 @@ pub fn hint(error: &anyhow::Error) -> Option<String> {
     for cause in error.chain() {
         if let Some(hinted) = cause.downcast_ref::<Hinted>() {
             return Some(hinted.hint.clone());
+        }
+        if matches!(
+            cause.downcast_ref::<RestoreError>(),
+            Some(RestoreError::NotPortable { .. })
+        ) {
+            return Some(NOT_PORTABLE_HINT.to_owned());
         }
         if let Some(restore) = cause.downcast_ref::<RestoreError>()
             && let Some(hint) = restore.hint()
@@ -265,8 +449,8 @@ mod tests {
         // The numbers are the contract (docs/formats/cli-exit-codes.md);
         // pin them so renumbering a constant cannot slip through.
         assert_eq!(
-            (ERROR, CONFLICT, CORRUPT, SECRET_BLOCKED, BUSY),
-            (1, 3, 4, 5, 6)
+            (ERROR, USAGE, CONFLICT, CORRUPT, SECRET_BLOCKED, BUSY),
+            (1, 2, 3, 4, 5, 6)
         );
         let rows: Vec<(&str, anyhow::Error, u8)> = vec![
             ("plain error", anyhow::anyhow!("something failed"), ERROR),
@@ -274,6 +458,11 @@ mod tests {
                 "hinted error",
                 Hinted::error("no workspace", "run init"),
                 ERROR,
+            ),
+            (
+                "usage",
+                Hinted::usage("no terminal to confirm", "rerun in a terminal"),
+                USAGE,
             ),
             (
                 "conflict",
@@ -374,6 +563,14 @@ mod tests {
                 "restore refused",
                 RestoreError::OutOfScopeLosses {
                     paths: vec![b".env".to_vec()],
+                }
+                .into(),
+                ERROR,
+            ),
+            (
+                "checkout not portable",
+                RestoreError::NotPortable {
+                    layout: GitLayout::GitFile,
                 }
                 .into(),
                 ERROR,

@@ -34,3 +34,9 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0020](0020-s3-tombstone-delete.md) | S3 garbage collection tombstones before it deletes | Superseded by 0021 |
 | [0021](0021-coordinated-remote-cleanup.md) | Coordinate remote cleanup with publication | Accepted |
 | [0022](0022-version-object-ids-by-kind.md) | Include object kind in new repository IDs | Accepted |
+| [0023](0023-local-workflow-state-is-plain-json.md) | Local workflow state is plain private JSON, not sealed records | Accepted |
+| [0024](0024-pairing-trust-is-the-verified-ssh-connection.md) | Pairing trust is the verified SSH connection | Accepted |
+| [0025](0025-reviewed-handoff-operations.md) | Reviewed handoff operations are local records bound to expected remote state | Accepted |
+| [0026](0026-prepared-key-enrollment.md) | Key enrollment prepares first and binds the exact prepared wrap before publication | Accepted |
+| [0027](0027-failed-json-commands-print-an-error-object.md) | A failed `--json` command prints one error object | Accepted |
+| [0028](0028-release-in-this-machines-own-store.md) | A machine that is the remote can release in its own store | Accepted |

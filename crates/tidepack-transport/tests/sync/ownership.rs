@@ -9,8 +9,8 @@ use tidepack_engine::{Engine, SideRef};
 use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::{HiddenRef, OwnerChange, RemoteRef};
 use tidepack_transport::{
-    OwnerReport, PullOutcome, PushOptions, PushReport, SyncError, change_owner, list_remote_refs,
-    pull, push,
+    OwnerReport, PullOutcome, PushOptions, PushReport, RemoteExpect, SyncError, change_owner,
+    list_remote_refs, pull, push,
 };
 
 use crate::support::{REMOTE, World, head, main_ref, snap, target, write};
@@ -35,12 +35,23 @@ async fn owner(
     change: OwnerChange,
     force: bool,
 ) -> Result<OwnerReport, SyncError> {
+    owner_expect(world, engine, change, force, None).await
+}
+
+async fn owner_expect(
+    world: &World,
+    engine: &Engine,
+    change: OwnerChange,
+    force: bool,
+    expect: Option<&tidepack_transport::RemoteExpect>,
+) -> Result<OwnerReport, SyncError> {
     change_owner(
         engine.store(),
         world.remote().as_ref(),
         &target(engine, &main_ref()),
         change,
         force,
+        expect,
     )
     .await
 }
@@ -342,6 +353,42 @@ async fn take_table() {
     let expired = owner(&world, &world.a, claim(), false).await.unwrap();
     assert_eq!(expired.previous_owner_name.as_deref(), Some("desk"));
     assert_eq!(remote_main(&world).await.fence, 4);
+
+    // claim_expected_state_match: the reviewed tuple still matches.
+    let before = remote_main(&world).await;
+    let expect = RemoteExpect::At {
+        version: before.version,
+        fence: before.fence,
+        snapshot: head(&world.a, &main_ref()).unwrap(),
+        owner: before.owner.clone(),
+    };
+    let claimed = owner_expect(&world, &desk, claim(), true, Some(&expect))
+        .await
+        .unwrap();
+    assert_eq!(claimed.state.fence, before.fence + 1);
+    assert_eq!(claimed.state.version, before.version + 1);
+
+    // claim_expected_state_moved: the same expectation after the ref
+    // advanced is refused, and the winning ref keeps its fence.
+    let refused = owner_expect(&world, &world.a, claim(), true, Some(&expect)).await;
+    assert!(
+        matches!(refused, Err(SyncError::RemoteMoved { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(remote_main(&world).await.fence, before.fence + 1);
+
+    // A fresh expectation against the current tuple claims again.
+    let now = remote_main(&world).await;
+    let fresh = RemoteExpect::At {
+        version: now.version,
+        fence: now.fence,
+        snapshot: head(&world.a, &main_ref()).unwrap(),
+        owner: now.owner.clone(),
+    };
+    let reclaimed = owner_expect(&world, &world.a, claim(), true, Some(&fresh))
+        .await
+        .unwrap();
+    assert_eq!(reclaimed.state.fence, now.fence + 1);
 }
 
 /// One thing that happened to the remote's `main`, at the version the

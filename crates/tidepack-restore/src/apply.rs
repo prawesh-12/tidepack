@@ -11,11 +11,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::io::Errno;
+use tidepack_core::ObjectId;
 use tidepack_engine::{Checkout, Engine};
 use tidepack_scan::{FileStat, now_ns};
 use tidepack_store::{CommitRequest, StatRow, Store};
 
 use crate::fork::ForkSource;
+use crate::guard::{Guard, child_path, dir_matches, entry_matches, exchange, kept_name};
 use crate::plan::FileWrite;
 use crate::{RestoreError, RestorePlan, Result, SafeRoot, io_at, show, split_parent};
 
@@ -50,7 +53,32 @@ pub fn apply_restore(
     plan: &RestorePlan,
     options: &RestoreOptions,
 ) -> Result<RestoreStats> {
-    let (stats, rows) = apply_plan(engine, checkout, plan, options, None)?;
+    let (stats, rows) = apply_plan(engine, checkout, plan, options, None, None)?;
+    record_rows(engine, rows)?;
+    Ok(stats)
+}
+
+/// Like [`apply_restore`], but every destructive change is checked
+/// against the baseline captured by `verify_baseline`'s caller: the
+/// entry a change would displace must still be the baseline entry (or
+/// still absent), and a surprise is preserved beside its path rather
+/// than overwritten. `baseline_snapshot` is the baseline snapshot
+/// itself, or `None` when no in-scope path may exist.
+pub fn apply_restore_guarded(
+    engine: &Engine,
+    checkout: &Checkout,
+    plan: &RestorePlan,
+    options: &RestoreOptions,
+    baseline_snapshot: Option<ObjectId>,
+    root_identity: Option<(u64, u64)>,
+) -> Result<RestoreStats> {
+    let guard = Guard::new(engine, baseline_snapshot, root_identity)?;
+    let (stats, rows) = apply_plan(engine, checkout, plan, options, None, Some(&guard))?;
+    record_rows(engine, rows)?;
+    Ok(stats)
+}
+
+fn record_rows(engine: &Engine, rows: Vec<StatRow>) -> Result<()> {
     if !rows.is_empty() {
         let txn = engine.store().begin_write()?;
         txn.commit(CommitRequest {
@@ -61,7 +89,7 @@ pub fn apply_restore(
             ..CommitRequest::default()
         })?;
     }
-    Ok(stats)
+    Ok(())
 }
 
 /// Run `plan`; returns the stats and the stat-cache rows to record. With a
@@ -73,6 +101,7 @@ pub(crate) fn apply_plan(
     plan: &RestorePlan,
     options: &RestoreOptions,
     source: Option<&ForkSource<'_>>,
+    guard: Option<&Guard>,
 ) -> Result<(RestoreStats, Vec<StatRow>)> {
     if !plan.losses.is_empty() && !options.force {
         return Err(RestoreError::OutOfScopeLosses {
@@ -80,6 +109,9 @@ pub(crate) fn apply_plan(
         });
     }
     let root = SafeRoot::open(&checkout.path)?;
+    if let Some(guard) = guard {
+        guard.check_root(&root)?;
+    }
     if !plan.case_pairs.is_empty() && case_insensitive(&root)? {
         return Err(RestoreError::CaseCollision {
             pairs: plan.case_pairs.clone(),
@@ -92,6 +124,7 @@ pub(crate) fn apply_plan(
             available: free,
         });
     }
+    let store = engine.store();
 
     let mut stats = RestoreStats::default();
     for (path, mode) in &plan.unlock {
@@ -103,17 +136,22 @@ pub(crate) fn apply_plan(
         sync_parent(&root, path, options.durable)?;
     }
     for path in &plan.remove {
-        root.remove_all(path)?;
+        match guard {
+            Some(guard) => guarded_remove(&root, path, guard, store)?,
+            None => root.remove_all(path)?,
+        }
         sync_parent(&root, path, options.durable)?;
     }
     // 2. Folders, created 0o700; their real mode is set last.
     for path in &plan.mkdirs {
-        root.mkdir_all(path)?;
+        match guard {
+            Some(_) => root.mkdir_new(path)?,
+            None => root.mkdir_all(path)?,
+        }
         sync_parent(&root, path, options.durable)?;
         stats.folders_created += 1;
     }
     // 3. Files, in parallel, in the order their first chunks sit in packs.
-    let store = engine.store();
     let ordered = pack_order(store, &plan.writes)?;
     let written = AtomicU64::new(0);
     let done = AtomicU64::new(0);
@@ -127,7 +165,7 @@ pub(crate) fn apply_plan(
             };
             let stat = match copied {
                 Some(stat) => stat,
-                None => write_file(store, &root, file, options.durable)?,
+                None => write_file(store, &root, file, options.durable, guard)?,
             };
             written.fetch_add(file.size, Ordering::Relaxed);
             if done.fetch_add(1, Ordering::Relaxed) + 1 == half {
@@ -139,7 +177,7 @@ pub(crate) fn apply_plan(
     stats.files_written = ordered.len() as u64;
     stats.bytes_written = written.into_inner();
     if let Some((file, bytes)) = &plan.bound_settings {
-        write_with(&root, file, true, |out| {
+        write_with_guarded(&root, file, true, guard, Some(&**store), |out| {
             out.write_all(bytes).map_err(io_at(&file.path))?;
             Ok(bytes.len() as u64)
         })?;
@@ -150,7 +188,7 @@ pub(crate) fn apply_plan(
         if fix_file(&root, file, expected, options.durable)? {
             stats.files_fixed += 1;
         } else {
-            let stat = write_file(store, &root, file, options.durable)?;
+            let stat = write_file(store, &root, file, options.durable, guard)?;
             rows.push(row(plan, file, stat));
             stats.files_written += 1;
             stats.bytes_written += file.size;
@@ -158,12 +196,15 @@ pub(crate) fn apply_plan(
     }
     // 4. Symlinks.
     for (path, target) in &plan.symlinks {
-        write_symlink(&root, path, target, options.durable)?;
+        write_symlink(&root, path, target, options.durable, guard, store)?;
         stats.symlinks_written += 1;
     }
     // 5. In-scope paths the target doesn't have.
     for path in &plan.deletes {
-        root.remove_all(path)?;
+        match guard {
+            Some(guard) => guarded_remove(&root, path, guard, store)?,
+            None => root.remove_all(path)?,
+        }
         sync_parent(&root, path, options.durable)?;
         stats.paths_deleted += 1;
     }
@@ -241,6 +282,7 @@ impl Drop for TempName<'_> {
 }
 
 const TEMP_MARK: &[u8] = b".tidepack-tmp-";
+const NEW_MARK: &[u8] = b".tidepack-new-";
 
 /// Whether `name` is exactly a name [`temp_name`] makes.
 pub(crate) fn is_temp_name(name: &[u8]) -> bool {
@@ -258,25 +300,36 @@ pub(crate) fn is_temp_name(name: &[u8]) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// `.<name>.tidepack-tmp-<8 hex>`, next to the target.
-fn temp_name(name: &[u8]) -> Result<Vec<u8>> {
-    let mut random = [0u8; 4];
+/// `.<name><mark><hex>`, next to the target.
+fn marked_name(name: &[u8], mark: &[u8], hex_digits: usize) -> Result<Vec<u8>> {
+    let mut random = vec![0u8; hex_digits / 2];
     getrandom::fill(&mut random).map_err(|error| RestoreError::Io {
         path: show(name),
         source: std::io::Error::other(error.to_string()),
     })?;
     let kept = &name[..name.len().min(TEMP_NAME_KEEP)];
-    Ok([b".", kept, TEMP_MARK, hex::encode(random).as_bytes()].concat())
+    Ok([b".", kept, mark, hex::encode(random).as_bytes()].concat())
 }
 
 fn create_temp<'d, T>(
     parent: &'d OwnedFd,
     name: &[u8],
     path: &[u8],
+    create: impl FnMut(&[u8]) -> rustix::io::Result<T>,
+) -> Result<(TempName<'d>, T)> {
+    create_temp_marked(parent, name, path, TEMP_MARK, 8, create)
+}
+
+fn create_temp_marked<'d, T>(
+    parent: &'d OwnedFd,
+    name: &[u8],
+    path: &[u8],
+    mark: &[u8],
+    hex_digits: usize,
     mut create: impl FnMut(&[u8]) -> rustix::io::Result<T>,
 ) -> Result<(TempName<'d>, T)> {
     for _ in 0..16 {
-        let candidate = temp_name(name)?;
+        let candidate = marked_name(name, mark, hex_digits)?;
         match create(&candidate) {
             Ok(value) => {
                 return Ok((
@@ -295,16 +348,17 @@ fn create_temp<'d, T>(
     Err(io_at(path)(rustix::io::Errno::EXIST.into()))
 }
 
-/// Write one file from the store to a temp name, check its size, set mode
-/// and mtime, and rename it into place. Returns its stats and the
+/// Write one file from the store to a staging name, check its size, set
+/// mode and mtime, and publish it. Returns its stats and the
 /// stat-cache time.
 fn write_file(
     store: &Store,
     root: &SafeRoot,
     file: &FileWrite,
     durable: bool,
+    guard: Option<&Guard>,
 ) -> Result<(FileStat, i64)> {
-    write_with(root, file, durable, |out| {
+    write_with_guarded(root, file, durable, guard, Some(store), |out| {
         let mut got = 0u64;
         for id in &file.chunks {
             let bytes = store.get(id)?;
@@ -315,28 +369,44 @@ fn write_file(
     })
 }
 
-/// The temp-name, size-check, mode, mtime and rename rules for one file;
+/// The staging-name, size-check and mode/mtime rules for one file;
 /// `fill` writes the content and returns how many bytes it wrote.
+/// Unguarded, the staging file renames over the target; guarded, it
+/// publishes through `publish_guarded` under a `tidepack-new` name.
 pub(crate) fn write_with(
     root: &SafeRoot,
     file: &FileWrite,
     durable: bool,
     fill: impl FnOnce(&mut File) -> Result<u64>,
 ) -> Result<(FileStat, i64)> {
+    write_with_guarded(root, file, durable, None, None, fill)
+}
+
+fn write_with_guarded(
+    root: &SafeRoot,
+    file: &FileWrite,
+    durable: bool,
+    guard: Option<&Guard>,
+    store: Option<&Store>,
+    fill: impl FnOnce(&mut File) -> Result<u64>,
+) -> Result<(FileStat, i64)> {
     let (parent_path, name) = split_parent(&file.path);
     let parent = root.open_dir(parent_path)?;
-    let (mut temp, fd) = create_temp(&parent, name, &file.path, |candidate| {
+    let create = |candidate: &[u8]| {
         rustix::fs::openat(
             &parent,
             candidate,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )
-    })?;
+    };
+    let (mut temp, fd) = match guard {
+        Some(_) => create_temp_marked(&parent, name, &file.path, NEW_MARK, 16, create)?,
+        None => create_temp(&parent, name, &file.path, create)?,
+    };
     let mut out = File::from(fd);
-    let at = io_at(&file.path);
     let got = fill(&mut out)?;
-    // Never rename a short or long file into place.
+    // Never publish a short or long file.
     if got != file.size {
         return Err(RestoreError::SizeMismatch {
             path: show(&file.path),
@@ -349,15 +419,100 @@ pub(crate) fn write_with(
         out.sync_all().map_err(io_at(&file.path))?;
     }
     let cached_at = now_ns();
-    rustix::fs::renameat(&parent, &temp.name, &parent, name).map_err(|errno| at(errno.into()))?;
+    match (guard, store) {
+        (Some(guard), Some(store)) => {
+            publish_guarded(&parent, &mut temp, name, &file.path, guard, store)?
+        }
+        _ => rustix::fs::renameat(&parent, &temp.name, &parent, name)
+            .map_err(|errno| io_at(&file.path)(errno.into()))?,
+    }
     temp.armed = false;
     if durable {
         sync_dir(&parent, parent_path)?;
     }
-    // Renaming changes ctime, so the stats are read after it, from the
-    // still-open file.
+    // Publishing changes ctime, so the stats are read after it, from
+    // the still-open file.
     let metadata = out.metadata().map_err(io_at(&file.path))?;
     Ok((FileStat::from_metadata(&metadata), cached_at))
+}
+
+/// Publish a finished staging entry at `name` without ever deleting an
+/// unverified entry: link it in when the name is free, otherwise
+/// exchange it with what is there, keep the displaced entry only when
+/// it still matches the baseline, and preserve it under a kept name
+/// when it does not.
+fn publish_guarded(
+    parent: &OwnedFd,
+    temp: &mut TempName<'_>,
+    name: &[u8],
+    path: &[u8],
+    guard: &Guard,
+    store: &Store,
+) -> Result<()> {
+    let staging = temp.name.clone();
+    let staging = staging.as_slice();
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => {
+            rustix::fs::linkat(parent, staging, parent, name, AtFlags::empty())
+                .map_err(|errno| io_at(path)(errno.into()))?;
+            rustix::fs::unlinkat(parent, staging, AtFlags::empty())
+                .map_err(|errno| io_at(path)(errno.into()))?;
+            Ok(())
+        }
+        Ok(_) => {
+            exchange(parent, staging, name, path)?;
+            // The staging name now holds what was displaced: cleanup on
+            // an error below must not delete it unverified.
+            temp.armed = false;
+            if entry_matches(parent, staging, guard.expected(path), store) {
+                rustix::fs::unlinkat(parent, staging, AtFlags::empty())
+                    .map_err(|errno| io_at(path)(errno.into()))
+            } else {
+                preserve_displaced(parent, staging, name, path)
+            }
+        }
+        Err(errno) => Err(io_at(path)(errno.into())),
+    }
+}
+
+/// Move the displaced entry at `staging` to a fresh kept name and
+/// report it. The new entry stays published; the restore stops here.
+fn preserve_displaced(parent: &OwnedFd, staging: &[u8], name: &[u8], path: &[u8]) -> Result<()> {
+    let kept = kept_name(parent, name, path)?;
+    rustix::fs::renameat(parent, staging, parent, &kept)
+        .map_err(|errno| io_at(path)(errno.into()))?;
+    Err(RestoreError::Preserved {
+        path: show(path),
+        recovery: show(&child_path(split_parent(path).0, &kept)),
+    })
+}
+
+/// Remove `path` the guarded way: rename it aside un-clobbered, delete
+/// it only when it still matches the baseline whole, and otherwise
+/// leave it under its kept name and stop.
+fn guarded_remove(root: &SafeRoot, path: &[u8], guard: &Guard, store: &Store) -> Result<()> {
+    let (parent_path, _) = split_parent(path);
+    let (parent, name) = root.open_parent(path)?;
+    if root.lstat(path)?.is_none() {
+        return Ok(());
+    }
+    let kept = kept_name(&parent, &name, path)?;
+    rustix::fs::renameat(&parent, &name, &parent, &kept)
+        .map_err(|errno| io_at(path)(errno.into()))?;
+    let kept_path = child_path(parent_path, &kept);
+    let matched = match guard.expected(path) {
+        Some(tidepack_core::Entry::Dir { .. }) => dir_matches(root, &kept_path, path, guard, store),
+        Some(_) => entry_matches(&parent, &kept, guard.expected(path), store),
+        None => false,
+    };
+    if matched {
+        root.remove_all(&kept_path)
+    } else {
+        Err(RestoreError::Preserved {
+            path: show(path),
+            recovery: show(&kept_path),
+        })
+    }
 }
 
 /// Fix mode and mtime of a file whose content is already right. Returns false
@@ -401,15 +556,29 @@ fn system_time(sec: i64, nsec: u32) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
-/// Create the link under a temp name, then rename it over whatever is there.
-fn write_symlink(root: &SafeRoot, path: &[u8], target: &[u8], durable: bool) -> Result<()> {
+/// Create the link under a staging name, then publish it like a file:
+/// renamed over whatever is there unguarded, or exchanged and
+/// displaced-verified when guarded.
+fn write_symlink(
+    root: &SafeRoot,
+    path: &[u8],
+    target: &[u8],
+    durable: bool,
+    guard: Option<&Guard>,
+    store: &Store,
+) -> Result<()> {
     let (parent_path, name) = split_parent(path);
     let parent = root.open_dir(parent_path)?;
-    let (mut temp, ()) = create_temp(&parent, name, path, |candidate| {
-        rustix::fs::symlinkat(target, &parent, candidate)
-    })?;
-    rustix::fs::renameat(&parent, &temp.name, &parent, name)
-        .map_err(|errno| io_at(path)(errno.into()))?;
+    let create = |candidate: &[u8]| rustix::fs::symlinkat(target, &parent, candidate);
+    let (mut temp, ()) = match guard {
+        Some(_) => create_temp_marked(&parent, name, path, NEW_MARK, 16, create)?,
+        None => create_temp(&parent, name, path, create)?,
+    };
+    match guard {
+        Some(guard) => publish_guarded(&parent, &mut temp, name, path, guard, store)?,
+        None => rustix::fs::renameat(&parent, &temp.name, &parent, name)
+            .map_err(|errno| io_at(path)(errno.into()))?,
+    }
     temp.armed = false;
     if durable {
         sync_dir(&parent, parent_path)?;

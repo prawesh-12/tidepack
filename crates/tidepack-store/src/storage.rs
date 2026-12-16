@@ -205,6 +205,53 @@ impl KeyFile {
         files.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(files)
     }
+
+    /// The reviewed form of [`KeyFile::read_all`]: bounded reads that
+    /// refuse symlinks and non-files, each file checked against its
+    /// content-derived name, with count and aggregate caps. What a
+    /// guided handoff freezes at prepare and re-freezes at apply, so
+    /// the set that travels is exactly the set that was reviewed.
+    pub fn read_all_checked(dirs: &StoreDirs) -> Result<Vec<Self>> {
+        /// At most this many enrolled keys travel in one inventory.
+        const MAX_KEYS: usize = 256;
+        /// Aggregate cap over every wrapped key in the inventory.
+        const MAX_TOTAL: u64 = 16 * 1024 * 1024;
+        let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for entry in fs::read_dir(dirs.keys())? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".age") {
+                paths.push((name, entry.path()));
+            }
+        }
+        paths.sort();
+        let mut files = Vec::new();
+        let mut total: u64 = 0;
+        for (name, path) in paths {
+            if files.len() >= MAX_KEYS {
+                return Err(StoreError::Limit(
+                    "too many key files in the store".to_owned(),
+                ));
+            }
+            if !fs::symlink_metadata(&path)?.is_file() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            File::open(&path)?
+                .take(MAX_SMALL_BLOB as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            total += bytes.len() as u64;
+            if total > MAX_TOTAL {
+                return Err(StoreError::Limit(
+                    "key files are over the aggregate size limit".to_owned(),
+                ));
+            }
+            let file = Self { name, bytes };
+            file.check()?;
+            files.push(file);
+        }
+        Ok(files)
+    }
 }
 
 /// An upload lease: while it is live, gc keeps packs that no ref reaches

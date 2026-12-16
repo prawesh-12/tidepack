@@ -46,9 +46,35 @@ impl Context {
         })
     }
 
+    /// The real path of a `--to` folder that may not exist yet. Checkout
+    /// rows and agents' per-folder session names both use real paths, so
+    /// `..`, `.`, a trailing slash or a linked parent must not survive.
+    /// A symlink as the last component is kept, for the caller to refuse.
+    pub fn target_folder(&self, given: &Path) -> Result<PathBuf> {
+        let full: PathBuf = self.start_dir()?.join(given).components().collect();
+        let mut missing = Vec::new();
+        let mut known = full.as_path();
+        while let (Some(parent), Some(name)) = (known.parent(), known.file_name()) {
+            missing.push(name);
+            known = parent;
+            if let Ok(mut real) = known.canonicalize() {
+                real.extend(missing.iter().rev());
+                return Ok(real);
+            }
+        }
+        full.canonicalize()
+            .with_context(|| format!("cannot open {}", full.display()))
+    }
+
     pub fn identity(&self) -> Result<age::pq::Identity> {
         load_or_create_identity(self.paths.config_dir())
             .context("cannot load this machine's identity")
+    }
+
+    /// Load the existing identity without creating one.
+    pub fn existing_identity(&self) -> Result<age::pq::Identity> {
+        tidepack_store::keys::load_identity(self.paths.config_dir())
+            .context("cannot load this machine's existing identity")
     }
 
     pub fn unlock_identities(&self) -> Result<Vec<Box<dyn age::Identity>>> {

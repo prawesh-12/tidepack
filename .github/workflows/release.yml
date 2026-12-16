@@ -32,9 +32,7 @@ jobs:
           persist-credentials: false
           submodules: recursive
       - name: Install dist
-        # The explicit bash shell enables pipefail for the installer download.
-        shell: bash
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-installer.sh | sh"
+        run: .github/scripts/install-dist.sh
       - name: Cache dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -63,8 +61,6 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix }}
     runs-on: ${{ matrix.runner }}
-    # dist selects the build image for each target in the planning job.
-    container: ${{ matrix.container && matrix.container.image || null }} # zizmor: ignore[unpinned-images]
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/${{ join(matrix.targets, '-') }}-dist-manifest.json
@@ -80,27 +76,20 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install Rust non-interactively if not already installed
-        if: ${{ matrix.container }}
-        run: |
-          if ! command -v cargo > /dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-            echo "$HOME/.cargo/bin" >> $GITHUB_PATH
-          fi
+      # This job can sign attestations, so its tools are exact versions with
+      # checked hashes, never the installer commands dist suggests.
       - name: Install dist
-        env:
-          INSTALL_DIST_RUN: ${{ matrix.install_dist.run }}
-        run: eval "$INSTALL_DIST_RUN"
+        run: .github/scripts/install-dist.sh
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
-      - name: Install cargo-auditable
-        env:
-          INSTALL_AUDITABLE_RUN: ${{ matrix.install_cargo_auditable.run }}
-        run: eval "$INSTALL_AUDITABLE_RUN"
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        with:
+          tool: cargo-auditable@0.7.8
+          fallback: none
       - name: Install dependencies
         env:
           PACKAGES_INSTALL: ${{ matrix.packages_install }}
@@ -156,9 +145,10 @@ jobs:
           name: cargo-dist-cache
           path: ~/.cargo/bin/
       - run: chmod +x ~/.cargo/bin/dist
-      - name: Install cargo-cyclonedx
-        run: "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/CycloneDX/cyclonedx-rust-cargo/releases/download/cargo-cyclonedx-0.5.5/cargo-cyclonedx-installer.sh | sh"
-        shell: bash
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
+        with:
+          tool: cargo-cyclonedx@0.5.5
+          fallback: none
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:

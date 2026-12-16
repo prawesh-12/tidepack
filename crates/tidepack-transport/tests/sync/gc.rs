@@ -215,6 +215,7 @@ async fn expired_writer_cannot_publish_after_sweep() {
             &target,
             OwnerChange::Claim { lease_ms: 60_000 },
             false,
+            None,
         )
         .await
         .unwrap();

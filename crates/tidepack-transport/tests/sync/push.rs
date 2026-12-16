@@ -135,7 +135,7 @@ async fn walk_prunes_present_subtrees() {
         world.a.store(),
         world.remote(),
         &target(&world.a, &main),
-        options,
+        options.clone(),
     )
     .await
     .unwrap();
@@ -146,7 +146,7 @@ async fn walk_prunes_present_subtrees() {
         world.a.store(),
         world.remote(),
         &target(&world.a, &main),
-        options,
+        options.clone(),
     )
     .await
     .unwrap();
@@ -247,7 +247,7 @@ async fn push_resumes_without_resending() {
         world.a.store(),
         interrupted.clone(),
         &target(&world.a, &main),
-        options,
+        options.clone(),
     )
     .await
     .unwrap_err();
@@ -265,7 +265,7 @@ async fn push_resumes_without_resending() {
         world.a.store(),
         resumed.clone(),
         &target(&world.a, &main),
-        options,
+        options.clone(),
     )
     .await
     .unwrap();
@@ -305,7 +305,7 @@ async fn interrupted_push_keeps_closure() {
         world.a.store(),
         full.clone(),
         &target(&world.a, &main),
-        options,
+        options.clone(),
     )
     .await
     .unwrap();
@@ -324,7 +324,7 @@ async fn interrupted_push_keeps_closure() {
             remote_name: &name,
             ..target(&world.a, &main)
         };
-        let error = push(world.a.store(), recorder, &target, options)
+        let error = push(world.a.store(), recorder, &target, options.clone())
             .await
             .unwrap_err();
         assert!(

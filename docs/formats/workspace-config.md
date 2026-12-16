@@ -40,6 +40,8 @@ allow = []                # paths allowed through the secret scan
 
 A Git worktree with an index requires Git on PATH. Tracked files remain in scope when they match a Git ignore rule. Tidepack’s own exclusions still apply.
 
+A remote entry added by `pair` carries no `remote_bin`: pairing never takes the executable for its lookup from this file, because a restored workspace's config is untrusted for choosing what runs on the far machine. A "reader" is an [encryption](encryption.md) recipient whose KEY file reaches remotes on the next push; enrolling one grants that machine decryption of every snapshot already sent and sent later, including past session transcripts. Removing a key stops future wraps but does not revoke access to packs already received — rotating history away from a removed reader is what `rekey` is for. The binding itself (endpoint, recipient, KEY id, progress) is recorded locally, outside this file; see [local state](local-state.md).
+
 Every section except `[workspace]` may be left out; the values above are the defaults (except the examples in `[include]` and `[remotes]`).
 
 `tidepack remote add|remove` edit `[remotes]` in place, keeping the rest of the file (comments and order) as it was. A remote's name is 1 to 32 of `a-z A-Z 0-9 - _`, starting with a letter or digit; its `url` is one of the [remote URLs](wire-protocol.md#remote-urls), stored in its normal form; `remote_bin` may only use `a-z A-Z 0-9 / . _ - + ~` and may not start with `-`.

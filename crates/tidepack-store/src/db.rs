@@ -290,7 +290,43 @@ impl MetaDb {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.pragma_update(None, "busy_timeout", "30000")?;
-        Self::from_conn(conn, true)
+        let db = Self::from_conn(conn, true)?;
+        // Inspection never migrates and never guesses at a newer
+        // schema: anything but this build's version is refused.
+        if db.meta.schema_version != SCHEMA_VERSION {
+            return Err(StoreError::corrupt(
+                None,
+                None,
+                format!(
+                    "store schema version {} is not supported by this build",
+                    db.meta.schema_version
+                ),
+            ));
+        }
+        Ok(db)
+    }
+
+    /// Open an existing database for one narrowly scoped write
+    /// (inspection-time observation recording): writable, but never
+    /// migrated — an incompatible schema is refused outright.
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            return Err(StoreError::NoStore(path.display().to_string()));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        apply_pragmas(&conn)?;
+        let version = schema_version(&conn)?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::corrupt(
+                None,
+                None,
+                format!("store schema version {version} is not supported by this build"),
+            ));
+        }
+        Self::from_conn(conn, false)
     }
 
     fn from_conn(conn: Connection, read_only: bool) -> Result<Self> {
