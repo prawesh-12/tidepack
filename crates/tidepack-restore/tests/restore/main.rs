@@ -463,3 +463,69 @@ fn metadata_fixup_replaces_a_file_changed_since_planning() {
     apply_restore(&engine, &checkout, &plan, &options).unwrap();
     assert_eq!(fs::read(file).unwrap(), b"wanted");
 }
+
+#[test]
+fn guarded_restore_preserves_change_after_planning() {
+    use tidepack_core::RefName;
+    use tidepack_engine::Engine;
+    use tidepack_restore::{apply_restore_guarded, verify_baseline};
+
+    let env = TestEnv::new();
+    let engine = engine(&env);
+    let ws = env.workspace("w");
+    write(&ws, "keep.txt", b"keep\n");
+    write(&ws, "a.txt", b"baseline\n");
+    snap(&engine, &ws);
+    let main_ref = RefName::parse("main").unwrap();
+    let head_id = |engine: &Engine| {
+        engine
+            .store()
+            .db()
+            .read_ref(&main_ref, engine.store().crypto())
+            .unwrap()
+            .unwrap()
+            .snapshot
+    };
+    let baseline = head_id(&engine);
+    write(&ws, "a.txt", b"target\n");
+    let (target, _) = snap(&engine, &ws);
+
+    // The editor changes the file after planning. Publication exchanges
+    // the finished file with it, verifies the displaced entry against
+    // the baseline, and keeps the surprise instead of deleting it.
+    let first = checkout(&ws);
+    let plan = plan_restore(&engine, &first, target).unwrap();
+    write(&ws, "a.txt", b"edited\n");
+    let result = apply_restore_guarded(
+        &engine,
+        &first,
+        &plan,
+        &RestoreOptions::default(),
+        Some(baseline),
+        None,
+    );
+    let Err(RestoreError::Preserved { path, recovery }) = result else {
+        panic!("expected Preserved, got {result:?}");
+    };
+    assert_eq!(path, "a.txt");
+    assert_eq!(fs::read(ws.join("a.txt")).unwrap(), b"target\n");
+    assert_eq!(fs::read(ws.join(&recovery)).unwrap(), b"edited\n");
+    assert_eq!(fs::read(ws.join("keep.txt")).unwrap(), b"keep\n");
+
+    // Baseline verification chunks afresh: a same-length edit with the
+    // mtime restored still differs from the baseline.
+    let ws2 = env.workspace("w2");
+    let file2 = write(&ws2, "a.txt", b"baseline\n");
+    snap(&engine, &ws2);
+    let baseline2 = head_id(&engine);
+    let mtime2 = fs::metadata(&file2).unwrap().modified().unwrap();
+    fs::write(&file2, b"tampered\n").unwrap();
+    set_mtime(&file2, mtime2);
+    let second = checkout(&ws2);
+    let unmatched = verify_baseline(&engine, &second, Some(baseline2), None);
+    assert!(
+        matches!(&unmatched, Err(RestoreError::DestinationChanged { paths }) if paths == &[b"a.txt".to_vec()]),
+        "{unmatched:?}"
+    );
+    assert_eq!(fs::read(&file2).unwrap(), b"tampered\n");
+}

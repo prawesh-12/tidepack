@@ -109,6 +109,53 @@ impl SafeRoot {
         Ok(())
     }
 
+    /// Like [`SafeRoot::mkdir_all`], but the final component must not
+    /// already exist: a guarded restore creates only what its plan
+    /// found missing, and anything appearing since is a destination
+    /// change, not a folder to reuse.
+    pub(crate) fn mkdir_new(&self, relative: &[u8]) -> Result<()> {
+        check_path(relative, false)?;
+        let components: Vec<&[u8]> = relative.split(|byte| *byte == b'/').collect();
+        let last = components.len() - 1;
+        let mut current = self.open_dir(b"")?;
+        let mut walked = 0;
+        for (index, component) in components.iter().enumerate() {
+            walked += component.len() + usize::from(walked > 0);
+            match rustix::fs::mkdirat(&current, *component, Mode::from_raw_mode(0o700)) {
+                Ok(()) => {}
+                Err(Errno::EXIST) if index == last => {
+                    return Err(RestoreError::DestinationChanged {
+                        paths: vec![relative.to_vec()],
+                    });
+                }
+                Err(Errno::EXIST) => {}
+                Err(errno) => return Err(io_at(&relative[..walked])(errno.into())),
+            }
+            current = rustix::fs::openat(&current, *component, DIR_FLAGS, Mode::empty()).map_err(
+                |errno| match errno {
+                    Errno::LOOP | Errno::NOTDIR => RestoreError::Unsafe {
+                        path: show(&relative[..walked]),
+                    },
+                    other => io_at(&relative[..walked])(other.into()),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The root folder's identity (device, inode).
+    #[cfg_attr(
+        target_os = "linux",
+        expect(
+            clippy::useless_conversion,
+            reason = "st_dev and st_ino are u64 on Linux but narrower on macOS"
+        )
+    )]
+    pub(crate) fn identity(&self) -> Result<(u64, u64)> {
+        let stat = rustix::fs::fstat(&self.root).map_err(|errno| io_at(b"")(errno.into()))?;
+        Ok((stat.st_dev.into(), stat.st_ino.into()))
+    }
+
     /// Remove `relative` and everything below it. A symlink is removed
     /// itself, never followed. Missing is fine.
     pub fn remove_all(&self, relative: &[u8]) -> Result<()> {

@@ -48,6 +48,24 @@ A restore killed mid-write can leave temp files behind. The scanner always skips
 
 Owner, setuid, setgid and sticky bits are never restored. Hard links come back as separate files.
 
+## Guarded restore (`resume` into an existing destination)
+
+`tidepack resume` replaces a folder a second machine's snapshot is about to claim, so its restore is guarded in a way a plain `restore` is not. The guard binds to a **baseline**: the snapshot saved from the destination just before the pull (`NoChanges` head or the new snapshot's id, on the destination's own ref or its side ref), the destination's checkout row, its raw path, the folder's directory identity (device and inode), and the scan rules. A brand-new or empty target binds as *absent* or *empty* instead: no in-scope path may exist.
+
+The folder is compared to the baseline strictly — in-scope bytes chunked afresh (the stat cache is never trusted for this), modes, entry types and symlink targets, with unstable, unreadable or skipped paths counting as differences — once before ownership is claimed and again before the restore is applied. A mismatch refuses with exit 3 and leaves the folder, and (before the claim) the remote ref, untouched; the saved baseline remains available on its side ref or ref. A database row alone never counts as proof the folder still matches.
+
+Restore losses are also worked out before the claim: if removing a folder would delete excluded files (`.env` and friends), the resume refuses before claiming. The session `--force` flag never authorizes that; it governs session backups and ownership only.
+
+Publication then closes the last window, where an editor writes between the comparison and the rename:
+
+- Creations are published without replacing an existing entry (`linkat` without clobber). If the name appeared in between, the restore stops instead of overwriting it.
+- Replacements exchange the finished staging file with the existing entry (`renameat2` exchange, staging name `.<name>.tidepack-new-<16 hex>`). The displaced entry is verified against the baseline under its staging name; only a verified entry is unlinked. A mismatch is moved, without clobbering, to `.<name>.tidepack-kept-<16 hex>` beside the target and the restore stops, naming the kept path. The new file stays in place; the stop is reported, never silently undone.
+- Deletions and type changes are first renamed, without clobbering, to the kept name, verified against the baseline (a folder subtree whole), deleted only when they match, and otherwise left at the kept name with the restore stopped.
+
+Kept and staging names are always skipped by the scanner (like temp names) and a kept entry is never deleted automatically: it stays until the user moves or removes it, so a later snapshot or restore can neither capture nor erase it. A crash between the exchange and the kept rename leaves the displaced entry under its `tidepack-new` name — also skipped, also never auto-deleted; the user removes it once inspected. A writer that holds an open descriptor to a replaced file keeps writing to the displaced inode; its later writes are not captured by the kept copy after the exchange, which is why the kept name must be checked promptly.
+
+Where the platform offers no atomic exchange, the guarded restore refuses the destructive change rather than rename over an unverified entry, and the user can resume into a fresh empty folder instead. A guarded restore is a sequence of recoverable changes, not an atomic swap: if it stops partway, files already published hold the target's bytes, everything else still holds the baseline's, and any displaced surprise is at its kept name. Re-running `resume` re-saves the folder and rebinds a fresh baseline.
+
 ## Fork
 
 `tidepack fork <name> [<snap>] [--to <dir>]` makes a second working copy for a parallel agent.

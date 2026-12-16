@@ -7,6 +7,7 @@
 mod apply;
 mod diff;
 mod fork;
+mod guard;
 mod plan;
 mod portability;
 mod safe;
@@ -16,9 +17,10 @@ use tidepack_engine::EngineError;
 use tidepack_scan::ScanError;
 use tidepack_store::StoreError;
 
-pub use apply::{RestoreOptions, RestoreStats, apply_restore};
+pub use apply::{RestoreOptions, RestoreStats, apply_restore, apply_restore_guarded};
 pub use diff::{Change, DiffOptions, TreeSource, diff_trees, diff_with_folder};
 pub use fork::{ForkStats, fork};
+pub use guard::verify_baseline;
 pub use plan::{RestorePlan, plan_restore};
 pub use portability::{GitLayout, live_layout, snapshot_layout};
 pub use safe::SafeRoot;
@@ -71,6 +73,16 @@ pub enum RestoreError {
     /// of it would not work on its own.
     #[error("the checkout's Git metadata is outside it")]
     NotPortable { layout: portability::GitLayout },
+    /// The folder no longer matches the baseline it was saved under.
+    #[error(
+        "the destination changed since it was saved: {}",
+        show_paths_limited(paths, 3)
+    )]
+    DestinationChanged { paths: Vec<Vec<u8>> },
+    /// An entry changed while a guarded restore was publishing it. The
+    /// displaced entry was moved aside, never deleted or overwritten.
+    #[error("{path} changed during restore; its previous contents were kept at {recovery}")]
+    Preserved { path: String, recovery: String },
 }
 
 impl RestoreError {
@@ -106,6 +118,15 @@ pub(crate) fn show(path: &[u8]) -> String {
 
 fn show_first(paths: &[Vec<u8>]) -> String {
     paths.first().map(|path| show(path)).unwrap_or_default()
+}
+
+fn show_paths_limited(paths: &[Vec<u8>], limit: usize) -> String {
+    paths
+        .iter()
+        .take(limit)
+        .map(|path| show(path))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn show_pair(pairs: &[(Vec<u8>, Vec<u8>)]) -> String {

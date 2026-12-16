@@ -91,6 +91,7 @@ pub fn fork(
         &plan,
         &RestoreOptions::default(),
         Some(&from),
+        None,
     )?;
 
     let txn = store.begin_write()?;
