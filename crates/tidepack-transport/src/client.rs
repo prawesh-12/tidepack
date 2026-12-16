@@ -5,9 +5,11 @@
 //! replies.
 
 use std::collections::VecDeque;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -15,10 +17,11 @@ use tidepack_store::storage::MAX_IDS;
 use tidepack_store::{
     CasOutcome, CasRequest, HiddenRef, KeyFile, Lease, PackId, RemoteRef, RepoId,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, Command};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::error::{Result, SyncError};
 use crate::frame::{Frame, read_frame_async, write_frame_async};
@@ -30,7 +33,8 @@ use crate::remote::{PROTOCOL, PackPage, Remote, RemoteInfo};
 
 /// Requests in flight at once on one connection.
 pub const MAX_OUTSTANDING: usize = 4;
-/// How long a request waits for its reply.
+/// How long a request waits while nothing moves on the connection. Any byte
+/// sent or received starts it again, so a slow line is not a dead one.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// The tail of the remote's stderr kept for error messages.
 const STDERR_KEPT: usize = 16 << 10;
@@ -74,6 +78,8 @@ struct Inner {
     child: tokio::sync::Mutex<Option<Child>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     stderr_task: Mutex<Option<JoinHandle<()>>>,
+    /// When a byte last moved in either direction.
+    last_moved: Arc<Mutex<Instant>>,
 }
 
 struct State {
@@ -203,10 +209,12 @@ impl StreamRemote {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (outgoing, receiver) = mpsc::unbounded_channel();
+        let last_moved = Arc::new(Mutex::new(Instant::now()));
         let inner = Arc::new(Inner {
             host: parts.host,
             peer: parts.peer,
             timeout: parts.timeout,
+            last_moved: last_moved.clone(),
             permits: Semaphore::new(MAX_OUTSTANDING),
             state: Mutex::new(State {
                 next_rid: 1,
@@ -219,8 +227,16 @@ impl StreamRemote {
             stderr: parts.stderr,
             stderr_task: Mutex::new(parts.stderr_task),
         });
-        tokio::spawn(write_loop(parts.writer, receiver));
-        let reader = tokio::spawn(read_loop(inner.clone(), parts.reader));
+        let writer = Watched {
+            stream: parts.writer,
+            last_moved: last_moved.clone(),
+        };
+        let reader = Watched {
+            stream: parts.reader,
+            last_moved,
+        };
+        tokio::spawn(write_loop(writer, receiver));
+        let reader = tokio::spawn(read_loop(inner.clone(), reader));
         Self { inner, reader }
     }
 
@@ -244,7 +260,7 @@ impl StreamRemote {
             .acquire()
             .await
             .map_err(|_| Broken::Closed.error(&inner.host))?;
-        let waiting = {
+        let mut waiting = {
             let mut state = lock(&inner.state);
             if let Some(broken) = &state.broken {
                 return Err(broken.error(&inner.host));
@@ -264,15 +280,21 @@ impl StreamRemote {
             state.pending.push_back((rid, sender));
             waiting
         };
-        match tokio::time::timeout(inner.timeout, waiting).await {
-            Ok(Ok(frame)) => Ok(frame),
-            Ok(Err(_)) => Err(inner.broken().error(&inner.host)),
-            Err(_) => {
-                inner.fail(Broken::Timeout);
-                if let Some(child) = inner.child.lock().await.as_mut() {
-                    let _ = child.start_kill();
+        let sent = Instant::now();
+        loop {
+            let quiet_since = sent.max(*lock(&inner.last_moved));
+            let deadline = quiet_since + inner.timeout;
+            match tokio::time::timeout_at(deadline, &mut waiting).await {
+                Ok(Ok(frame)) => return Ok(frame),
+                Ok(Err(_)) => return Err(inner.broken().error(&inner.host)),
+                Err(_) if *lock(&inner.last_moved) > quiet_since => {}
+                Err(_) => {
+                    inner.fail(Broken::Timeout);
+                    if let Some(child) = inner.child.lock().await.as_mut() {
+                        let _ = child.start_kill();
+                    }
+                    return Err(Broken::Timeout.error(&inner.host));
                 }
-                Err(Broken::Timeout.error(&inner.host))
             }
         }
     }
@@ -376,6 +398,51 @@ impl Inner {
             Cause::OutOfOrder => "the remote answered out of order".to_owned(),
         };
         Broken::Gone(detail)
+    }
+}
+
+/// One direction of the connection, noting when bytes last moved on it. It
+/// must not hold [`Inner`]: a writer stuck on a hung peer would then keep
+/// the child alive after the remote is dropped.
+struct Watched<S> {
+    stream: S,
+    last_moved: Arc<Mutex<Instant>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
+        if buf.filled().len() > before {
+            *lock(&self.last_moved) = Instant::now();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = ready!(Pin::new(&mut self.stream).poll_write(cx, buf))?;
+        if written > 0 {
+            *lock(&self.last_moved) = Instant::now();
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 

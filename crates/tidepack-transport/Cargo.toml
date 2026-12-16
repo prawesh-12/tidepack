@@ -32,7 +32,7 @@ tidepack-engine = { workspace = true }
 tidepack-restore = { workspace = true }
 tidepack-scan = { workspace = true }
 tidepack-chunk = { workspace = true }
-tokio = { workspace = true, features = ["rt", "macros", "net"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "test-util"] }
 age = { workspace = true }
 rusqlite = { workspace = true }
 insta = { workspace = true }

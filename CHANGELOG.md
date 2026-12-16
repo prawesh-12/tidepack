@@ -63,6 +63,9 @@ version interoperate.
 
 ### Fixed
 
+- Large pushes over a slow SSH connection finish. A request used to fail
+  two minutes after it was queued, even while data was still moving; it now
+  fails only after two minutes in which nothing moved.
 - `resume --to` and `fork --to` use the folder's real path. A trailing
   slash, `.` or `..` used to be recorded as typed, so the agent could
   not find the restored conversation and a later resume did not

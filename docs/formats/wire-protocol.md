@@ -187,7 +187,7 @@ scp syntax (`host:path`) is refused as ambiguous; the error shows the `ssh://` s
 | No tidepack on the remote | exit 127, or stderr says "not found", before any reply | tidepack is not installed on `host` |
 | A login script prints text | the first bytes aren't a frame | something on `host` prints text on login |
 | Another protocol | `hello_ok.protocol` ≠ 1 | `host` runs tidepack X with protocol P |
-| No reply for 120 s | a timer per request; the connection is then dropped | `host` stopped responding |
+| No reply, and no byte moved in either direction, for 120 s | a timer per request that any sent or received byte restarts; the connection is then dropped | `host` stopped responding |
 | The stream ends or breaks later | | the connection to `host` broke |
 
 The client keeps the last 16 KiB of the remote's stderr for these messages and logs it at debug level. A `serve` child is killed if the client exits without closing the connection.

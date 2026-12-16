@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidepack_store::{KeyFile, PackId, StorageSide, StoreDirs};
-use tidepack_transport::client::{Peer, StreamRemote};
+use tidepack_transport::client::{Peer, REPLY_TIMEOUT, StreamRemote};
 use tidepack_transport::frame::{
     Frame, read_frame, read_frame_async, write_frame, write_frame_async,
 };
@@ -21,6 +21,7 @@ use tidepack_transport::url::{
     ConnectOptions, RemoteUrl, key_show_argv, key_show_argv_existing, shell_quote, ssh_argv,
 };
 use tidepack_transport::{PushOptions, Remote, ServeOptions, SyncError, push, serve};
+use tokio::io::AsyncReadExt;
 
 use crate::support::{World, main_ref, snap, target, write};
 
@@ -503,6 +504,55 @@ async fn client_pipelines_puts() {
         result.unwrap().unwrap();
     }
     assert_eq!(rids, vec![1, 2, 3, 4]);
+}
+
+/// WHILE bytes keep moving THE SYSTEM SHALL NOT give up on a request,
+/// however long the queue ahead of it takes to send; once the peer goes
+/// quiet, the request fails after the timeout.
+#[tokio::test(start_paused = true)]
+async fn slow_uploads_outlive_the_reply_timeout() {
+    const BODY: usize = 4 << 20;
+    let (client_side, mut server_side) = tokio::io::duplex(64 << 10);
+    let (reader, writer) = tokio::io::split(client_side);
+    let remote = Arc::new(StreamRemote::new(reader, writer, "test"));
+    let started = tokio::time::Instant::now();
+    let mut uploads = tokio::task::JoinSet::new();
+    for n in 0..3u8 {
+        let remote = remote.clone();
+        uploads.spawn(async move { remote.put_pack(PackId([n; 32]), vec![n; BODY]).await });
+    }
+
+    // 64 KiB every two seconds: each pack alone takes over two minutes.
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0; 64 << 10];
+    for _ in 0..2 {
+        let frame = loop {
+            let mut rest = bytes.as_slice();
+            if let Ok(Some(frame)) = read_frame(&mut rest) {
+                bytes = rest.to_vec();
+                break frame;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let read = server_side.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "the client hung up on a working connection");
+            bytes.extend_from_slice(&chunk[..read]);
+        };
+        let rid = frame.fields().unwrap().0;
+        let ack = Frame::new(rid, &Reply::Ok(OkReply::default()), Vec::new()).unwrap();
+        write_frame_async(&mut server_side, &ack).await.unwrap();
+        uploads.join_next().await.unwrap().unwrap().unwrap();
+    }
+    assert!(started.elapsed() > REPLY_TIMEOUT * 2);
+
+    // The peer stops reading in the middle of the third pack.
+    let quiet = tokio::time::Instant::now();
+    let error = uploads.join_next().await.unwrap().unwrap().unwrap_err();
+    assert!(matches!(error, SyncError::Timeout { .. }), "{error:?}");
+    let waited = quiet.elapsed();
+    assert!(
+        waited > REPLY_TIMEOUT / 2 && waited <= REPLY_TIMEOUT + Duration::from_secs(1),
+        "{waited:?}"
+    );
 }
 
 #[test]
