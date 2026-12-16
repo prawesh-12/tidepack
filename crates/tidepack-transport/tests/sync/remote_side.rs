@@ -345,3 +345,311 @@ async fn cas_ref_conflict() {
     let remote_ref = fresh.read_ref(&hidden).await.unwrap().unwrap();
     assert_eq!((remote_ref.version, remote_ref.sealed), (2, other));
 }
+
+/// A reviewed push whose final CAS loses to a rival write reports the
+/// movement against the reviewed tuple (D2), never the generic
+/// conflict, and never redirects into a side ref.
+#[tokio::test]
+async fn reviewed_push_cas_conflict_is_remote_moved() {
+    let world = super::world();
+    let main = main_ref();
+    write(&world.ws, "a.txt", b"one");
+    let first = snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        world.remote(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    write(&world.ws, "a.txt", b"two");
+    snap(&world.a, &world.ws);
+    let recorder = Recorder::new(world.remote());
+    let hidden = HiddenRef(tidepack_store::hidden_ref_name(
+        &world.a.store().crypto().keys,
+        &main,
+    ));
+    let other = sealed(&world, 2, 0, None, DEFAULT_LEASE_MS);
+    recorder.race_next_cas(CasRequest {
+        hidden,
+        expect_version: Some(1),
+        machine: "ee".repeat(16),
+        fence: 0,
+        new_sealed: other.clone(),
+        expect_new_fence: 0,
+        owner_change: None,
+        force: false,
+    });
+    let error = push(
+        world.a.store(),
+        recorder.clone(),
+        &target(&world.a, &main),
+        tidepack_transport::PushOptions {
+            expected_remote: Some(tidepack_transport::RemoteExpect::At {
+                version: 1,
+                fence: 0,
+                snapshot: first,
+                owner: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, SyncError::RemoteMoved { .. }), "{error:?}");
+    assert!(
+        error.to_string().contains("moved since it was reviewed"),
+        "{error}"
+    );
+    let fresh = world.remote();
+    fresh.hello(world.repo_id()).await.unwrap();
+    let remote_ref = fresh.read_ref(&hidden).await.unwrap().unwrap();
+    assert_eq!((remote_ref.version, remote_ref.sealed), (2, other));
+    assert_eq!(fresh.list_refs().await.unwrap().len(), 1);
+}
+
+/// The same race where the rival also takes ownership: the reviewed
+/// push reports movement and names the new owner safely.
+#[tokio::test]
+async fn reviewed_push_fenced_race_is_remote_moved() {
+    let world = super::world();
+    let main = main_ref();
+    write(&world.ws, "a.txt", b"one");
+    let first = snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        world.remote(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    write(&world.ws, "a.txt", b"two");
+    snap(&world.a, &world.ws);
+    let recorder = Recorder::new(world.remote());
+    let hidden = HiddenRef(tidepack_store::hidden_ref_name(
+        &world.a.store().crypto().keys,
+        &main,
+    ));
+    let other = sealed(&world, 2, 1, Some(&"ee".repeat(16)), DEFAULT_LEASE_MS);
+    recorder.race_next_cas(CasRequest {
+        hidden,
+        expect_version: Some(1),
+        machine: "ee".repeat(16),
+        fence: 0,
+        new_sealed: other.clone(),
+        expect_new_fence: 1,
+        owner_change: Some(OwnerChange::Claim {
+            lease_ms: DEFAULT_LEASE_MS,
+        }),
+        force: false,
+    });
+    let error = push(
+        world.a.store(),
+        recorder.clone(),
+        &target(&world.a, &main),
+        tidepack_transport::PushOptions {
+            expected_remote: Some(tidepack_transport::RemoteExpect::At {
+                version: 1,
+                fence: 0,
+                snapshot: first,
+                owner: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, SyncError::RemoteMoved { .. }), "{error:?}");
+    assert!(error.to_string().contains("another machine"), "{error}");
+    let fresh = world.remote();
+    fresh.hello(world.repo_id()).await.unwrap();
+    let remote_ref = fresh.read_ref(&hidden).await.unwrap().unwrap();
+    assert_eq!((remote_ref.version, remote_ref.sealed), (2, other));
+    assert_eq!(fresh.list_refs().await.unwrap().len(), 1);
+}
+
+/// A releasing reviewed push that loses its release-only CAS to a
+/// rival write likewise reports the reviewed movement.
+#[tokio::test]
+async fn reviewed_release_only_race_is_remote_moved() {
+    let world = super::world();
+    let main = main_ref();
+    write(&world.ws, "a.txt", b"one");
+    let first = snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        world.remote(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+
+    let recorder = Recorder::new(world.remote());
+    let hidden = HiddenRef(tidepack_store::hidden_ref_name(
+        &world.a.store().crypto().keys,
+        &main,
+    ));
+    let other = sealed(&world, 2, 0, None, DEFAULT_LEASE_MS);
+    recorder.race_next_cas(CasRequest {
+        hidden,
+        expect_version: Some(1),
+        machine: "ee".repeat(16),
+        fence: 0,
+        new_sealed: other.clone(),
+        expect_new_fence: 0,
+        owner_change: None,
+        force: false,
+    });
+    let error = push(
+        world.a.store(),
+        recorder.clone(),
+        &target(&world.a, &main),
+        tidepack_transport::PushOptions {
+            release: true,
+            expected_remote: Some(tidepack_transport::RemoteExpect::At {
+                version: 1,
+                fence: 0,
+                snapshot: first,
+                owner: None,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, SyncError::RemoteMoved { .. }), "{error:?}");
+    let fresh = world.remote();
+    fresh.hello(world.repo_id()).await.unwrap();
+    let remote_ref = fresh.read_ref(&hidden).await.unwrap().unwrap();
+    assert_eq!((remote_ref.version, remote_ref.sealed), (2, other));
+}
+
+/// Classification by whether the CAS was sent: a lost CAS reply may have
+/// landed (uncertain), a failure before the CAS is definite.
+#[tokio::test]
+async fn push_classified_distinguishes_cas_reply_loss() {
+    let world = super::world();
+    let main = main_ref();
+    write(&world.ws, "a.txt", b"one");
+    snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        world.remote(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    write(&world.ws, "a.txt", b"two");
+    snap(&world.a, &world.ws);
+
+    let recorder = Recorder::new(world.remote());
+    recorder.lose_next_cas_reply();
+    let failure = tidepack_transport::push_classified(
+        world.a.store(),
+        recorder.clone(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(failure.cas_may_have_sent, "{failure:?}");
+    assert!(failure.achieved.is_none(), "{failure:?}");
+    assert!(
+        matches!(failure.error, SyncError::Timeout { .. }),
+        "{failure:?}"
+    );
+    // The CAS did land on the inner remote: version 2, fence 0.
+    let fresh = world.remote();
+    fresh.hello(world.repo_id()).await.unwrap();
+    let hidden = HiddenRef(tidepack_store::hidden_ref_name(
+        &world.a.store().crypto().keys,
+        &main,
+    ));
+    let remote_ref = fresh.read_ref(&hidden).await.unwrap().unwrap();
+    assert_eq!(remote_ref.version, 2);
+}
+
+#[tokio::test]
+async fn push_classified_marks_pre_cas_failure_definite() {
+    let world = super::world();
+    let main = main_ref();
+    write(&world.ws, "a.txt", b"one");
+    snap(&world.a, &world.ws);
+    let recorder = Recorder::failing(world.remote(), Some(0));
+    let failure = tidepack_transport::push_classified(
+        world.a.store(),
+        recorder.clone(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(!failure.cas_may_have_sent, "{failure:?}");
+    assert!(failure.achieved.is_none(), "{failure:?}");
+}
+
+/// When the CAS lands but recording it locally fails, the failure
+/// carries the achieved tuple instead of losing it.
+#[tokio::test]
+async fn push_classified_reports_achieved_when_local_record_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = super::world();
+    let main = main_ref();
+    write(&world.ws, "a.txt", b"one");
+    snap(&world.a, &world.ws);
+    push(
+        world.a.store(),
+        world.remote(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    write(&world.ws, "a.txt", b"two");
+    snap(&world.a, &world.ws);
+
+    let db_root = world.a.store().dirs().root().to_path_buf();
+    let hook_root = db_root.clone();
+    let recorder = Recorder::new(world.remote());
+    recorder.on_next_cas_ok(Arc::new(move || {
+        for name in ["meta.db", "meta.db-wal", "meta.db-shm"] {
+            let path = hook_root.join(name);
+            if path.exists() {
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o444));
+            }
+        }
+    }));
+    let failure = tidepack_transport::push_classified(
+        world.a.store(),
+        recorder.clone(),
+        &target(&world.a, &main),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+    for name in ["meta.db", "meta.db-wal", "meta.db-shm"] {
+        let path = db_root.join(name);
+        if path.exists() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+        }
+    }
+    assert_eq!(failure.achieved, Some((2, 0)), "{failure:?}");
+    assert!(
+        matches!(
+            failure.into_error(),
+            SyncError::Published {
+                version: 2,
+                fence: 0,
+                ..
+            }
+        ),
+        "achieved tuple did not survive as Published"
+    );
+}

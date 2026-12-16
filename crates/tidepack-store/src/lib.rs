@@ -35,8 +35,9 @@ pub use gc::{
     retention_keep, run_gc,
 };
 pub use keys::{
-    KeyError, MasterKey, RecoveryKey, RepoId, RepoIdError, RepoKeys, check_user_passphrase,
-    generate_passphrase, load_or_create_identity, unlock, unlock_master, write_key_file,
+    KeyError, MasterKey, PreparedKeyFile, RecoveryKey, RepoId, RepoIdError, RepoKeys,
+    check_user_passphrase, generate_passphrase, load_or_create_identity, publish_prepared_key_file,
+    unlock, unlock_master, write_key_file,
 };
 pub use lock::StoreLock;
 pub use pack::{

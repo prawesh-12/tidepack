@@ -213,6 +213,36 @@ impl Store {
         )?)
     }
 
+    /// Encrypt a wrap for `recipient` and stage it privately without
+    /// publishing: enrolment binds this exact prepared identity
+    /// durably before [`Store::publish_prepared_key`] links it in.
+    pub fn prepare_key(
+        &self,
+        identities: &[Box<dyn age::Identity>],
+        recipient: &dyn age::Recipient,
+    ) -> Result<crate::keys::PreparedKeyFile> {
+        let _lock = StoreLock::acquire(&self.dirs.lock_file(), crate::lock::LOCK_TIMEOUT)?;
+        let master = unlock_master(&self.dirs.keys(), self.crypto.repo_id, identities)?;
+        Ok(crate::keys::prepare_key_file(
+            &self.dirs.keys(),
+            self.crypto.repo_id,
+            &master,
+            &[recipient],
+        )?)
+    }
+
+    /// Publish a previously prepared wrap by no-clobber link.
+    pub fn publish_prepared_key(
+        &self,
+        prepared: &crate::keys::PreparedKeyFile,
+    ) -> Result<std::path::PathBuf> {
+        let _lock = StoreLock::acquire(&self.dirs.lock_file(), crate::lock::LOCK_TIMEOUT)?;
+        Ok(crate::keys::publish_prepared_key_file(
+            &self.dirs.keys(),
+            prepared,
+        )?)
+    }
+
     pub fn dirs(&self) -> &StoreDirs {
         &self.dirs
     }

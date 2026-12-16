@@ -37,6 +37,10 @@ pub enum PullOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullReport {
     pub snapshot: ObjectId,
+    /// The remote ref exactly as this pull authenticated it, before any
+    /// later read could see a newer writer. Selection and the follow-up
+    /// claim use this tuple, never a refreshed one.
+    pub state: RefState,
     pub outcome: PullOutcome,
     /// Snapshots fetched.
     pub snapshots: usize,
@@ -52,16 +56,23 @@ pub async fn pull(
 ) -> Result<PullReport> {
     let name = target.ref_name;
     connect(store, remote, false).await?;
-    refresh_index(store, remote, target.remote_name).await?;
     let state = read_remote_ref(store, remote, target.remote_name, name)
         .await?
         .ok_or_else(|| SyncError::RefNotOnRemote {
             name: name.to_string(),
         })?;
+    // Refresh the pack index only after reading the ref: packs are
+    // uploaded before the CAS that publishes a ref to them, so a
+    // listing taken after this read necessarily contains every pack
+    // the snapshot we just read references. Indexing first left a
+    // window where a concurrent pusher's ref was visible but its
+    // packs were not yet in the local index (`RemoteIncomplete`).
+    refresh_index(store, remote, target.remote_name).await?;
     let wanted = state.snapshot;
     let local = store.db().read_ref(name, store.crypto())?;
     let mut report = PullReport {
         snapshot: wanted,
+        state: state.clone(),
         outcome: PullOutcome::UpToDate,
         snapshots: 0,
         objects_fetched: 0,

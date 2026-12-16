@@ -203,6 +203,30 @@ pub fn write_key_file(
     master: &MasterKey,
     recipients: &[&dyn age::Recipient],
 ) -> Result<PathBuf, KeyError> {
+    let prepared = prepare_key_file(keys_dir, repo_id, master, recipients)?;
+    publish_prepared_key_file(keys_dir, &prepared)
+}
+
+/// A key wrap prepared privately but not yet published: encrypted to
+/// its recipient and staged under a non-`.age` name until the caller
+/// durably binds its exact identity (`name`, full content `digest`)
+/// and publishes it. A crash in between leaves only the staged file,
+/// which no inventory reads and no adoption logic guesses at.
+#[derive(Debug, Clone)]
+pub struct PreparedKeyFile {
+    pub name: String,
+    pub digest: String,
+    pub staged: PathBuf,
+}
+
+/// Encrypt a wrap for `recipients` and stage it (exclusive create,
+/// synced file and directory) without publishing it.
+pub fn prepare_key_file(
+    keys_dir: &Path,
+    repo_id: RepoId,
+    master: &MasterKey,
+    recipients: &[&dyn age::Recipient],
+) -> Result<PreparedKeyFile, KeyError> {
     let key_file = KeyFile {
         v: master.version as u8,
         repo_id: repo_id.to_string(),
@@ -223,25 +247,84 @@ pub fn write_key_file(
         .finish()
         .map_err(|error| KeyError::Age(error.to_string()))?;
 
-    let key_id = hex::encode(&blake3::hash(&stored).as_bytes()[..8]);
+    let digest = hex::encode(blake3::hash(&stored).as_bytes());
+    let name = format!("{}.age", &digest[..16]);
     fs::create_dir_all(keys_dir)?;
     set_mode(keys_dir, CONFIG_DIR_MODE)?;
-    let path = keys_dir.join(format!("{key_id}.age"));
-    let temp = keys_dir.join(format!(".{key_id}.tmp"));
-    {
-        let mut file = OpenOptions::new()
+    for attempt in 0..16u32 {
+        let staged = keys_dir.join(format!(
+            ".{name}.pending-{digest_suffix}-{attempt}",
+            digest_suffix = &digest[16..24]
+        ));
+        match OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(IDENTITY_MODE)
-            .open(&temp)?;
-        file.write_all(&stored)?;
-        file.sync_all()?;
+            .open(&staged)
+        {
+            Ok(mut file) => {
+                file.write_all(&stored)?;
+                file.sync_all()?;
+                drop(file);
+                File::open(keys_dir)?.sync_all()?;
+                return Ok(PreparedKeyFile {
+                    name,
+                    digest,
+                    staged,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
-    fs::rename(&temp, &path)?;
-    // The rename is only durable once the folder entry is.
+    Err(KeyError::Corrupt(
+        "could not stage a prepared key file uniquely",
+    ))
+}
+
+/// Publish a prepared wrap by linking it to its final name without
+/// overwriting anything: a final file with the same digest is adopted
+/// (that exact wrap already landed), a different one is refused.
+pub fn publish_prepared_key_file(
+    keys_dir: &Path,
+    prepared: &PreparedKeyFile,
+) -> Result<PathBuf, KeyError> {
+    let staged_bytes = fs::read(&prepared.staged)?;
+    let digest = hex::encode(blake3::hash(&staged_bytes).as_bytes());
+    if digest != prepared.digest || prepared.name != format!("{}.age", &digest[..16]) {
+        return Err(KeyError::Corrupt(
+            "prepared key file changed before publication",
+        ));
+    }
+    let dest = keys_dir.join(&prepared.name);
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            let existing = fs::read(&dest)?;
+            if hex::encode(blake3::hash(&existing).as_bytes()) != prepared.digest {
+                return Err(KeyError::Corrupt(
+                    "a different key file already has the prepared name",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::hard_link(&prepared.staged, &dest) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let existing = fs::read(&dest)?;
+                    if hex::encode(blake3::hash(&existing).as_bytes()) != prepared.digest {
+                        return Err(KeyError::Corrupt(
+                            "a different key file already has the prepared name",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let _ = fs::remove_file(&prepared.staged);
     File::open(keys_dir)?.sync_all()?;
-    Ok(path)
+    Ok(dest)
 }
 
 /// Try every key file in `keys_dir` with every identity. The first file that

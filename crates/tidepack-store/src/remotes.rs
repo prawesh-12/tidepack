@@ -40,6 +40,10 @@ pub struct ObservedRef {
     pub version: u64,
     pub fence: u64,
     pub snapshot: String,
+    /// When this observation was recorded (0 on rows written before
+    /// timestamps were kept).
+    #[serde(default)]
+    pub observed_at_ms: u64,
 }
 
 fn check_same_version(
@@ -239,30 +243,62 @@ impl Store {
 
     pub fn record_observations(&self, remote: &str, refs: &[crate::RefState]) -> Result<()> {
         self.write_db(|tx| {
-            let prefix = format!("observed_ref:{}:{}:", remote.len(),remote);
-            let names: std::collections::HashSet<_> = refs.iter().map(|state|state.name.as_str()).collect();
-            let mut prior_names=tx.prepare("SELECT substr(key,length(?1)+1) FROM meta WHERE substr(key,1,length(?1))=?1")?;
-            for row in prior_names.query_map([prefix],|r| r.get::<_,String>(0))? {
+            let prefix = format!("observed_ref:{}:{}:", remote.len(), remote);
+            let names: std::collections::HashSet<_> =
+                refs.iter().map(|state| state.name.as_str()).collect();
+            let mut prior_names = tx.prepare(
+                "SELECT substr(key,length(?1)+1) FROM meta WHERE substr(key,1,length(?1))=?1",
+            )?;
+            for row in prior_names.query_map([prefix], |r| r.get::<_, String>(0))? {
                 if !names.contains(row?.as_str()) {
-                    return Err(StoreError::corrupt(None,None,"ref listing omitted a previously observed ref"));
+                    return Err(StoreError::corrupt(
+                        None,
+                        None,
+                        "ref listing omitted a previously observed ref",
+                    ));
                 }
             }
             for state in refs {
-                let key = observation_key(remote, &state.name);
-                let prior: Option<Vec<u8>> = tx.query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0)).optional()?;
-                let observed = ObservedRef { version: state.version, fence: state.fence, snapshot: state.snapshot.to_string() };
-                if let Some(bytes) = prior {
-                    let prior = decode_observed(&bytes)?;
-                    if observed == prior { continue; }
-                    if observed.version <= prior.version || observed.fence < prior.fence {
-                        return Err(StoreError::corrupt(None,None,"remote ref disagrees with an authenticated observation"));
-                    }
-                }
-                let bytes = serde_json::to_vec(&observed).map_err(std::io::Error::other)?;
-                tx.execute("INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key,bytes])?;
+                record_observation_tx(tx, remote, state)?;
             }
             Ok(())
         })
+    }
+
+    /// Record one authenticated ref observation monotonically, without
+    /// the full-listing completeness check. Returns whether the stored
+    /// observation changed. Never touches `remote_refs`, so an
+    /// inspection cannot advance the secret-scan baseline.
+    pub fn record_observation(&self, remote: &str, state: &crate::RefState) -> Result<bool> {
+        self.write_db(|tx| record_observation_tx(tx, remote, state))
+    }
+
+    /// Record one observation through a narrowly scoped writer for
+    /// inspection on a read-only-opened store: opens the existing
+    /// compatible schema without migrating, rechecks the repository
+    /// identity, and rechecks prior evidence inside the write
+    /// transaction. An incompatible schema or a persistence failure
+    /// is reported, never silently skipped.
+    pub fn record_observation_checked(
+        &self,
+        remote: &str,
+        state: &crate::RefState,
+    ) -> Result<bool> {
+        let _lock = StoreLock::acquire(&self.dirs().lock_file(), LOCK_TIMEOUT)?;
+        let mut db = MetaDb::open_existing(&self.dirs().meta_db())?;
+        if db.meta().repo_id != self.repo_id() {
+            return Err(crate::StoreError::corrupt(
+                None,
+                None,
+                "meta.db belongs to another repository",
+            ));
+        }
+        let tx = db
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = record_observation_tx(&tx, remote, state)?;
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn seen_ref_aliases(
@@ -532,6 +568,45 @@ fn index_pack(tx: &Transaction<'_>, pack: &PackId, reader: &PackReader) -> Resul
     Ok(())
 }
 
+fn record_observation_tx(
+    tx: &Transaction<'_>,
+    remote: &str,
+    state: &crate::RefState,
+) -> Result<bool> {
+    let key = observation_key(remote, &state.name);
+    let prior: Option<Vec<u8>> = tx
+        .query_row("SELECT value FROM meta WHERE key=?1", [&key], |r| r.get(0))
+        .optional()?;
+    let observed = ObservedRef {
+        version: state.version,
+        fence: state.fence,
+        snapshot: state.snapshot.to_string(),
+        observed_at_ms: crate::store::now_ms(),
+    };
+    if let Some(bytes) = prior {
+        let prior = decode_observed(&bytes)?;
+        if observed.version == prior.version
+            && observed.fence == prior.fence
+            && observed.snapshot == prior.snapshot
+        {
+            return Ok(false);
+        }
+        if observed.version <= prior.version || observed.fence < prior.fence {
+            return Err(StoreError::corrupt(
+                None,
+                None,
+                "remote ref disagrees with an authenticated observation",
+            ));
+        }
+    }
+    let bytes = serde_json::to_vec(&observed).map_err(std::io::Error::other)?;
+    tx.execute(
+        "INSERT INTO meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, bytes],
+    )?;
+    Ok(true)
+}
+
 fn insert_remote_packs(tx: &Transaction<'_>, remote: &str, packs: &[IndexedPack]) -> Result<()> {
     let mut pack_row = tx.prepare_cached(
         "INSERT OR REPLACE INTO remote_packs(remote, pack_id, size, is_tree) VALUES (?1, ?2, ?3, ?4)",
@@ -559,4 +634,97 @@ fn insert_remote_packs(tx: &Transaction<'_>, remote: &str, packs: &[IndexedPack]
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidepack_chunk::ChunkParams;
+    use tidepack_testkit::TestEnv;
+
+    fn test_store() -> (TestEnv, Store) {
+        let env = TestEnv::new();
+        let identity = age::pq::Identity::generate();
+        let store = Store::init(
+            &env.paths(),
+            crate::store::InitParams {
+                workspace_name: "shop-api".to_owned(),
+                chunk: ChunkParams::default(),
+                recipients: vec![Box::new(identity.to_public())],
+            },
+        )
+        .unwrap();
+        (env, store)
+    }
+
+    fn state(name: &str, version: u64, fence: u64, seed: u8) -> crate::RefState {
+        crate::RefState {
+            name: RefName::parse(name).unwrap(),
+            snapshot: ObjectId::from_bytes([seed; 32]),
+            version,
+            fence,
+            owner: None,
+            owner_name: None,
+            lease_ms: 0,
+        }
+    }
+
+    #[test]
+    fn record_observation_is_monotonic_per_ref() {
+        let (_env, store) = test_store();
+        let main = state("main", 2, 1, 7);
+        // A later observation arriving first is recorded; replaying it
+        // changes nothing, and an older or same-version-different one
+        // is refused. Refs are independent.
+        assert!(store.record_observation("remote", &main).unwrap());
+        assert!(!store.record_observation("remote", &main).unwrap());
+        assert!(
+            store
+                .record_observation("remote", &state("main", 1, 1, 7))
+                .is_err()
+        );
+        assert!(
+            store
+                .record_observation("remote", &state("main", 2, 1, 9))
+                .is_err()
+        );
+        assert!(
+            store
+                .record_observation("remote", &state("fork/x", 1, 0, 3))
+                .unwrap()
+        );
+
+        // Observations never advance the sync knowledge the secret
+        // scan and held fences read.
+        let observed = store
+            .observed_ref("remote", &RefName::parse("main").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed.version, 2);
+        assert!(
+            observed.observed_at_ms > 0,
+            "observation carries no timestamp"
+        );
+        assert!(
+            store
+                .seen_remote_ref("remote", &RefName::parse("main").unwrap())
+                .unwrap()
+                .is_none()
+        );
+
+        // The full-listing writer still refuses an omitted ref.
+        assert!(
+            store
+                .record_observations("remote", &[state("main", 3, 2, 8)])
+                .is_err()
+        );
+        assert!(
+            store
+                .record_observations(
+                    "remote",
+                    &[state("main", 3, 2, 8), state("fork/x", 2, 1, 4)],
+                )
+                .is_ok()
+        );
+    }
 }

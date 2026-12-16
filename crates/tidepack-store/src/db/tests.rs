@@ -356,3 +356,28 @@ fn init_is_all_or_nothing() {
         .collect();
     assert!(left.is_empty(), "half-made store left behind: {left:?}");
 }
+
+#[test]
+fn readonly_open_refuses_other_schema_versions() {
+    let env = TestEnv::new();
+    let (store, _) = new_store(&env);
+    let path = store.dirs().meta_db();
+    {
+        let conn = raw(&store);
+        conn.execute(
+            "UPDATE meta SET value = 99 WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    }
+    let refused = MetaDb::open_readonly(&path).unwrap_err();
+    assert!(
+        refused.to_string().contains("schema version 99"),
+        "{refused}"
+    );
+    let refused = MetaDb::open_existing(&path).unwrap_err();
+    assert!(
+        refused.to_string().contains("schema version 99"),
+        "{refused}"
+    );
+}

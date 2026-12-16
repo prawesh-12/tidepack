@@ -114,6 +114,11 @@ pub async fn change_owner(
         }
         CasOutcome::Conflict { current: now } => {
             let now_state = check_remote_ref(store, target.remote_name, name, now.as_ref())?;
+            if let Some(expect) = expect {
+                // A reviewed expectation that no longer matches the
+                // authenticated row is movement, not a generic refusal.
+                crate::push::check_remote_expect(expect, now_state.as_ref())?;
+            }
             let live_owner = now.as_ref().and_then(|row| row.owner.as_deref());
             return Err(match (change, now_state) {
                 (OwnerChange::Claim { .. }, Some(state))
@@ -133,6 +138,9 @@ pub async fn change_owner(
         }
         CasOutcome::Fenced { current: now } => {
             let state = check_remote_ref(store, target.remote_name, name, Some(&now))?;
+            if let Some(expect) = expect {
+                crate::push::check_remote_expect(expect, state.as_ref())?;
+            }
             return Err(SyncError::Fenced {
                 name: name.to_string(),
                 owner_name: printable(state.and_then(|state| state.owner.and(state.owner_name))),
@@ -145,21 +153,31 @@ pub async fn change_owner(
         OwnerChange::Claim { .. } => new_state.fence,
         OwnerChange::Release | OwnerChange::Renew { .. } => held,
     };
-    store.hold_fence(
-        target.remote_name,
-        name,
-        SeenRef {
-            snapshot: new_state.snapshot,
-            version: new_state.version,
-            fence: held,
-        },
-    )?;
+    // The CAS landed: a local recording failure from here is
+    // `Published`, never a plain failure that invites a blind retry.
+    let published = |source: SyncError| SyncError::Published {
+        version: new_state.version,
+        fence: new_state.fence,
+        source: Box::new(source),
+    };
+    store
+        .hold_fence(
+            target.remote_name,
+            name,
+            SeenRef {
+                snapshot: new_state.snapshot,
+                version: new_state.version,
+                fence: held,
+            },
+        )
+        .map_err(|error| published(error.into()))?;
     take_locally(
         store,
         name,
         &new_state,
         matches!(change, OwnerChange::Claim { .. }),
-    )?;
+    )
+    .map_err(published)?;
     Ok(OwnerReport {
         state: new_state,
         previous_owner_name,

@@ -155,7 +155,7 @@ pub fn hidden(store: &Store, name: &RefName) -> HiddenRef {
     HiddenRef(hidden_ref_name(&store.crypto().keys, name))
 }
 
-pub(crate) fn canonical_remote(remote: &str) -> String {
+pub fn canonical_remote(remote: &str) -> String {
     crate::RemoteUrl::parse(remote).map_or_else(|_| remote.to_owned(), |url| url.to_string())
 }
 
@@ -291,6 +291,40 @@ pub fn check_remote_ref(
         }
     }
     Ok(Some(state))
+}
+
+/// Check a demanded-absent repository against everything this machine
+/// has authenticated for the endpoint: the target ref itself, and any
+/// other ref observed under the canonical URL or an alias spelling.
+/// A repository that vanished after any authenticated observation is
+/// a rollback, never a genuinely new repository.
+pub fn check_remote_absent(store: &Store, remote_name: &str, name: &RefName) -> Result<()> {
+    check_remote_ref(store, remote_name, name, None)?;
+    let canonical = canonical_remote(remote_name);
+    for known in
+        store.known_remote_names(&canonical, |alias| canonical_remote(alias) == canonical)?
+    {
+        if known == *name {
+            continue;
+        }
+        let seen_version = seen_remote_ref(store, remote_name, &known)?
+            .map(|seen| seen.version)
+            .max(
+                store
+                    .observed_ref(&canonical, &known)?
+                    .map(|observed| observed.version),
+            );
+        if let Some(prior) = seen_version
+            && prior > 0
+        {
+            return Err(SyncError::RemoteRolledBack {
+                name: known.to_string(),
+                seen: prior,
+                found: 0,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Remember the remote's ref state, so a later rollback is caught.

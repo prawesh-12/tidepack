@@ -258,7 +258,7 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
         remote_command.push_str(&shell_quote(root));
     }
 
-    let mut ssh_args = ssh_base_args(user, host, *port);
+    let mut ssh_args = ssh_base_args(user, host, *port, false);
     ssh_args.push("--".into());
     ssh_args.push(remote_command.into());
     Ok(wrap_ssh_command(options.ssh_command.as_deref(), ssh_args))
@@ -271,6 +271,27 @@ pub fn key_show_argv(
     url: &RemoteUrl,
     remote_bin: Option<&str>,
     ssh_command: Option<&str>,
+) -> Result<Vec<OsString>> {
+    key_show_argv_inner(url, remote_bin, ssh_command, false)
+}
+
+/// Like [`key_show_argv`], but the receiver is asked only for its
+/// *existing* identity (`key show --existing-only`): revalidation
+/// during prepare/apply must write nothing on the receiver, unlike
+/// explicit enrollment pairing, which may initialize an identity.
+pub fn key_show_argv_existing(
+    url: &RemoteUrl,
+    remote_bin: Option<&str>,
+    ssh_command: Option<&str>,
+) -> Result<Vec<OsString>> {
+    key_show_argv_inner(url, remote_bin, ssh_command, true)
+}
+
+fn key_show_argv_inner(
+    url: &RemoteUrl,
+    remote_bin: Option<&str>,
+    ssh_command: Option<&str>,
+    existing_only: bool,
 ) -> Result<Vec<OsString>> {
     let RemoteUrl::Ssh {
         user,
@@ -288,20 +309,36 @@ pub fn key_show_argv(
     }
     let remote_bin = remote_bin.unwrap_or("tidepack");
     check_remote_bin(remote_bin)?;
-    let mut ssh_args = ssh_base_args(user, host, *port);
+    // Enrollment grants historical decryption access, so the lookup
+    // connection must verify the host key strictly — unlike storage,
+    // whose SSH configuration stays compatible with existing setups.
+    let mut ssh_args = ssh_base_args(user, host, *port, true);
     ssh_args.push("--".into());
-    ssh_args.push(format!("{remote_bin} key show --json").into());
+    if existing_only {
+        ssh_args.push(format!("{remote_bin} key show --existing-only --json").into());
+    } else {
+        ssh_args.push(format!("{remote_bin} key show --json").into());
+    }
     Ok(wrap_ssh_command(ssh_command, ssh_args))
 }
 
 /// Shared SSH options and target, before the `--` and remote command.
-fn ssh_base_args(user: &Option<String>, host: &str, port: Option<u16>) -> Vec<OsString> {
+fn ssh_base_args(
+    user: &Option<String>,
+    host: &str,
+    port: Option<u16>,
+    strict_host_key_checking: bool,
+) -> Vec<OsString> {
     let mut ssh_args: Vec<OsString> = vec![
         "-o".into(),
         "BatchMode=yes".into(),
         "-o".into(),
         "ServerAliveInterval=15".into(),
     ];
+    if strict_host_key_checking {
+        ssh_args.push("-o".into());
+        ssh_args.push("StrictHostKeyChecking=yes".into());
+    }
     if let Some(port) = port {
         ssh_args.push("-p".into());
         ssh_args.push(port.to_string().into());

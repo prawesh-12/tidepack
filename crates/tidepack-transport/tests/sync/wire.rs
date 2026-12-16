@@ -17,7 +17,9 @@ use tidepack_transport::proto::{
     ErrorCode, OkReply, Reply, Request, bitmap_flags, decode_blobs, decode_footers, encode_blobs,
     encode_ids,
 };
-use tidepack_transport::url::{ConnectOptions, RemoteUrl, key_show_argv, shell_quote, ssh_argv};
+use tidepack_transport::url::{
+    ConnectOptions, RemoteUrl, key_show_argv, key_show_argv_existing, shell_quote, ssh_argv,
+};
 use tidepack_transport::{PushOptions, Remote, ServeOptions, SyncError, push, serve};
 
 use crate::support::{World, main_ref, snap, target, write};
@@ -570,6 +572,8 @@ fn key_show_argv_table() {
                 "BatchMode=yes",
                 "-o",
                 "ServerAliveInterval=15",
+                "-o",
+                "StrictHostKeyChecking=yes",
                 "devbox",
                 "--",
                 "tidepack key show --json",
@@ -588,6 +592,8 @@ fn key_show_argv_table() {
                 "BatchMode=yes",
                 "-o",
                 "ServerAliveInterval=15",
+                "-o",
+                "StrictHostKeyChecking=yes",
                 "-p",
                 "2222",
                 "me@devbox",
@@ -605,6 +611,18 @@ fn key_show_argv_table() {
             .collect();
         assert_eq!(argv, expected, "{url}");
     }
+    // The existing-only variant (revalidation) asks for a read-only
+    // lookup: same argv, `--existing-only` in the remote command.
+    let existing: Vec<String> =
+        key_show_argv_existing(&RemoteUrl::parse("ssh://devbox").unwrap(), None, None)
+            .unwrap()
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap())
+            .collect();
+    assert_eq!(
+        existing.last().map(String::as_str),
+        Some("tidepack key show --existing-only --json")
+    );
     for (url, remote_bin) in [
         ("ssh://devbox/srv/store", None),
         ("file:///srv/store", None),

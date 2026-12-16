@@ -85,6 +85,18 @@ pub enum SyncError {
     /// The remote ref is not the one a reviewed operation expected.
     #[error("the remote ref moved since it was reviewed: expected {expected}, found {found}")]
     RemoteMoved { expected: String, found: String },
+    /// The remote accepted a ref change at this tuple, but recording
+    /// it locally (seen-ref, mirror, or journal bookkeeping) failed.
+    /// The change is real; only this machine's evidence is behind.
+    #[error(
+        "the remote accepted the ref change (version {version}, fence {fence}) but recording it locally failed: {source}"
+    )]
+    Published {
+        version: u64,
+        fence: u64,
+        #[source]
+        source: Box<SyncError>,
+    },
     /// The upload lease was lost (renewal failing for over half its TTL)
     /// before the push committed, so gc may no longer be held off.
     /// Nothing was committed; running the push again is safe.

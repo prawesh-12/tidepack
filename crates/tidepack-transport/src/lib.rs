@@ -27,15 +27,20 @@ use tidepack_core::RefName;
 pub use client::{Peer, StreamRemote};
 pub use error::{Result, SyncError};
 pub use gc::{RemoteGcReport, delete_remote_repo, gc_remote};
-pub use index::{RefreshReport, check_remote_ref, read_remote_ref, refresh_index};
+pub use index::{
+    RefreshReport, canonical_remote, check_remote_absent, check_remote_ref, read_remote_ref,
+    refresh_index,
+};
 pub use local::LocalRemote;
 pub use owner::{ListedRef, OwnerReport, change_owner, list_remote_refs};
 pub use pull::{PullOutcome, PullReport, pull};
-pub use push::{PushOptions, PushReport, RemoteExpect, push};
+pub use push::{
+    PushFailure, PushOptions, PushReport, RemoteExpect, check_remote_expect, push, push_classified,
+};
 pub use remote::{PROTOCOL, PackPage, Remote, RemoteInfo};
 pub use s3::S3Remote;
 pub use serve::{ServeError, ServeOptions, serve};
-pub use url::{ConnectOptions, RemoteUrl, connect, key_show_argv};
+pub use url::{ConnectOptions, RemoteUrl, connect, key_show_argv, key_show_argv_existing};
 pub use walk::is_ancestor;
 
 /// Which ref to sync with which remote, and who is asking.

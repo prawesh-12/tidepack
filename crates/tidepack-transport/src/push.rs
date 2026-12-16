@@ -10,7 +10,7 @@ use tidepack_store::refs::DEFAULT_LEASE_MS;
 use tidepack_store::storage::MAX_IDS;
 use tidepack_store::{
     CasOutcome, CasRequest, CommitOutcome, CommitRequest, KeyFile, Lease, MetaChange, OwnerChange,
-    PACK_TARGET, PackId, RefState, RefUpdate, Store, seal_ref_record,
+    PACK_TARGET, PackId, RefState, RefUpdate, RemoteRef, Store, seal_ref_record,
 };
 use tokio::task::JoinSet;
 
@@ -53,6 +53,10 @@ pub struct PushOptions {
     /// before any KEY file is published, again at the leased read, and
     /// carried into the final CAS as its expected version.
     pub expected_remote: Option<RemoteExpect>,
+    /// The exact KEY wraps this push may publish, frozen by the caller
+    /// under the store lock. `None` reads the store's current keys at
+    /// connect time (unreviewed pushes only).
+    pub key_files: Option<Vec<KeyFile>>,
 }
 
 /// The reviewed state of a remote ref a guided operation binds to.
@@ -76,10 +80,15 @@ fn describe_expect(expect: &RemoteExpect) -> String {
             version,
             fence,
             snapshot,
+            owner,
             ..
         } => format!(
-            "version {version}, fence {fence}, snapshot {}",
-            snapshot.short()
+            "version {version}, fence {fence}, snapshot {}, {}",
+            snapshot.short(),
+            match owner {
+                None => "unowned",
+                Some(_) => "owned",
+            }
         ),
     }
 }
@@ -88,16 +97,47 @@ fn describe_found(found: Option<&RefState>) -> String {
     match found {
         None => "absent".to_string(),
         Some(state) => format!(
-            "version {}, fence {}, snapshot {}",
+            "version {}, fence {}, snapshot {}, {}",
             state.version,
             state.fence,
-            state.snapshot.short()
+            state.snapshot.short(),
+            match &state.owner {
+                None => "unowned".to_string(),
+                Some(_) => match printable(state.owner_name.clone()) {
+                    Some(name) => format!("owned by {name}"),
+                    None => "owned by another machine".to_string(),
+                },
+            }
         ),
     }
 }
 
+/// Authenticate a CAS conflict reply against a reviewed expectation
+/// (D2): re-open the returned row (or re-read the ref), and only then
+/// decide. A mismatch is `RemoteMoved`; an unchanged tuple keeps the
+/// backend's refusal; unverifiable evidence propagates as itself,
+/// never as success or as movement.
+async fn expect_conflict(
+    store: &Store,
+    remote: &dyn Remote,
+    target: &SyncTarget<'_>,
+    expect: &RemoteExpect,
+    current: Option<RemoteRef>,
+) -> Result<SyncError> {
+    let found = match current {
+        Some(row) => check_remote_ref(store, target.remote_name, target.ref_name, Some(&row))?,
+        None => read_remote_ref(store, remote, target.remote_name, target.ref_name).await?,
+    };
+    Ok(match check_remote_expect(expect, found.as_ref()) {
+        Ok(()) => SyncError::Conflict {
+            name: target.ref_name.to_string(),
+        },
+        Err(error) => error,
+    })
+}
+
 /// Compare a freshly read remote ref with a reviewed expectation.
-pub(crate) fn check_remote_expect(expect: &RemoteExpect, found: Option<&RefState>) -> Result<()> {
+pub fn check_remote_expect(expect: &RemoteExpect, found: Option<&RefState>) -> Result<()> {
     let matches = match (expect, found) {
         (RemoteExpect::Absent, None) => true,
         (
@@ -136,6 +176,7 @@ impl Default for PushOptions {
             lease_ttl: LEASE_TTL,
             lease_renew_after: LEASE_RENEW_AFTER,
             expected_remote: None,
+            key_files: None,
         }
     }
 }
@@ -167,6 +208,19 @@ pub struct PushReport {
 
 /// Start a session; with `create`, make the repository on an empty remote.
 pub async fn connect(store: &Store, remote: &dyn Remote, create: bool) -> Result<()> {
+    connect_with_keys(store, remote, create, None).await
+}
+
+/// Like [`connect`], publishing exactly `inventory` when given instead
+/// of re-reading the store's keys: a reviewed push travels with the
+/// wraps its review froze, so a key enrolled after consent never
+/// reaches the remote under that consent.
+pub(crate) async fn connect_with_keys(
+    store: &Store,
+    remote: &dyn Remote,
+    create: bool,
+    inventory: Option<&[KeyFile]>,
+) -> Result<()> {
     let info = remote.hello(store.repo_id()).await?;
     if info.protocol != PROTOCOL {
         return Err(SyncError::ProtocolMismatch {
@@ -175,6 +229,12 @@ pub async fn connect(store: &Store, remote: &dyn Remote, create: bool) -> Result
             version: info.tool_version,
         });
     }
+    let inventory = || -> Result<Vec<KeyFile>> {
+        match inventory {
+            Some(files) => Ok(files.to_vec()),
+            None => KeyFile::read_all(store.dirs()).map_err(Into::into),
+        }
+    };
     if info.exists {
         if create {
             // A key added since the repository was created reaches the
@@ -185,7 +245,8 @@ pub async fn connect(store: &Store, remote: &dyn Remote, create: bool) -> Result
                 .into_iter()
                 .map(|key| key.name)
                 .collect();
-            for key_file in KeyFile::read_all(store.dirs())? {
+            for key_file in inventory()? {
+                key_file.check()?;
                 if !known.contains(&key_file.name) {
                     remote.put_key_file(key_file).await?;
                 }
@@ -197,10 +258,47 @@ pub async fn connect(store: &Store, remote: &dyn Remote, create: bool) -> Result
         return Err(SyncError::NoRemoteRepo);
     }
     let sealed_config = store.db().meta().sealed_config.clone();
-    let key_files = KeyFile::read_all(store.dirs())?;
+    let key_files = inventory()?;
+    for key_file in &key_files {
+        key_file.check()?;
+    }
     remote
         .init_repo(store.repo_id(), sealed_config, key_files)
         .await
+}
+
+/// A push failure classified by how far publication got: whether
+/// the final CAS may already have been sent (its reply lost), and
+/// when the CAS landed but local recording failed, the achieved
+/// `(version, fence)` tuple. Failures before the CAS are definite:
+/// nothing was published, however much was uploaded.
+#[derive(Debug)]
+pub struct PushFailure {
+    pub error: SyncError,
+    pub cas_may_have_sent: bool,
+    pub achieved: Option<(u64, u64)>,
+}
+
+impl PushFailure {
+    /// Fold into the plain error type: an achieved tuple becomes
+    /// [`SyncError::Published`], anything else is the error itself.
+    pub fn into_error(self) -> SyncError {
+        match self.achieved {
+            Some((version, fence)) => SyncError::Published {
+                version,
+                fence,
+                source: Box::new(self.error),
+            },
+            None => self.error,
+        }
+    }
+}
+
+/// Publication progress shared between the push body and its lease.
+#[derive(Debug, Default)]
+struct PushProgress {
+    cas_sent: std::sync::atomic::AtomicBool,
+    achieved: Mutex<Option<(u64, u64)>>,
 }
 
 /// Push `target.ref_name` to the remote.
@@ -209,6 +307,45 @@ pub async fn push(
     remote: Arc<dyn Remote>,
     target: &SyncTarget<'_>,
     options: PushOptions,
+) -> Result<PushReport> {
+    push_classified(store, remote, target, options)
+        .await
+        .map_err(PushFailure::into_error)
+}
+
+/// Like [`push`], but the failure says whether the CAS may have
+/// been sent and carries the achieved tuple when recording failed
+/// after the CAS landed.
+#[expect(
+    clippy::result_large_err,
+    reason = "SyncError is this crate's universal error type; boxing the failure would only move the size"
+)]
+pub async fn push_classified(
+    store: &Store,
+    remote: Arc<dyn Remote>,
+    target: &SyncTarget<'_>,
+    options: PushOptions,
+) -> Result<PushReport, PushFailure> {
+    let progress = Arc::new(PushProgress::default());
+    match push_inner(store, remote, target, options, progress.clone()).await {
+        Ok(report) => Ok(report),
+        Err(error) => Err(PushFailure {
+            cas_may_have_sent: progress.cas_sent.load(std::sync::atomic::Ordering::SeqCst),
+            achieved: *progress
+                .achieved
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            error,
+        }),
+    }
+}
+
+async fn push_inner(
+    store: &Store,
+    remote: Arc<dyn Remote>,
+    target: &SyncTarget<'_>,
+    options: PushOptions,
+    progress: Arc<PushProgress>,
 ) -> Result<PushReport> {
     let local = store
         .db()
@@ -223,22 +360,31 @@ pub async fn push(
             name: target.ref_name.to_string(),
         });
     }
-    if let Some(expect) = &options.expected_remote {
-        // Check the reviewed state before publishing anything: the
-        // create=false hello and the checked read come first, and
-        // only a matching expectation reaches the KEY-uploading
-        // connect below.
-        let found = match connect(store, remote.as_ref(), false).await {
-            Ok(()) => {
-                read_remote_ref(store, remote.as_ref(), target.remote_name, target.ref_name).await?
+    // One checked observation of the authority before anything is
+    // published: a reviewed expectation is compared against the
+    // authenticated ref, and a demanded-absent repository against
+    // everything this machine has authenticated for the endpoint.
+    // A vanished repository with prior observations is a rollback,
+    // never a fresh start, so no key, pack or lease is written first.
+    match connect(store, remote.as_ref(), false).await {
+        Ok(()) => {
+            if let Some(expect) = &options.expected_remote {
+                let found =
+                    read_remote_ref(store, remote.as_ref(), target.remote_name, target.ref_name)
+                        .await?;
+                check_remote_expect(expect, found.as_ref())?;
             }
-            Err(SyncError::NoRemoteRepo) => None,
-            Err(error) => return Err(error),
-        };
-        check_remote_expect(expect, found.as_ref())?;
+        }
+        Err(SyncError::NoRemoteRepo) => {
+            crate::index::check_remote_absent(store, target.remote_name, target.ref_name)?;
+            if let Some(expect) = &options.expected_remote {
+                check_remote_expect(expect, None)?;
+            }
+        }
+        Err(error) => return Err(error),
     }
-    connect(store, remote.as_ref(), true).await?;
-    let mut lease = Leased::acquire(&remote, options.clone()).await?;
+    connect_with_keys(store, remote.as_ref(), true, options.key_files.as_deref()).await?;
+    let mut lease = Leased::acquire(&remote, options.clone(), progress).await?;
     let result = push_or_side(store, &remote, target, options, &local, &mut lease).await;
     lease.finish(remote.as_ref()).await;
     result
@@ -261,6 +407,7 @@ async fn push_or_side(
         options.clone(),
         local.snapshot,
         lease,
+        true,
     )
     .await?
     {
@@ -305,6 +452,7 @@ async fn push_or_side(
             },
             local.snapshot,
             lease,
+            false,
         )
         .await?
     {
@@ -320,6 +468,10 @@ async fn push_or_side(
 
 /// The remote already has the head, but a releasing push still owes the
 /// release: move the ref with owner change `Release` and nothing else.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the release-only CAS needs the full leased-push context"
+)]
 async fn release_only(
     store: &Store,
     remote: &Arc<dyn Remote>,
@@ -328,6 +480,7 @@ async fn release_only(
     held: u64,
     mut report: PushReport,
     lease: &Leased,
+    expected: Option<&RemoteExpect>,
 ) -> Result<Pushed> {
     let name = target.ref_name;
     let mut new_state = state.clone();
@@ -355,6 +508,7 @@ async fn release_only(
         CasOutcome::Ok { version, fence }
             if version == new_state.version && fence == new_state.fence =>
         {
+            lease.achieved(version, fence);
             mirror_released(store, name, &new_state)?;
             record_seen(store, target.remote_name, name, &new_state)?;
             report.up_to_date = true;
@@ -366,9 +520,21 @@ async fn release_only(
         CasOutcome::Ok { .. } => Err(SyncError::corrupt(
             "the remote stored other numbers than the sealed record holds",
         )),
-        CasOutcome::Conflict { .. } => Err(SyncError::Conflict {
-            name: name.to_string(),
-        }),
+        CasOutcome::Conflict { current } => {
+            if let Some(expect) = expected {
+                return Err(expect_conflict(
+                    store,
+                    remote.as_ref(),
+                    target,
+                    expect,
+                    current.clone(),
+                )
+                .await?);
+            }
+            Err(SyncError::Conflict {
+                name: name.to_string(),
+            })
+        }
         CasOutcome::Fenced { current } => {
             let opened = check_remote_ref(store, target.remote_name, name, Some(&current))?
                 .ok_or_else(|| SyncError::corrupt("fenced reply without a ref"))?;
@@ -519,6 +685,7 @@ async fn push_leased(
     options: PushOptions,
     head: ObjectId,
     lease: &mut Leased,
+    track_achieved: bool,
 ) -> Result<Pushed> {
     let name = target.ref_name;
     let held = crate::index::seen_remote_ref(store, target.remote_name, name)?
@@ -561,7 +728,17 @@ async fn push_leased(
                 if state.fence > held {
                     return Ok(Pushed::Fenced(state.clone()));
                 }
-                return release_only(store, remote, target, state, held, report, lease).await;
+                return release_only(
+                    store,
+                    remote,
+                    target,
+                    state,
+                    held,
+                    report,
+                    lease,
+                    options.expected_remote.as_ref(),
+                )
+                .await;
             }
             record_seen(store, target.remote_name, name, state)?;
             report.up_to_date = true;
@@ -801,6 +978,9 @@ async fn push_leased(
         CasOutcome::Ok { version, fence }
             if version == new_state.version && fence == new_state.fence =>
         {
+            if track_achieved {
+                lease.achieved(version, fence);
+            }
             record_seen(store, target.remote_name, name, &new_state)?;
             report.version = version;
             report.fence = fence;
@@ -815,9 +995,21 @@ async fn push_leased(
         )),
         // Nothing is lost: the packs stay, and gc handles them if no ref
         // ever reaches them.
-        CasOutcome::Conflict { .. } => Err(SyncError::Conflict {
-            name: name.to_string(),
-        }),
+        CasOutcome::Conflict { current } => {
+            if let Some(expect) = &options.expected_remote {
+                return Err(expect_conflict(
+                    store,
+                    remote.as_ref(),
+                    target,
+                    expect,
+                    current.clone(),
+                )
+                .await?);
+            }
+            Err(SyncError::Conflict {
+                name: name.to_string(),
+            })
+        }
         // Handed off while this push ran.
         CasOutcome::Fenced { current } => {
             let state = check_remote_ref(store, target.remote_name, name, Some(&current))?
@@ -878,10 +1070,15 @@ struct Leased {
     task: Option<tokio::task::JoinHandle<()>>,
     ttl: Duration,
     renew_after: Duration,
+    progress: Arc<PushProgress>,
 }
 
 impl Leased {
-    async fn acquire(remote: &Arc<dyn Remote>, options: PushOptions) -> Result<Self> {
+    async fn acquire(
+        remote: &Arc<dyn Remote>,
+        options: PushOptions,
+        progress: Arc<PushProgress>,
+    ) -> Result<Self> {
         let ttl = options.lease_ttl;
         let started = Instant::now();
         let lease = remote.acquire_upload_lease(ttl).await?;
@@ -919,7 +1116,18 @@ impl Leased {
             task: Some(task),
             ttl,
             renew_after: options.lease_renew_after,
+            progress,
         })
+    }
+
+    /// Record that the remote accepted a ref change at this tuple,
+    /// before any local bookkeeping runs.
+    fn achieved(&self, version: u64, fence: u64) {
+        *self
+            .progress
+            .achieved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((version, fence));
     }
 
     /// Err(LeaseLost) when the lease can no longer be trusted to hold
@@ -949,6 +1157,11 @@ impl Leased {
 
     async fn publish(&self, remote: &dyn Remote, request: CasRequest) -> Result<CasOutcome> {
         self.check()?;
+        // From here the reply may be lost after the request lands:
+        // classification stops calling this pre-CAS.
+        self.progress
+            .cas_sent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         remote.cas_ref(request).await
     }
 
