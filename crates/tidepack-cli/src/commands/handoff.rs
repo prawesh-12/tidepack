@@ -38,7 +38,7 @@ use super::sync;
 use crate::cli::{HandoffArgs, ResumeArgs};
 use crate::config;
 use crate::context::Context;
-use crate::exit::{Hinted, portable_refusal};
+use crate::exit::{Because, Hinted, portable_refusal};
 use crate::output;
 use crate::state::{
     self, Achieved, CheckoutPath, Direction, ExpectRecord, OperationFile, SessionRecord, Stage,
@@ -193,7 +193,13 @@ fn selection_error(error: SelectError, hint: String) -> anyhow::Error {
             mask_id(id)
         ),
     };
-    Hinted::error(message, hint)
+    let missing = matches!(error, SelectError::NotInSnapshot { .. });
+    let refused = Hinted::error(message, hint);
+    if missing {
+        refused.because("session_not_found")
+    } else {
+        refused
+    }
 }
 
 fn pair_list(plan: &LaunchPlan) -> String {
@@ -218,6 +224,7 @@ fn ambiguous_launch_error(plan: &LaunchPlan) -> anyhow::Error {
         ),
         hint,
     )
+    .because("session_ambiguous")
 }
 
 fn ambiguous_warning(plan: &LaunchPlan) -> String {
@@ -441,7 +448,8 @@ fn prepare_handoff(context: &Context, args: &HandoffArgs) -> Result<()> {
                         session.ref_name.as_str()
                     ),
                     "take or pull the ref first, then prepare again",
-                ));
+                )
+                .because("owned_elsewhere"));
             }
             id
         }
@@ -990,7 +998,8 @@ fn validate_local_send(
                     "check with `tidepack operation show {} --refresh` before doing anything else",
                     record.id
                 ),
-            ));
+            )
+            .because("outcome_unknown"));
         }
         stage => {
             return Err(Hinted::error(
@@ -1025,7 +1034,8 @@ fn validate_local_send(
         return Err(Hinted::error(
             "this prepared handoff has expired; nothing was sent",
             "run `tidepack handoff --prepare` again",
-        ));
+        )
+        .because("plan_expired"));
     }
     let snapshot_id: ObjectId = record.snapshot.parse().map_err(|_| {
         Hinted::error(
@@ -1052,6 +1062,7 @@ fn validate_local_send(
             "the workspace changed since prepare; nothing was sent",
             "run `tidepack handoff --prepare` again",
         )
+        .because("inputs_changed")
     };
     let snapshot_rec = store.get_snapshot(&snapshot_id)?;
     let workspace_changes = diff_with_folder(
@@ -1127,7 +1138,8 @@ fn validate_local_send(
                 return Err(Hinted::conflict(
                     "the remote endpoint changed since prepare; nothing was sent",
                     "run `tidepack handoff --prepare` again",
-                ));
+                )
+                .because("inputs_changed"));
             }
             section.remote_bin.clone()
         }
@@ -1136,7 +1148,8 @@ fn validate_local_send(
             return Err(Hinted::conflict(
                 "the remote is no longer configured; nothing was sent",
                 "run `tidepack handoff --prepare` again",
-            ));
+            )
+            .because("inputs_changed"));
         }
     };
     let current_policy = policy_digest(
@@ -1150,7 +1163,8 @@ fn validate_local_send(
         return Err(Hinted::conflict(
             "the scan policy changed since prepare; nothing was sent",
             "run `tidepack handoff --prepare` again and review who can decrypt the handoff",
-        ));
+        )
+        .because("inputs_changed"));
     }
     let frozen = freeze_key_inventory(store)?;
     if key_inventory_ids(&frozen) != record.key_ids {
@@ -1158,7 +1172,8 @@ fn validate_local_send(
         return Err(Hinted::conflict(
             "the readers changed since prepare; nothing was sent",
             "run `tidepack handoff --prepare` again and review who can decrypt the handoff",
-        ));
+        )
+        .because("inputs_changed"));
     }
     let paired = match pairing_local(
         context,
@@ -1180,7 +1195,8 @@ fn validate_local_send(
         return Err(Hinted::conflict(
             "the pairing changed since prepare; nothing was sent",
             "run `tidepack handoff --prepare` again and review who can decrypt the handoff",
-        ));
+        )
+        .because("inputs_changed"));
     }
     let scanned = sync::scan_before_push(
         store,
@@ -1300,7 +1316,8 @@ fn check_stage_and_window(
                     "check with `tidepack operation show {} --refresh` before doing anything else",
                     record.id
                 ),
-            ));
+            )
+            .because("outcome_unknown"));
         }
         stage => {
             return Err(Hinted::error(
@@ -1323,7 +1340,8 @@ fn check_stage_and_window(
         return Err(Hinted::error(
             "this prepared handoff has expired; nothing was sent",
             "run `tidepack handoff --prepare` again",
-        ));
+        )
+        .because("plan_expired"));
     }
     Ok(())
 }
@@ -1438,7 +1456,8 @@ fn apply_handoff(context: &Context, op_id: &str) -> Result<()> {
             return Err(Hinted::usage(
                 "no terminal available to confirm sending",
                 format!("run this in a terminal: tidepack handoff --apply {op_id}"),
-            ));
+            )
+            .because("needs_terminal"));
         }
         Err(error) => return Err(error),
     }
@@ -1450,67 +1469,68 @@ fn apply_handoff(context: &Context, op_id: &str) -> Result<()> {
     // during the network wait expires here, unsent; a record another
     // terminal already released is reported as released, never as
     // expired or "nothing was sent".
-    let validated = {
-        let validated_local = {
-            let _lock = state::operation_lock(&context.paths, &repo_id)?;
-            let Some(mut record) =
-                state::read_operation(&context.paths, &repo_id, &machine_id, op_id)?
-            else {
-                return Err(Hinted::error(
-                    format!("no operation {op_id} on this machine"),
-                    "check the id from the prepare output",
-                ));
-            };
-            if record.direction != Direction::Send {
-                return Err(Hinted::error(
-                    "that operation is a resume record, not a prepared handoff",
-                    "inspect it with `tidepack operation show`",
-                ));
-            }
-            check_stage_and_window(context, &repo_id, &mut record)?;
-            if !same_immutable_inputs(&record, &reviewed.immutable) {
-                abort_record(&context.paths, &repo_id, &mut record, "inputs_changed");
-                return Err(Hinted::conflict(
-                    "the prepared handoff changed while waiting for confirmation; nothing was sent",
-                    "run `tidepack handoff --prepare` again and review the destination it shows",
-                ));
-            }
-            validate_local_send(context, &opened, store, &repo_id, &machine_id, &mut record)?
-        };
-        validate_remote_send(
-            context,
-            store,
-            &repo_id,
-            &machine_id,
-            &runtime,
-            &validated_local,
-            op_id,
-        )?;
-        // Final commit: no network, no prompt — just the authoritative
-        // recheck and the intent write, under one short lock.
+    let validated =
         {
-            let _lock = state::operation_lock(&context.paths, &repo_id)?;
-            let Some(mut record) =
-                state::read_operation(&context.paths, &repo_id, &machine_id, op_id)?
-            else {
-                return Err(Hinted::error(
-                    format!("no operation {op_id} on this machine"),
-                    "check the id from the prepare output",
-                ));
-            };
-            check_stage_and_window(context, &repo_id, &mut record)?;
-            if !same_immutable_inputs(&record, &reviewed.immutable) {
-                abort_record(&context.paths, &repo_id, &mut record, "inputs_changed");
-                return Err(Hinted::conflict(
+            let validated_local = {
+                let _lock = state::operation_lock(&context.paths, &repo_id)?;
+                let Some(mut record) =
+                    state::read_operation(&context.paths, &repo_id, &machine_id, op_id)?
+                else {
+                    return Err(Hinted::error(
+                        format!("no operation {op_id} on this machine"),
+                        "check the id from the prepare output",
+                    ));
+                };
+                if record.direction != Direction::Send {
+                    return Err(Hinted::error(
+                        "that operation is a resume record, not a prepared handoff",
+                        "inspect it with `tidepack operation show`",
+                    ));
+                }
+                check_stage_and_window(context, &repo_id, &mut record)?;
+                if !same_immutable_inputs(&record, &reviewed.immutable) {
+                    abort_record(&context.paths, &repo_id, &mut record, "inputs_changed");
+                    return Err(Hinted::conflict(
                     "the prepared handoff changed while waiting for confirmation; nothing was sent",
                     "run `tidepack handoff --prepare` again and review the destination it shows",
-                ));
+                ).because("inputs_changed"));
+                }
+                validate_local_send(context, &opened, store, &repo_id, &machine_id, &mut record)?
+            };
+            validate_remote_send(
+                context,
+                store,
+                &repo_id,
+                &machine_id,
+                &runtime,
+                &validated_local,
+                op_id,
+            )?;
+            // Final commit: no network, no prompt — just the authoritative
+            // recheck and the intent write, under one short lock.
+            {
+                let _lock = state::operation_lock(&context.paths, &repo_id)?;
+                let Some(mut record) =
+                    state::read_operation(&context.paths, &repo_id, &machine_id, op_id)?
+                else {
+                    return Err(Hinted::error(
+                        format!("no operation {op_id} on this machine"),
+                        "check the id from the prepare output",
+                    ));
+                };
+                check_stage_and_window(context, &repo_id, &mut record)?;
+                if !same_immutable_inputs(&record, &reviewed.immutable) {
+                    abort_record(&context.paths, &repo_id, &mut record, "inputs_changed");
+                    return Err(Hinted::conflict(
+                    "the prepared handoff changed while waiting for confirmation; nothing was sent",
+                    "run `tidepack handoff --prepare` again and review the destination it shows",
+                ).because("inputs_changed"));
+                }
+                record.stage = Stage::Sending;
+                state::write_operation_durable(&context.paths, &repo_id, &record.id, &record)?;
             }
-            record.stage = Stage::Sending;
-            state::write_operation_durable(&context.paths, &repo_id, &record.id, &record)?;
-        }
-        validated_local
-    };
+            validated_local
+        };
     let frozen_keys = validated.frozen_keys;
     let url = validated.url;
     let remote = validated.remote;
@@ -1623,7 +1643,7 @@ fn apply_handoff(context: &Context, op_id: &str) -> Result<()> {
                     format!(
                         "check with `tidepack operation show {op_id} --refresh` to reconcile the record, and `tidepack pull` to repair this machine's local record"
                     ),
-                ));
+                ).because("recorded_remotely"));
             }
             let cas_may_have_sent = failure.cas_may_have_sent;
             match failure.error {
@@ -1658,7 +1678,7 @@ fn apply_handoff(context: &Context, op_id: &str) -> Result<()> {
                         format!(
                             "check with `tidepack operation show {op_id} --refresh`; do not run the handoff again until it says what happened"
                         ),
-                    ))
+                    ).because("outcome_unknown"))
                 }
                 error => {
                     // Definitively before the CAS: close the plan so a
@@ -2146,7 +2166,7 @@ fn identity_guidance(
         ),
         "copy the identity file from a machine that can open it, use `--unlock-file FILE` with the recovery \
          key, or run `tidepack key add --passphrase` on a machine that can open the store first",
-    )
+    ).because("key_not_enrolled")
 }
 
 pub(crate) fn open_store_hinted(
@@ -2267,7 +2287,8 @@ fn find_local_store(
                 list_choices(&found, &unopenable)
             ),
             "pull it first with `tidepack resume <name> --from <url>`, or check the name",
-        ));
+        )
+        .because("no_store"));
     }
     if found.is_empty() && unopenable.len() == 1 {
         return Err(identity_guidance(
@@ -2279,7 +2300,8 @@ fn find_local_store(
     Err(Hinted::error(
         format!("no store to resume:\n{}", list_choices(&found, &unopenable)),
         "pull one first with `tidepack resume <name> --from <url>`",
-    ))
+    )
+    .because("no_store"))
 }
 
 pub(crate) fn connect_remote(
@@ -2574,7 +2596,8 @@ fn claim_local(
             return Err(Hinted::conflict(
                 format!("ref '{name}' changed since it was selected; nothing was claimed"),
                 "run `tidepack resume` again",
-            ));
+            )
+            .because("ref_moved"));
         }
     }
     let expires = store
@@ -2593,7 +2616,8 @@ fn claim_local(
             ),
             "`tidepack resume --force` takes it anyway, and that machine's later \
              pushes go to a side ref",
-        ));
+        )
+        .because("owned_elsewhere"));
     }
     let ownership = Ownership {
         fence: state.fence + 1,
@@ -2620,7 +2644,8 @@ fn claim_local(
         CommitOutcome::RefConflict { .. } => Err(Hinted::conflict(
             format!("ref '{name}' moved since it was selected; nothing was claimed"),
             "run `tidepack resume` again",
-        )),
+        )
+        .because("ref_moved")),
     }
 }
 

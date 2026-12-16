@@ -21,7 +21,7 @@ use tidepack_scan::{AllowList, Finding, scan_snapshots};
 use crate::cli::{PushArgs, RefsArgs, RemoteCommand, ServeArgs, SyncArgs, TakeArgs};
 use crate::config::{self, CONFIG_FILE, RemoteSection};
 use crate::context::Context;
-use crate::exit::Hinted;
+use crate::exit::{Because, Hinted};
 use crate::output;
 
 pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
@@ -103,6 +103,7 @@ fn no_such_remote(name: &str) -> anyhow::Error {
         format!("there is no remote named '{name}'"),
         "list them with `tidepack remote list`",
     )
+    .because("no_remote")
 }
 
 /// The remote a command names, or the only one there is.
@@ -122,11 +123,13 @@ pub(crate) fn pick_remote(
         (None, _) => Err(Hinted::error(
             "this workspace has no remotes",
             "add one with `tidepack remote add <name> ssh://host`",
-        )),
+        )
+        .because("no_remote")),
         (Some(_), Some(_)) => Err(Hinted::error(
             "this workspace has several remotes; say which",
             "list them with `tidepack remote list`",
-        )),
+        )
+        .because("several_remotes")),
     }
 }
 

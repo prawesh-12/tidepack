@@ -20,7 +20,7 @@ use crate::cli::PairArgs;
 use crate::config::{self, CONFIG_FILE};
 use crate::confirm::{self, NoTerminal};
 use crate::context::Context;
-use crate::exit::Hinted;
+use crate::exit::{Because, Hinted};
 use crate::state::{self, PairingFile};
 
 use super::key::{key_files, key_id, parse_recipient};
@@ -184,7 +184,7 @@ pub fn run(context: &Context, args: PairArgs) -> Result<()> {
                         "rerun in a terminal, or pass --expect-recipient with the key from `tidepack key show` on {}",
                         args.ssh
                     ),
-                ));
+                ).because("needs_terminal"));
             }
             Err(error) => return Err(error),
         }

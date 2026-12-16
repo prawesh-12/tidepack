@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use serde_json::{Value, json};
 use tidepack_engine::EngineError;
 use tidepack_restore::{GitLayout, RestoreError};
 use tidepack_store::{KeyError, StoreError};
@@ -21,6 +22,7 @@ pub struct Hinted {
     message: String,
     hint: String,
     code: u8,
+    reason: Option<&'static str>,
 }
 
 impl Hinted {
@@ -53,6 +55,7 @@ impl Hinted {
             message: message.into(),
             hint: hint.into(),
             code,
+            reason: None,
         })
     }
 }
@@ -74,6 +77,22 @@ pub fn portable_refusal(layout: GitLayout) -> anyhow::Error {
         format!("this checkout's Git metadata is outside it ({detail})"),
         NOT_PORTABLE_HINT,
     )
+    .because("not_portable")
+}
+
+/// Give an error raised with [`Hinted`] its stable `reason` code, one
+/// of those listed in docs/formats/cli-exit-codes.md.
+pub trait Because {
+    fn because(self, reason: &'static str) -> Self;
+}
+
+impl Because for anyhow::Error {
+    fn because(mut self, reason: &'static str) -> Self {
+        if let Some(hinted) = self.downcast_mut::<Hinted>() {
+            hinted.reason = Some(reason);
+        }
+        self
+    }
 }
 
 impl fmt::Display for Hinted {
@@ -218,7 +237,119 @@ pub fn with_appended_hint(error: anyhow::Error, extra: &str) -> anyhow::Error {
         || extra.to_string(),
         |existing| format!("{existing}; {extra}"),
     );
-    Hinted::with_code(code, error.to_string(), hint)
+    let reason = reason(&error);
+    let wrapped = Hinted::with_code(code, error.to_string(), hint);
+    match reason {
+        Some(reason) => wrapped.because(reason),
+        None => wrapped,
+    }
+}
+
+/// The stable code for a sync error's cause, if it has one.
+fn sync_reason(error: &SyncError) -> Option<&'static str> {
+    Some(match error {
+        SyncError::SshFailed { .. } => "ssh_failed",
+        SyncError::RemoteBinMissing { .. } => "remote_tidepack_missing",
+        SyncError::NoisyLogin { .. } => "noisy_login",
+        SyncError::Timeout { .. } | SyncError::Disconnected { .. } => "connection_lost",
+        SyncError::ProtocolMismatch { .. } => "protocol_mismatch",
+        SyncError::NoRemoteRepo | SyncError::RefNotOnRemote { .. } => "remote_empty",
+        SyncError::NoLocalRef { .. } => "no_snapshot",
+        SyncError::Diverged { .. } => "remote_ahead",
+        SyncError::Fenced { .. } => "handed_off",
+        SyncError::OwnedElsewhere { .. } => "owned_elsewhere",
+        SyncError::Conflict { .. }
+        | SyncError::RemoteMoved { .. }
+        | SyncError::HeadMoved { .. } => "ref_moved",
+        SyncError::Published { .. } => "recorded_remotely",
+        SyncError::RemoteTampered { .. }
+        | SyncError::RemoteRolledBack { .. }
+        | SyncError::CorruptRemote { .. }
+        | SyncError::RemoteIncomplete { .. } => "remote_untrusted",
+        SyncError::Remote { code, .. } => match code {
+            ErrorCode::RepoMismatch => "wrong_repository",
+            ErrorCode::Busy => "store_busy",
+            ErrorCode::ProtocolMismatch | ErrorCode::Protocol => "protocol_mismatch",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+fn reason(error: &anyhow::Error) -> Option<&'static str> {
+    for cause in error.chain() {
+        if let Some(hinted) = cause.downcast_ref::<Hinted>() {
+            return hinted.reason;
+        }
+        if let Some(reason) = cause.downcast_ref::<SyncError>().and_then(sync_reason) {
+            return Some(reason);
+        }
+        if matches!(
+            cause.downcast_ref::<RestoreError>(),
+            Some(RestoreError::NotPortable { .. })
+        ) {
+            return Some("not_portable");
+        }
+        match store_error(cause) {
+            Some(StoreError::StoreBusy { .. }) => return Some("store_busy"),
+            Some(StoreError::Corrupt { .. } | StoreError::Decode(_) | StoreError::Crypto(_)) => {
+                return Some("store_corrupt");
+            }
+            Some(StoreError::NoStore(_)) => return Some("no_store"),
+            Some(StoreError::Key(KeyError::NoMatchingIdentity { .. })) => {
+                return Some("key_not_enrolled");
+            }
+            _ => {}
+        }
+        if let Some(KeyError::NoMatchingIdentity { .. }) = cause.downcast_ref::<KeyError>() {
+            return Some("key_not_enrolled");
+        }
+    }
+    None
+}
+
+/// The object a failed `--json` command prints. The shape, the kinds
+/// and the reasons are pinned in docs/formats/cli-exit-codes.md.
+pub fn error_json(error: &anyhow::Error) -> Value {
+    object(
+        exit_code(error),
+        reason(error),
+        &format!("{error:#}"),
+        hint(error).as_deref(),
+    )
+}
+
+/// The same object for a command line clap refused.
+pub fn usage_json(error: &clap::Error) -> Value {
+    let text = error.to_string();
+    let first = text.lines().next().unwrap_or_default();
+    object(
+        USAGE,
+        Some("bad_arguments"),
+        first.strip_prefix("error: ").unwrap_or(first),
+        Some("run the command with --help to see its options"),
+    )
+}
+
+fn object(code: u8, reason: Option<&str>, message: &str, hint: Option<&str>) -> Value {
+    let kind = match code {
+        USAGE => "usage",
+        CONFLICT => "conflict",
+        CORRUPT => "corrupt",
+        SECRET_BLOCKED => "secret_blocked",
+        BUSY => "busy",
+        _ => "error",
+    };
+    json!({
+        "schema_version": 1,
+        "error": {
+            "kind": kind,
+            "reason": reason,
+            "exit_code": code,
+            "message": message,
+            "hint": hint,
+        },
+    })
 }
 
 pub fn exit_code(error: &anyhow::Error) -> u8 {

@@ -16,8 +16,28 @@ use std::process::ExitCode;
 use clap::Parser;
 use tracing::Level;
 
+/// Whether a command line clap refused asked for JSON. The hook never
+/// prints on stdout, not even for this.
+fn refused_wants_json() -> bool {
+    let args: Vec<_> = std::env::args_os().take_while(|arg| arg != "--").collect();
+    args.iter().any(|arg| arg == "--json")
+        && !args
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"--hook"))
+}
+
 fn main() -> ExitCode {
-    let cli = cli::Cli::parse();
+    let cli = match cli::Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            if error.use_stderr() && refused_wants_json() {
+                output::json_error(&exit::usage_json(&error));
+            }
+            error.exit();
+        }
+    };
+    let json = cli.global.json
+        && !matches!(cli.command, cli::Command::Snap(ref args) if args.hook.is_some());
     let level = match (cli.global.quiet, cli.global.verbose) {
         (true, _) => Level::ERROR,
         (false, 0) => Level::WARN,
@@ -39,6 +59,11 @@ fn main() -> ExitCode {
         return if matches!(cli.command, cli::Command::Snap(ref args) if args.hook.is_some()) {
             ExitCode::SUCCESS
         } else {
+            if json {
+                output::json_error(&exit::error_json(&anyhow::anyhow!(
+                    "could not disable core dumps ({error}); refusing to run"
+                )));
+            }
             ExitCode::FAILURE
         };
     }
@@ -47,6 +72,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             exit::report(&error);
+            if json {
+                output::json_error(&exit::error_json(&error));
+            }
             ExitCode::from(exit::exit_code(&error))
         }
     }

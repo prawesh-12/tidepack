@@ -2,6 +2,7 @@
 //! stderr.
 
 use std::io::IsTerminal;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use data_encoding::BASE64;
 use serde_json::{Value, json};
@@ -10,6 +11,18 @@ use tidepack_engine::{Progress, Stage};
 use tidepack_restore::Change;
 
 use crate::cli::Global;
+
+/// Whether this process printed its one JSON object yet. Process-wide
+/// because `main` reports a failure after the command's `Out` is gone.
+static PRINTED: AtomicBool = AtomicBool::new(false);
+
+/// Print a failed command's error object, unless the command already
+/// printed its result.
+pub fn json_error(value: &Value) {
+    if !PRINTED.swap(true, Ordering::Relaxed) {
+        println!("{value}");
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Out {
@@ -47,6 +60,7 @@ impl Out {
     /// The one JSON object a command prints with `--json`.
     pub fn json(&self, value: &Value) {
         if self.json {
+            PRINTED.store(true, Ordering::Relaxed);
             println!("{value}");
         }
     }

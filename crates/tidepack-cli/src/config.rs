@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tidepack_scan::ScanRules;
 use tidepack_store::RepoId;
 
-use crate::exit::Hinted;
+use crate::exit::{Because, Hinted};
 
 pub const CONFIG_FILE: &str = ".tidepack.toml";
 const MACHINE_FILE: &str = "machine.toml";
@@ -178,7 +178,8 @@ pub fn discover(start: &Path) -> Result<Workspace> {
     Err(Hinted::error(
         format!("not a Tidepack workspace (no {CONFIG_FILE} here or above)"),
         "run `tidepack init` in the workspace folder",
-    ))
+    )
+    .because("no_workspace"))
 }
 
 pub fn load(file: &Path) -> Result<WorkspaceConfig> {

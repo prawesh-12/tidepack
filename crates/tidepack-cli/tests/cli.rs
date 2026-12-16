@@ -211,6 +211,74 @@ fn config_rejects_unknown_key() {
     assert!(stderr.contains("hint:"), "{stderr}");
 }
 
+/// Every failure with `--json` is one error object whose kind matches the
+/// exit code, with stderr as before; a command that already printed its
+/// result adds nothing, and the hook stays silent.
+#[test]
+fn json_errors_table() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let bare = env.root().join("bare");
+    fs::create_dir_all(&bare).unwrap();
+    let unknown_op = "0".repeat(32);
+    type Row<'a> = (&'a Path, Vec<&'a str>, i32, &'a str, Option<&'a str>);
+    let rows: [Row; 6] = [
+        (
+            &ws,
+            vec!["snap", "--nope"],
+            2,
+            "usage",
+            Some("bad_arguments"),
+        ),
+        (&bare, vec!["status"], 1, "error", Some("no_workspace")),
+        (&ws, vec!["push"], 1, "error", Some("no_remote")),
+        (&ws, vec!["push", "nas"], 1, "error", Some("no_remote")),
+        (
+            &ws,
+            vec!["ready", "file:///nas"],
+            2,
+            "usage",
+            Some("bad_arguments"),
+        ),
+        (
+            &ws,
+            vec!["handoff", "--apply", &unknown_op],
+            1,
+            "error",
+            None,
+        ),
+    ];
+    for (dir, args, code, kind, reason) in rows {
+        let mut all = args.clone();
+        all.push("--json");
+        let output = run(&env, dir, &all);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let object: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {}", text(&output.stdout)));
+        assert_eq!(object["schema_version"], 1, "{args:?}");
+        let error = &object["error"];
+        assert_eq!(error["exit_code"], code, "{args:?}: {object}");
+        assert_eq!(error["kind"], kind, "{args:?}: {object}");
+        assert_eq!(error["reason"].as_str(), reason, "{args:?}: {object}");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.is_empty(), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains(&format!("error: {message}")),
+            "{args:?}: {stderr}"
+        );
+        // Without --json, stdout stays empty.
+        let plain = run(&env, dir, &args);
+        assert_eq!(plain.status.code(), Some(code), "{args:?}");
+        assert!(plain.stdout.is_empty(), "{args:?}");
+    }
+    let help = run(&env, &ws, &["snap", "--json", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(text(&help.stdout).contains("Usage"));
+    let hook = run(&env, &ws, &["snap", "--hook", "nobody", "--json"]);
+    assert!(hook.stdout.is_empty(), "{}", text(&hook.stdout));
+}
+
 #[test]
 fn discovers_from_subfolder() {
     let env = TestEnv::new();
