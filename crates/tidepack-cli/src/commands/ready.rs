@@ -15,7 +15,6 @@ use tidepack_agents::{AgentKind, adapters};
 use tidepack_core::{ObjectId, RefName};
 use tidepack_restore::{DiffOptions, GitLayout, diff_with_folder, live_layout};
 use tidepack_store::{RefState, Store, store::now_ms};
-use tidepack_transport::index::seen_remote_ref;
 use tidepack_transport::proto::ErrorCode;
 use tidepack_transport::{Remote, SyncError, is_ancestor, read_remote_ref};
 
@@ -110,9 +109,10 @@ pub fn run(context: &Context, args: ReadyArgs) -> Result<()> {
 
     if let Some(remote_name) = &args.remote {
         let remote_name = remote_name.clone();
-        // Writable only so the anti-rollback observation can be recorded;
-        // nothing is snapshotted, pushed, pulled, or claimed.
-        let opened = context.open_workspace(workspace.clone(), false)?;
+        // Read-only inspection: no identity or machine creation, no
+        // catch-up, no migration. The anti-rollback observation is
+        // recorded through the narrow checked writer instead.
+        let opened = context.open_workspace(workspace.clone(), true)?;
         let ref_name = wanted_ref.unwrap_or_else(|| opened.checkout.ref_name.clone());
         let runtime = sync::runtime()?;
         let _entered = runtime.enter();
@@ -219,7 +219,7 @@ fn list_sessions(context: &Context, opened: &Opened, cursor: Option<&str>) -> Re
                 let mut settling = false;
                 let mut attributed = false;
                 for rel in &group.files {
-                    if !String::from_utf8_lossy(rel).contains(id.as_str()) {
+                    if !adapter.owns_file(id, rel) {
                         continue;
                     }
                     attributed = true;
@@ -237,7 +237,7 @@ fn list_sessions(context: &Context, opened: &Opened, cursor: Option<&str>) -> Re
                         }
                     }
                 }
-                let state = if !attributed {
+                let state = if !attributed || !adapter.session_format_known(id, &group) {
                     "unknown_format"
                 } else if settling {
                     "settling"
@@ -426,14 +426,7 @@ async fn read_remote_observation(
     match tidepack_transport::push::connect(store, remote.as_ref(), false).await {
         Ok(()) => {}
         Err(SyncError::NoRemoteRepo) => {
-            if let Some(seen) = seen_remote_ref(store, key, ref_name)? {
-                return Err(SyncError::RemoteRolledBack {
-                    name: ref_name.to_string(),
-                    seen: seen.version,
-                    found: 0,
-                }
-                .into());
-            }
+            tidepack_transport::check_remote_absent(store, key, ref_name)?;
             return Ok(RawRemote::Absent);
         }
         Err(error) if is_integrity(&error) => return Err(error.into()),
@@ -447,11 +440,11 @@ async fn read_remote_observation(
     match read_remote_ref(store, remote.as_ref(), key, ref_name).await {
         Ok(None) => Ok(RawRemote::Absent),
         Ok(Some(state)) => {
-            let seen_before = seen_remote_ref(store, key, ref_name)?;
-            let record_changed = seen_before.as_ref().is_none_or(|seen| {
-                seen.version != state.version || seen.snapshot != state.snapshot
-            });
-            store.record_remote_ref(key, ref_name, state.snapshot, state.version)?;
+            // Record the authenticated observation for rollback
+            // detection only: `remote_refs` (the secret-scan baseline
+            // and held fences) is sync knowledge, not inspection output.
+            let canonical = tidepack_transport::canonical_remote(key);
+            let record_changed = store.record_observation_checked(&canonical, &state)?;
             Ok(RawRemote::Present(state, record_changed))
         }
         Err(error) if is_integrity(&error) => Err(error.into()),
@@ -551,7 +544,7 @@ fn classify_remote(
 
 /// Whether any enabled agent's candidate file changed within ten
 /// seconds, and whether any does not end with a newline.
-fn session_observations(context: &Context, opened: &Opened) -> (bool, bool) {
+pub(crate) fn session_observations(context: &Context, opened: &Opened) -> (bool, bool) {
     let mut settling = false;
     let mut partial_tail = false;
     let since = std::time::SystemTime::now() - Duration::from_secs(10);
@@ -657,6 +650,12 @@ impl Readiness {
         if self.local.session_newer.is_some_and(|count| count > 0) {
             blockers.push("session_newer");
         }
+        if self.local.partial_tail {
+            blockers.push("session_partial_tail");
+        }
+        if self.local.settling && self.local.head.is_some() {
+            blockers.push("session_settling");
+        }
         if self.local.head.is_some()
             && matches!(
                 self.remote.as_ref().map(|remote| remote.state),
@@ -675,8 +674,12 @@ impl Readiness {
     }
 
     fn dirty(&self) -> bool {
+        // A settling file may still gain its last line: until it
+        // settles, "saved" is not proven, however equal the refs are.
         self.local.changed_files.is_some_and(|count| count > 0)
             || self.local.session_newer.is_some_and(|count| count > 0)
+            || self.local.partial_tail
+            || self.local.settling
     }
 
     fn state(&self) -> &'static str {
@@ -826,6 +829,14 @@ impl Readiness {
     fn review_line(&self) -> String {
         let changed = self.local.changed_files.unwrap_or(0);
         let session = self.local.session_newer.unwrap_or(0);
+        if changed == 0 && session == 0 && (self.local.partial_tail || self.local.settling) {
+            return match self.remote.as_ref().map(|remote| remote.state) {
+                Some(RemoteState::Matches) => {
+                    "finish the turn so the session file ends cleanly, then snapshot again; the remote has the snapshot, not the incomplete last line".to_string()
+                }
+                _ => "finish the turn so the session file ends cleanly, then snapshot again".to_string(),
+            };
+        }
         let what = if changed > 0 {
             format!(
                 "the {changed} local change{}",

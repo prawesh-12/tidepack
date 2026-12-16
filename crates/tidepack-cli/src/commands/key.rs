@@ -16,7 +16,7 @@ use crate::exit::Hinted;
 
 pub fn run(context: &Context, command: KeyCommand) -> Result<()> {
     match command {
-        KeyCommand::Show => show(context),
+        KeyCommand::Show { existing_only } => show(context, existing_only),
         KeyCommand::Add(args) => add(context, args),
         KeyCommand::List => list(context),
         KeyCommand::Remove { key_id } => remove(context, &key_id),
@@ -46,8 +46,12 @@ pub fn parse_recipient(text: &str) -> Result<Box<dyn age::Recipient + Send>> {
     ))
 }
 
-fn show(context: &Context) -> Result<()> {
-    let recipient = context.identity()?.to_public().to_string();
+fn show(context: &Context, existing_only: bool) -> Result<()> {
+    let recipient = if existing_only {
+        context.existing_identity()?.to_public().to_string()
+    } else {
+        context.identity()?.to_public().to_string()
+    };
     context.out.line(&recipient);
     context.out.json(&json!({ "recipient": recipient }));
     Ok(())

@@ -143,6 +143,82 @@ fn json_confirm(env: &TestEnv, dir: &Path, args: &[&str], answer: &str) -> Value
     serde_json::from_str(&String::from_utf8(output.stdout).unwrap()).unwrap()
 }
 
+/// Run `handoff --apply` on a real terminal (via `script`), run
+/// `mutate` while the confirmation prompt is open, then answer yes.
+/// Returns (exit code, combined terminal output), or `None` when
+/// util-linux `script` is unavailable so the caller can skip the row.
+fn apply_at_prompt(
+    env: &TestEnv,
+    ws: &Path,
+    op: &str,
+    mutate: impl FnOnce(),
+) -> Option<(Option<i32>, String)> {
+    let script_ok = std::process::Command::new("script")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !script_ok {
+        return None;
+    }
+    let mut inner = env.command(&tidepack_binary());
+    inner.current_dir(ws).args(["handoff", "--apply", op]);
+    let quote = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
+    let shell_cmd = format!(
+        "{} {}",
+        quote(&inner.get_program().to_string_lossy()),
+        inner
+            .get_args()
+            .map(|arg| quote(&arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let stdout_path = env.root().join("apply-prompt.stdout");
+    let mut child = std::process::Command::new("script")
+        .args(["-qec", &shell_cmd, "/dev/null"])
+        .current_dir(ws)
+        .envs(
+            inner
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(
+            fs::File::create(&stdout_path).unwrap(),
+        ))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let shown = fs::read_to_string(&stdout_path).unwrap_or_default();
+        if shown.contains("give up ownership?") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "apply never prompted: {shown}"
+        );
+        std::thread::yield_now();
+    }
+    mutate();
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(b"yes\n").unwrap();
+    let status = child.wait().unwrap();
+    let shown = fs::read_to_string(&stdout_path).unwrap_or_default();
+    Some((status.code(), shown))
+}
+
+fn script_available() -> bool {
+    std::process::Command::new("script")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Give this simulated machine a display name (both test machines share
 /// one real host, whose name would otherwise be identical).
 fn set_machine_name(env: &TestEnv, name: &str) {
@@ -317,11 +393,13 @@ fn story_handoff_and_back() {
     assert!(!nowhere.exists());
 
     // The desk machine resumes at a renamed path (with a space in it),
-    // using the emitted arguments plus only the destination choice.
+    // using the emitted arguments plus only the destination choice, typed
+    // the way a shell completes it: the folder is recorded by its real
+    // path, or the agent would look for the conversation elsewhere.
     let desk_ws = desk.workspace("shop-api desk");
     let mut desk_args = pickup.clone();
     desk_args.push("--to".to_string());
-    desk_args.push(desk_ws.to_string_lossy().into_owned());
+    desk_args.push("ws/../ws/shop-api desk/".to_string());
     let desk_refs: Vec<&str> = desk_args.iter().map(String::as_str).collect();
     let output = run(&desk, desk.root(), &desk_refs);
     assert!(
@@ -776,6 +854,70 @@ fn rewind_local_ref(env: &TestEnv, repo: &str, ref_text: &str, target: tidepack_
     );
 }
 
+/// Replace the head snapshot's sessions tree with the same tree minus
+/// `manifest.json`. A sender always writes a manifest, so this is the
+/// only way to exercise a receiver importing captured files without one.
+fn drop_manifest_from_head(env: &TestEnv, repo: &str) {
+    use tidepack_core::{Encode, ObjectKind, RefName, Snapshot, TreeBuilder};
+    use tidepack_store::{CommitOutcome, CommitRequest, RefUpdate, RepoId, SnapshotRow, Store};
+
+    let repo_id: RepoId = repo.parse().unwrap();
+    let identity = tidepack_store::load_or_create_identity(env.paths().config_dir()).unwrap();
+    let store = Store::open(&env.paths(), repo_id, &[Box::new(identity)]).unwrap();
+    let name = RefName::parse("main").unwrap();
+    let state = store.db().read_ref(&name, store.crypto()).unwrap().unwrap();
+    let snapshot = store.get_snapshot(&state.snapshot).unwrap();
+    let sessions = store
+        .get_tree(&snapshot.sessions.expect("snapshot has sessions"))
+        .unwrap();
+    let claude = sessions
+        .entries()
+        .iter()
+        .find(|entry| entry.name() == b"claude")
+        .unwrap()
+        .clone();
+    let mut builder = TreeBuilder::new();
+    builder.add(claude).unwrap();
+    let reduced = builder.build().unwrap();
+    let txn = store.begin_write().unwrap();
+    let sessions_id = txn.put(ObjectKind::Tree, &reduced.encode()).unwrap();
+    let reduced_snapshot = Snapshot {
+        sessions: Some(sessions_id),
+        parents: vec![state.snapshot],
+        created_at_ms: snapshot.created_at_ms + 1,
+        message: "manifest dropped".to_owned(),
+        ..snapshot
+    };
+    let id = txn
+        .put(ObjectKind::Snapshot, &reduced_snapshot.encode())
+        .unwrap();
+    let outcome = txn
+        .commit(CommitRequest {
+            snapshot: Some(SnapshotRow {
+                id,
+                root: reduced_snapshot.root,
+                first_parent: Some(state.snapshot),
+                log_parent: Some(state.snapshot),
+                created_at_ms: reduced_snapshot.created_at_ms,
+                machine_name: reduced_snapshot.machine_name.clone(),
+                message: reduced_snapshot.message.clone(),
+                method: reduced_snapshot.method,
+            }),
+            ref_update: Some(RefUpdate {
+                name,
+                expect_version: Some(state.version),
+                new_snapshot: id,
+                ownership: None,
+            }),
+            ..CommitRequest::default()
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, CommitOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
+}
+
 fn ready_files(root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -967,6 +1109,97 @@ fn ready_remote_table() {
         "integrity failure printed on stdout: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+
+    // E08: storage pushed at one URL, moved to a second, listed there
+    // with only `refs` (an authenticated observation, never the scan
+    // baseline), then moved away. Ready at the second URL must still
+    // report the rollback, not a plain absent.
+    {
+        let laptop8 = TestEnv::new();
+        let desk8 = TestEnv::new();
+        set_machine_name(&laptop8, "laptop");
+        set_machine_name(&desk8, "desk");
+        let ws8 = laptop8.workspace("shop-api");
+        write_file(&ws8, "a.txt", b"one\n");
+        json(&laptop8, &ws8, &["init"]);
+        let desk8_key = ok(&desk8, desk8.root(), &["key", "show"]);
+        ok(&laptop8, &ws8, &["key", "add", desk8_key.trim()]);
+        let remote1 = laptop8.root().join("remote1");
+        let url8a = format!("file://{}", remote1.display());
+        ok(&laptop8, &ws8, &["remote", "add", "store1", &url8a]);
+        ok(&laptop8, &ws8, &["snap", "-m", "a"]);
+        json(&laptop8, &ws8, &["push", "store1"]);
+
+        let remote2 = laptop8.root().join("remote2");
+        fs::rename(&remote1, &remote2).unwrap();
+        let url8b = format!("file://{}", remote2.display());
+        ok(&laptop8, &ws8, &["remote", "add", "store2", &url8b]);
+        let listed8 = json(&laptop8, &ws8, &["refs", "store2"]);
+        assert_eq!(listed8["refs"].as_array().unwrap().len(), 1);
+
+        let away8 = laptop8.root().join("away8");
+        fs::rename(&remote2, &away8).unwrap();
+        let output8 = run(&laptop8, &ws8, &["ready", "store2"]);
+        let stderr8 = String::from_utf8_lossy(&output8.stderr).into_owned();
+        assert_eq!(output8.status.code(), Some(4), "{stderr8}");
+        assert!(
+            output8.stdout.is_empty(),
+            "rollback printed on stdout: {}",
+            String::from_utf8_lossy(&output8.stdout)
+        );
+        assert!(!remote2.exists(), "ready recreated the repository");
+    }
+
+    // Ready's observation must not advance the secret-scan baseline:
+    // after ready sees a newer remote head this store lacks, a local
+    // secret snapshot still blocks the push.
+    {
+        let laptop9 = TestEnv::new();
+        let desk9 = TestEnv::new();
+        set_machine_name(&laptop9, "laptop");
+        set_machine_name(&desk9, "desk");
+        let ws9 = laptop9.workspace("shop-api");
+        write_file(&ws9, "a.txt", b"one\n");
+        let started9 = json(&laptop9, &ws9, &["init"]);
+        let repo9 = started9["repository"].as_str().unwrap().to_owned();
+        let desk9_key = ok(&desk9, desk9.root(), &["key", "show"]);
+        ok(&laptop9, &ws9, &["key", "add", desk9_key.trim()]);
+        let url9 = format!("file://{}", laptop9.root().join("remote").display());
+        ok(&laptop9, &ws9, &["remote", "add", "store", &url9]);
+        ok(&laptop9, &ws9, &["snap", "-m", "a"]);
+        json(&laptop9, &ws9, &["push"]);
+        let desk9_ws = desk9.workspace("shop-api-desk");
+        ok(
+            &desk9,
+            desk9.root(),
+            &[
+                "resume",
+                &repo9,
+                "--from",
+                &url9,
+                "--to",
+                &desk9_ws.to_string_lossy(),
+            ],
+        );
+        write_file(&desk9_ws, "a.txt", b"two\n");
+        ok(&desk9, &desk9_ws, &["snap", "-m", "b"]);
+        json(&desk9, &desk9_ws, &["push"]);
+        let observed9 = json(&laptop9, &ws9, &["ready", "store"]);
+        assert_eq!(observed9["remote"]["state"], "unknown");
+
+        let fake9 = format!("{}{}", "AKIA", "A".repeat(16));
+        write_file(
+            &ws9,
+            "key.txt",
+            format!("aws_access_key_id = {fake9}\n").as_bytes(),
+        );
+        ok(&laptop9, &ws9, &["snap", "-m", "secret"]);
+        let blocked9 = run(&laptop9, &ws9, &["push"]);
+        let stderr9 = String::from_utf8_lossy(&blocked9.stderr).into_owned();
+        assert_eq!(blocked9.status.code(), Some(5), "{stderr9}");
+        assert!(stderr9.contains("key.txt"), "{stderr9}");
+        assert!(!stderr9.contains(&fake9), "secret leaked: {stderr9}");
+    }
 }
 
 fn codex_session(env: &TestEnv, ws: &Path, uuid: &str) -> PathBuf {
@@ -1204,7 +1437,46 @@ fn session_selection_table() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    // Missing agent binary: files restore, launch reports retryably.
+    // E10: --agent without --session is a usage error before anything
+    // runs: a fresh receiver creates no local store for it.
+    {
+        let fresh = TestEnv::new();
+        let url_fresh = format!("file://{}", laptop.root().join("remote").display());
+        let output = run(
+            &fresh,
+            fresh.root(),
+            &[
+                "resume",
+                started["repository"].as_str().unwrap(),
+                "--from",
+                &url_fresh,
+                "--agent",
+                "claude",
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        let repo_fresh: tidepack_store::RepoId =
+            started["repository"].as_str().unwrap().parse().unwrap();
+        assert!(
+            !fresh.paths().home().join(repo_fresh.to_string()).exists(),
+            "usage error created a local store"
+        );
+        let output = run(
+            &fresh,
+            fresh.root(),
+            &["handoff", "store", "--agent", "claude"],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Missing agent binary: a requested launch refuses before
+    // claiming (D4); files-only recovery stays available without it.
     // A fresh home carrying the same enrolled identity (the documented
     // identity-file copy), so no earlier import conflicts with this one.
     let desk3 = TestEnv::new();
@@ -1231,8 +1503,12 @@ fn session_selection_table() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("could not launch"), "{stderr}");
-    assert_eq!(fs::read(desk3_ws.join("a.txt")).unwrap(), b"one\n");
+    assert!(stderr.contains("not installed"), "{stderr}");
+    assert!(
+        !desk3_ws.join("a.txt").exists(),
+        "refused launch still restored files"
+    );
+    assert_eq!(main_ref(&laptop, &ws), ref_before);
 
     // Unknown format: copied untouched, never launched, and an
     // explicit choice for it is refused at handoff.
@@ -1288,6 +1564,284 @@ fn session_selection_table() {
         .join(encode_for_test(&desk_u_ws))
         .join("sid-x.jsonl");
     assert_eq!(fs::read(&restored).unwrap(), b"not json at all\n");
+
+    // E05: a known sibling never confers eligibility on an unknown
+    // conversation — selection validates the chosen session's own
+    // captured bytes at send and at receipt.
+    {
+        let laptop_v = TestEnv::new();
+        let desk_v = TestEnv::new();
+        set_machine_name(&laptop_v, "laptop");
+        set_machine_name(&desk_v, "desk");
+        let ws_v = laptop_v.workspace("shop-api");
+        write_file(&ws_v, "a.txt", b"one\n");
+        claude_session(&laptop_v, &ws_v, "sid-good");
+        let garbage_v = claude_session(&laptop_v, &ws_v, "sid-x");
+        fs::write(&garbage_v, b"not json at all\n").unwrap();
+        let started_v = json(&laptop_v, &ws_v, &["init"]);
+        let repo_v = started_v["repository"].as_str().unwrap().to_owned();
+        let desk_v_key = ok(&desk_v, desk_v.root(), &["key", "show"]);
+        ok(&laptop_v, &ws_v, &["key", "add", desk_v_key.trim()]);
+        let url_v = format!("file://{}", laptop_v.root().join("remote").display());
+        ok(&laptop_v, &ws_v, &["remote", "add", "store", &url_v]);
+
+        let refused_v = run(
+            &laptop_v,
+            &ws_v,
+            &[
+                "handoff",
+                "store",
+                "--agent",
+                "claude",
+                "--session",
+                "sid-x",
+            ],
+        );
+        let stderr_v = String::from_utf8_lossy(&refused_v.stderr).into_owned();
+        assert_eq!(refused_v.status.code(), Some(1), "{stderr_v}");
+        assert!(stderr_v.contains("not recognised"), "{stderr_v}");
+        assert!(
+            !laptop_v.root().join("remote").join(&repo_v).exists(),
+            "refused handoff still published"
+        );
+
+        let handed_v = json(
+            &laptop_v,
+            &ws_v,
+            &[
+                "handoff",
+                "store",
+                "--agent",
+                "claude",
+                "--session",
+                "sid-good",
+            ],
+        );
+        assert_eq!(handed_v["released"], true);
+        let before_v = main_ref(&laptop_v, &ws_v);
+        let desk_v_ws = desk_v.workspace("shop-api-desk");
+        let refused_rx = run(
+            &desk_v,
+            desk_v.root(),
+            &[
+                "resume",
+                &repo_v,
+                "--from",
+                &url_v,
+                "--to",
+                &desk_v_ws.to_string_lossy(),
+                "--agent",
+                "claude",
+                "--session",
+                "sid-x",
+            ],
+        );
+        let stderr_rx = String::from_utf8_lossy(&refused_rx.stderr).into_owned();
+        assert_eq!(refused_rx.status.code(), Some(1), "{stderr_rx}");
+        assert!(stderr_rx.contains("not recognised"), "{stderr_rx}");
+        assert_eq!(main_ref(&laptop_v, &ws_v), before_v);
+        assert!(!desk_v_ws.join("a.txt").exists());
+    }
+
+    // D3: a destination that disabled an adapter never launches it,
+    // even when the incoming snapshot's config enables it.
+    {
+        let laptop_w = TestEnv::new();
+        let desk_w = TestEnv::new();
+        set_machine_name(&laptop_w, "laptop");
+        set_machine_name(&desk_w, "desk");
+        let ws_w = laptop_w.workspace("shop-api");
+        write_file(&ws_w, "a.txt", b"one\n");
+        claude_session(&laptop_w, &ws_w, "sid-1");
+        let started_w = json(&laptop_w, &ws_w, &["init"]);
+        let repo_w = started_w["repository"].as_str().unwrap().to_owned();
+        let desk_w_key = ok(&desk_w, desk_w.root(), &["key", "show"]);
+        ok(&laptop_w, &ws_w, &["key", "add", desk_w_key.trim()]);
+        let url_w = format!("file://{}", laptop_w.root().join("remote").display());
+        ok(&laptop_w, &ws_w, &["remote", "add", "store", &url_w]);
+        ok(&laptop_w, &ws_w, &["snap", "-m", "v1"]);
+        json(&laptop_w, &ws_w, &["push"]);
+        let desk_w_ws = desk_w.workspace("shop-api-desk");
+        ok(
+            &desk_w,
+            desk_w.root(),
+            &[
+                "resume",
+                &repo_w,
+                "--from",
+                &url_w,
+                "--to",
+                &desk_w_ws.to_string_lossy(),
+            ],
+        );
+        let cfg_w = desk_w_ws.join(".tidepack.toml");
+        let mut text_w = fs::read_to_string(&cfg_w).unwrap();
+        if text_w.contains("claude = true") {
+            text_w = text_w.replace("claude = true", "claude = false");
+        } else {
+            text_w.push_str("\n[agents]\nclaude = false\n");
+        }
+        fs::write(&cfg_w, &text_w).unwrap();
+        let before_w = main_ref(&laptop_w, &ws_w);
+        let refused_w = run(
+            &desk_w,
+            desk_w.root(),
+            &[
+                "resume",
+                &repo_w,
+                "--from",
+                &url_w,
+                "--to",
+                &desk_w_ws.to_string_lossy(),
+                "--agent",
+                "claude",
+                "--session",
+                "sid-1",
+            ],
+        );
+        let stderr_w = String::from_utf8_lossy(&refused_w.stderr).into_owned();
+        assert_eq!(refused_w.status.code(), Some(1), "{stderr_w}");
+        assert!(stderr_w.contains("not enabled"), "{stderr_w}");
+        assert_eq!(main_ref(&laptop_w, &ws_w), before_w);
+    }
+
+    // D4: --launch with zero eligible candidates refuses before
+    // ownership moves; files-only recovery remains available.
+    {
+        let laptop_z = TestEnv::new();
+        let desk_z = TestEnv::new();
+        set_machine_name(&laptop_z, "laptop");
+        set_machine_name(&desk_z, "desk");
+        let ws_z = laptop_z.workspace("shop-api");
+        write_file(&ws_z, "a.txt", b"one\n");
+        let started_z = json(&laptop_z, &ws_z, &["init"]);
+        let repo_z = started_z["repository"].as_str().unwrap().to_owned();
+        let desk_z_key = ok(&desk_z, desk_z.root(), &["key", "show"]);
+        ok(&laptop_z, &ws_z, &["key", "add", desk_z_key.trim()]);
+        let url_z = format!("file://{}", laptop_z.root().join("remote").display());
+        ok(&laptop_z, &ws_z, &["remote", "add", "store", &url_z]);
+        ok(&laptop_z, &ws_z, &["snap", "-m", "v1"]);
+        json(&laptop_z, &ws_z, &["push"]);
+        let before_z = main_ref(&laptop_z, &ws_z);
+        let desk_z_ws = desk_z.root().join("ws").join("copy-z");
+        let refused_z = run(
+            &desk_z,
+            desk_z.root(),
+            &[
+                "resume",
+                &repo_z,
+                "--from",
+                &url_z,
+                "--to",
+                &desk_z_ws.to_string_lossy(),
+                "--launch",
+            ],
+        );
+        let stderr_z = String::from_utf8_lossy(&refused_z.stderr).into_owned();
+        assert_eq!(refused_z.status.code(), Some(1), "{stderr_z}");
+        assert!(stderr_z.contains("no launchable session"), "{stderr_z}");
+        assert!(!desk_z_ws.exists(), "refused resume created the folder");
+        assert_eq!(main_ref(&laptop_z, &ws_z), before_z);
+    }
+
+    // E03: the receiver's explicit choice drives the suggested
+    // commands too, not the sender's captured preference.
+    {
+        let laptop_x = TestEnv::new();
+        let desk_x = TestEnv::new();
+        set_machine_name(&laptop_x, "laptop");
+        set_machine_name(&desk_x, "desk");
+        let ws_x = laptop_x.workspace("shop-api");
+        write_file(&ws_x, "a.txt", b"one\n");
+        let older_x = claude_session(&laptop_x, &ws_x, "11111111-1111-1111-1111-111111111111");
+        claude_session(&laptop_x, &ws_x, "22222222-2222-2222-2222-222222222222");
+        set_mtime(
+            &older_x,
+            SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
+        let started_x = json(&laptop_x, &ws_x, &["init"]);
+        let _repo_x = started_x["repository"].as_str().unwrap().to_owned();
+        let desk_x_key = ok(&desk_x, desk_x.root(), &["key", "show"]);
+        ok(&laptop_x, &ws_x, &["key", "add", desk_x_key.trim()]);
+        let url_x = format!("file://{}", laptop_x.root().join("remote").display());
+        ok(&laptop_x, &ws_x, &["remote", "add", "store", &url_x]);
+        let handed_x = json(
+            &laptop_x,
+            &ws_x,
+            &[
+                "handoff",
+                "store",
+                "--agent",
+                "claude",
+                "--session",
+                "22222222-2222-2222-2222-222222222222",
+            ],
+        );
+        let mut argv_x: Vec<String> = handed_x["resume_argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|word| word.as_str().unwrap().to_owned())
+            .collect();
+        let at_x = argv_x.iter().position(|word| word == "--session").unwrap();
+        argv_x[at_x + 1] = "11111111-1111-1111-1111-111111111111".to_string();
+        let desk_x_ws = desk_x.workspace("shop-api-desk");
+        argv_x.push("--to".to_string());
+        argv_x.push(desk_x_ws.to_string_lossy().into_owned());
+        argv_x.push("--json".to_string());
+        let output_x = run(
+            &desk_x,
+            desk_x.root(),
+            &argv_x.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let stdout_x = String::from_utf8_lossy(&output_x.stdout).into_owned();
+        assert!(
+            output_x.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output_x.stderr)
+        );
+        let outcome_x: Value = serde_json::from_str(&stdout_x).unwrap();
+        assert_eq!(
+            outcome_x["commands"],
+            serde_json::json!(["claude --resume 11111111-1111-1111-1111-111111111111"]),
+            "{outcome_x}"
+        );
+        assert_eq!(
+            outcome_x["launch_argv"],
+            serde_json::json!(["claude", "--resume", "11111111-1111-1111-1111-111111111111"]),
+            "{outcome_x}"
+        );
+    }
+
+    // Exact attribution in listings: sid-1 is not settling because
+    // sid-10 changed recently, and an unrecognised file never reads
+    // as a usable session.
+    {
+        let laptop_y = TestEnv::new();
+        set_machine_name(&laptop_y, "laptop");
+        let ws_y = laptop_y.workspace("shop-api");
+        write_file(&ws_y, "a.txt", b"one\n");
+        let sid1_y = claude_session(&laptop_y, &ws_y, "sid-1");
+        claude_session(&laptop_y, &ws_y, "sid-10");
+        let garbage_y = claude_session(&laptop_y, &ws_y, "sid-x");
+        fs::write(&garbage_y, b"not json at all\n").unwrap();
+        set_mtime(
+            &sid1_y,
+            SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
+        json(&laptop_y, &ws_y, &["init"]);
+        let listed_y = json(&laptop_y, &ws_y, &["ready", "--list-sessions"]);
+        let rows_y = listed_y["sessions"].as_array().unwrap();
+        let by_id = |id: &str| {
+            rows_y
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("no listing row for {id}: {rows_y:?}"))
+        };
+        assert_eq!(by_id("sid-1")["state"], "usable", "{rows_y:?}");
+        assert_eq!(by_id("sid-10")["state"], "settling", "{rows_y:?}");
+        assert_eq!(by_id("sid-x")["state"], "unknown_format", "{rows_y:?}");
+    }
 
     // Pagination: 21 candidates, page of 20, cursor, then a stale one.
     let pager = TestEnv::new();
@@ -1345,6 +1899,8 @@ fn operation_record(env: &TestEnv, repo: &str, op: &str) -> Value {
 /// recovery snapshot, blocked scans reveal no secret and leave no
 /// plan, changed inputs/remote/expired/declined applies refuse without
 /// releasing, and concurrent applies release exactly once.
+type RecordBreaker = fn(&mut Value);
+
 #[test]
 fn prepare_handoff_table() {
     let scenario = || {
@@ -1370,6 +1926,12 @@ fn prepare_handoff_table() {
         assert_eq!(prepared["state"], "prepared");
         let op = prepared["operation_id"].as_str().unwrap().to_owned();
         assert_eq!(op.len(), 32);
+        // The reviewed reader scope is disclosed: every enrolled key,
+        // paired or not, with session totals. No full recipients.
+        assert_eq!(prepared["readers"]["total"], 2, "{prepared}");
+        assert_eq!(prepared["readers"]["ids"].as_array().unwrap().len(), 2);
+        assert_eq!(prepared["readers"]["paired"], false);
+        assert_eq!(prepared["sessions_total"], 0);
         let snapshot = prepared["snapshot"].as_str().unwrap().to_owned();
         let log = json(&laptop, &ws, &["log"]);
         assert!(
@@ -1406,6 +1968,19 @@ fn prepare_handoff_table() {
         let shown = json(&laptop, &ws, &["operation", "show", &op]);
         assert_eq!(shown["stage"], "released");
         assert_eq!(shown["achieved"]["version"], 1);
+        // Human show prints the record (never an empty success).
+        let human = ok(&laptop, &ws, &["operation", "show", &op]);
+        assert!(human.contains(&op), "{human}");
+        assert!(human.contains("released"), "{human}");
+        assert!(human.contains("next"), "{human}");
+        // The record binds the reviewed scan/agent policy by digest.
+        let stored = operation_record(&laptop, &repo, &op);
+        assert_eq!(stored["v"], 3, "{stored}");
+        assert_eq!(
+            stored["policy_digest"].as_str().unwrap().len(),
+            64,
+            "{stored}"
+        );
         // Pickup carries the reviewed snapshot guard.
         let argv: Vec<String> = applied["resume_argv"]
             .as_array()
@@ -1447,6 +2022,10 @@ fn prepare_handoff_table() {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert_eq!(output.status.code(), Some(3), "{stderr}");
         assert!(stderr.contains("moved since it was reviewed"), "{stderr}");
+        assert!(
+            !stderr.contains("give up ownership?"),
+            "the remote was not rechecked before consent: {stderr}"
+        );
         assert_eq!(main_ref(&laptop, &ws), before);
         let record = operation_record(&laptop, &repo, &op);
         assert_eq!(record["reason"], "remote_moved");
@@ -1556,6 +2135,686 @@ fn prepare_handoff_table() {
             .unwrap_or(0);
         assert_eq!(count, 0, "blocked prepare left a plan behind");
     }
+
+    // E09: storage moved to a second URL, listed there, then moved
+    // away. Prepare must refuse as rollback (exit 4, no stdout) before
+    // creating anything or writing keys.
+    {
+        let (laptop, _desk, ws, _repo, _url) = scenario();
+        ok(&laptop, &ws, &["snap", "-m", "v1"]);
+        json(&laptop, &ws, &["push"]);
+        let remote1 = laptop.root().join("remote");
+        let remote2 = laptop.root().join("remote2");
+        fs::rename(&remote1, &remote2).unwrap();
+        let url2 = format!("file://{}", remote2.display());
+        ok(&laptop, &ws, &["remote", "add", "store2", &url2]);
+        json(&laptop, &ws, &["refs", "store2"]);
+        let away = laptop.root().join("away");
+        fs::rename(&remote2, &away).unwrap();
+
+        let output = run(&laptop, &ws, &["handoff", "store2", "--prepare"]);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(4), "{stderr}");
+        assert!(
+            output.stdout.is_empty(),
+            "rollback printed on stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!remote2.exists(), "prepare recreated the repository");
+    }
+
+    // E09 apply leg: prepared against a present repository, which then
+    // vanishes. Apply must report rollback (exit 4) before recreating
+    // the repository or writing any key.
+    {
+        let (laptop, _desk, ws, _repo, _url) = scenario();
+        ok(&laptop, &ws, &["snap", "-m", "v1"]);
+        json(&laptop, &ws, &["push"]);
+        let remote1 = laptop.root().join("remote");
+        let remote2 = laptop.root().join("remote2");
+        fs::rename(&remote1, &remote2).unwrap();
+        let url2 = format!("file://{}", remote2.display());
+        ok(&laptop, &ws, &["remote", "add", "store2", &url2]);
+        let prepared = json(&laptop, &ws, &["handoff", "store2", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let away = laptop.root().join("away");
+        fs::rename(&remote2, &away).unwrap();
+
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(4), "{stderr}");
+        assert!(
+            output.stdout.is_empty(),
+            "rollback printed on stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!remote2.exists(), "apply recreated the repository");
+    }
+
+    // E01: a third reader enrolled after prepare must not be published
+    // by apply. The reviewed inventory is what travels, exactly.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let third = TestEnv::new();
+        set_machine_name(&third, "third");
+        let third_key = ok(&third, third.root(), &["key", "show"]);
+        ok(&laptop, &ws, &["key", "add", third_key.trim()]);
+
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("readers changed"), "{stderr}");
+        assert!(
+            !laptop.root().join("remote").join(&repo).exists(),
+            "the refused apply still created the remote"
+        );
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Aborted");
+        assert_eq!(record["reason"], "inputs_changed");
+    }
+
+    // A reader removed after prepare is likewise fresh-review scope:
+    // apply refuses rather than publishing a different set than shown.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let repo_id: tidepack_store::RepoId = repo.parse().unwrap();
+        let keys_dir = tidepack_store::StoreDirs::new(&laptop.paths(), repo_id).keys();
+        let victim = fs::read_dir(&keys_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(&victim).unwrap();
+
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("readers changed"), "{stderr}");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["reason"], "inputs_changed");
+    }
+    // Expiry is rechecked after consent: a plan that expires while
+    // the user reads the prompt refuses before anything is sent.
+    // The prompt needs a real terminal, so this row drives one with
+    // `script` where util-linux provides it.
+    {
+        let script_ok = std::process::Command::new("script")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !script_ok {
+            eprintln!("skipping expiry-at-prompt row: no util-linux script");
+        } else {
+            let (laptop, _desk, ws, repo, _url) = scenario();
+            let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+            let op = prepared["operation_id"].as_str().unwrap().to_owned();
+            let record_path = laptop
+                .paths()
+                .state_dir()
+                .join("operations")
+                .join(&repo)
+                .join(format!("{op}.json"));
+            let mut inner = laptop.command(&tidepack_binary());
+            inner.current_dir(&ws).args(["handoff", "--apply", &op]);
+            let quote = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
+            let shell_cmd = format!(
+                "{} {}",
+                quote(&inner.get_program().to_string_lossy()),
+                inner
+                    .get_args()
+                    .map(|arg| quote(&arg.to_string_lossy()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            let stdout_path = laptop.root().join("apply-expiry.stdout");
+            let mut child = std::process::Command::new("script")
+                .args(["-qec", &shell_cmd, "/dev/null"])
+                .current_dir(&ws)
+                .envs(
+                    inner
+                        .get_envs()
+                        .filter_map(|(key, value)| value.map(|value| (key, value))),
+                )
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::from(
+                    fs::File::create(&stdout_path).unwrap(),
+                ))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let shown = fs::read_to_string(&stdout_path).unwrap_or_default();
+                if shown.contains("give up ownership?") {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "apply never prompted: {shown}"
+                );
+                std::thread::yield_now();
+            }
+            let mut value: Value =
+                serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+            value["expires_at_ms"] = Value::from(1);
+            fs::write(&record_path, serde_json::to_string(&value).unwrap()).unwrap();
+            use std::io::Write;
+            child.stdin.as_mut().unwrap().write_all(b"yes\n").unwrap();
+            let status = child.wait().unwrap();
+            let shown = fs::read_to_string(&stdout_path).unwrap_or_default();
+            assert_eq!(status.code(), Some(1), "{shown}");
+            assert!(shown.contains("expired"), "{shown}");
+            assert!(
+                !laptop.root().join("remote").join(&repo).exists(),
+                "the expired apply still sent"
+            );
+            let record = operation_record(&laptop, &repo, &op);
+            assert_eq!(record["stage"], "Expired");
+        }
+    }
+
+    // A1: the configured destination is swapped while the prompt is
+    // open. Consent bound store A; the swap to B must refuse before
+    // anything is sent anywhere, with the record closed definite.
+    if !script_available() {
+        eprintln!("skipping prompt-drift rows: no util-linux script");
+    } else {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let url_b = format!("file://{}", laptop.root().join("remote-b").display());
+        let (code, shown) = apply_at_prompt(&laptop, &ws, &op, || {
+            ok(&laptop, &ws, &["remote", "remove", "store"]);
+            ok(&laptop, &ws, &["remote", "add", "store", &url_b]);
+        })
+        .unwrap();
+        assert_eq!(code, Some(3), "{shown}");
+        assert!(
+            shown.contains("endpoint changed") || shown.contains("changed since prepare"),
+            "{shown}"
+        );
+        assert!(
+            !laptop.root().join("remote").join(&repo).exists(),
+            "the refused apply wrote to the approved destination"
+        );
+        assert!(
+            !laptop.root().join("remote-b").join(&repo).exists(),
+            "apply published to the unapproved destination"
+        );
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        assert_eq!(record["reason"], "inputs_changed", "{record}");
+    }
+
+    // A1 (record tamper): rewriting the destination inside the
+    // private operation record during the prompt must not transfer
+    // consent to the other configured store.
+    if script_available() {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let url_b = format!("file://{}", laptop.root().join("remote-b").display());
+        ok(&laptop, &ws, &["remote", "add", "store2", &url_b]);
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let record_path = laptop
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op}.json"));
+        let url_b2 = url_b.clone();
+        let (code, shown) = apply_at_prompt(&laptop, &ws, &op, move || {
+            let mut value: Value =
+                serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+            value["remote_name"] = Value::from("store2");
+            value["remote_url"] = Value::from(url_b2);
+            fs::write(&record_path, serde_json::to_string(&value).unwrap()).unwrap();
+        })
+        .unwrap();
+        assert_eq!(code, Some(3), "{shown}");
+        assert!(shown.contains("changed while waiting"), "{shown}");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        assert!(
+            !laptop.root().join("remote-b").join(&repo).exists(),
+            "consent was transferred to the edited destination"
+        );
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        assert_eq!(record["reason"], "inputs_changed", "{record}");
+    }
+
+    // A1: a workspace edit while the prompt is open is not released.
+    if script_available() {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let (code, shown) = apply_at_prompt(&laptop, &ws, &op, || {
+            write_file(&ws, "a.txt", b"edited during the prompt\n");
+        })
+        .unwrap();
+        assert_eq!(code, Some(3), "{shown}");
+        assert!(shown.contains("changed since prepare"), "{shown}");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        assert_eq!(record["reason"], "inputs_changed", "{record}");
+    }
+
+    // A6: removing the remote while the prompt is open refuses before
+    // `Sending` is persisted — the record must not strand in Sending.
+    if script_available() {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let (code, shown) = apply_at_prompt(&laptop, &ws, &op, || {
+            ok(&laptop, &ws, &["remote", "remove", "store"]);
+        })
+        .unwrap();
+        assert_eq!(code, Some(3), "{shown}");
+        assert!(
+            shown.contains("no longer configured") || shown.contains("changed since prepare"),
+            "{shown}"
+        );
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        assert_eq!(record["reason"], "inputs_changed", "{record}");
+    }
+
+    // A4: choosing Claude does not exempt Codex bytes from review:
+    // appending a complete Codex record after prepare refuses apply.
+    {
+        let laptop = TestEnv::new();
+        let desk = TestEnv::new();
+        set_machine_name(&laptop, "laptop");
+        set_machine_name(&desk, "desk");
+        let ws = laptop.workspace("shop-api");
+        write_file(&ws, "a.txt", b"one\n");
+        let sid = "44444444-4444-4444-4444-444444444444";
+        let codex_id = "55555555-5555-5555-5555-555555555555";
+        claude_session(&laptop, &ws, sid);
+        let codex_file = codex_session(&laptop, &ws, codex_id);
+        let started = json(&laptop, &ws, &["init"]);
+        let repo = started["repository"].as_str().unwrap().to_owned();
+        let desk_key = ok(&desk, desk.root(), &["key", "show"]);
+        ok(&laptop, &ws, &["key", "add", desk_key.trim()]);
+        let url = format!("file://{}", laptop.root().join("remote").display());
+        ok(&laptop, &ws, &["remote", "add", "store", &url]);
+        let prepared = json(
+            &laptop,
+            &ws,
+            &[
+                "handoff",
+                "store",
+                "--prepare",
+                "--agent",
+                "claude",
+                "--session",
+                sid,
+            ],
+        );
+        assert_eq!(prepared["sessions_total"], 2, "{prepared}");
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let mut grown = fs::read(&codex_file).unwrap();
+        grown.extend_from_slice(b"{\"type\":\"message\",\"payload\":{}}\n");
+        fs::write(&codex_file, &grown).unwrap();
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("changed since prepare"), "{stderr}");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        assert_eq!(record["reason"], "inputs_changed", "{record}");
+    }
+
+    // A5: an incomplete last line is evidence, not readiness. Ready
+    // names it as a blocker, prepare surfaces it as a warning, and
+    // after release the equal refs still do not read remote_matches.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let sid = "66666666-6666-6666-6666-666666666666";
+        let folder = laptop
+            .paths()
+            .claude_config_dir()
+            .join("projects")
+            .join(encode_for_test(&ws));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join(format!("{sid}.jsonl")),
+            format!(
+                "{{\"sessionId\":\"{sid}\",\"cwd\":\"{}\",\"type\":\"user\"}}\n{{\"type\":\"user\",\"message\":{{\"content\":\"cut of",
+                ws.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let ready = json(&laptop, &ws, &["ready", "store"]);
+        assert_eq!(ready["session"]["partial_tail"], true, "{ready}");
+        assert!(
+            ready["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["reason"] == "session_partial_tail"),
+            "{ready}"
+        );
+        let prepared = json(
+            &laptop,
+            &ws,
+            &[
+                "handoff",
+                "store",
+                "--prepare",
+                "--agent",
+                "claude",
+                "--session",
+                sid,
+            ],
+        );
+        assert_eq!(prepared["session_partial_tail"], true, "{prepared}");
+        assert!(
+            prepared["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w == "session_partial_tail"),
+            "{prepared}"
+        );
+        let shown = ok(
+            &laptop,
+            &ws,
+            &[
+                "handoff",
+                "store",
+                "--prepare",
+                "--agent",
+                "claude",
+                "--session",
+                sid,
+            ],
+        );
+        assert!(shown.contains("last turn may be incomplete"), "{shown}");
+        assert!(!shown.contains("(complete"), "{shown}");
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let applied = json_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        assert_eq!(applied["released"], true, "{applied}");
+        let ready = json(&laptop, &ws, &["ready", "store"]);
+        assert_eq!(ready["remote"]["state"], "matches", "{ready}");
+        assert_ne!(ready["state"], "remote_matches", "{ready}");
+        assert!(
+            ready["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["reason"] == "session_partial_tail"),
+            "{ready}"
+        );
+        let _ = repo;
+    }
+
+    // A5 (settling): a complete but just-written transcript is not
+    // proven settled: ready names `session_settling` and does not
+    // report `remote_matches`, even with equal refs and no partial tail.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let sid = "77777777-7777-7777-7777-777777777777";
+        let session_file = claude_session(&laptop, &ws, sid);
+        let prepared = json(
+            &laptop,
+            &ws,
+            &[
+                "handoff",
+                "store",
+                "--prepare",
+                "--agent",
+                "claude",
+                "--session",
+                sid,
+            ],
+        );
+        assert_eq!(prepared["session_partial_tail"], false, "{prepared}");
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let applied = json_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        assert_eq!(applied["released"], true, "{applied}");
+        let ready = json(&laptop, &ws, &["ready", "store"]);
+        assert_eq!(ready["remote"]["state"], "matches", "{ready}");
+        let created = ready["local"]["created_at_ms"].as_u64().unwrap();
+        // Pin the mtime to the snapshot instant: settling (within ten
+        // seconds) without newer-than-snapshot or a partial tail.
+        set_mtime(
+            &session_file,
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(created),
+        );
+        let ready = json(&laptop, &ws, &["ready", "store"]);
+        assert_eq!(ready["session"]["settling"], true, "{ready}");
+        assert_eq!(ready["session"]["partial_tail"], false, "{ready}");
+        assert_eq!(ready["remote"]["state"], "matches", "{ready}");
+        assert_ne!(ready["state"], "remote_matches", "{ready}");
+        assert!(
+            ready["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["reason"] == "session_settling"),
+            "{ready}"
+        );
+        let _ = repo;
+    }
+
+    // A6: a record dated in the future (clock skew) is not applied,
+    // and operation show does not recommend apply for it or for an
+    // expired Prepared record.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let record_path = laptop
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op}.json"));
+        let mut value: Value =
+            serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+        let created = value["created_at_ms"].as_u64().unwrap();
+        let expires = value["expires_at_ms"].as_u64().unwrap();
+        value["created_at_ms"] = Value::from(created + 3_600_000);
+        value["expires_at_ms"] = Value::from(expires + 3_600_000);
+        fs::write(&record_path, serde_json::to_string(&value).unwrap()).unwrap();
+        let shown = json(&laptop, &ws, &["operation", "show", &op]);
+        assert_ne!(shown["next_action"], "apply", "{shown}");
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("future"), "{stderr}");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+        // And an expired Prepared record is not recommended either.
+        value["created_at_ms"] = Value::from(created);
+        value["expires_at_ms"] = Value::from(1);
+        fs::write(&record_path, serde_json::to_string(&value).unwrap()).unwrap();
+        let shown = json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(shown["next_action"], "prepare", "{shown}");
+    }
+
+    // B3: a second apply after release reports the released stage
+    // truthfully — never expiry logic on a terminal record (which
+    // panicked on the illegal transition), and never "nothing was
+    // sent" about a handoff that already landed.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let applied = json_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        assert_eq!(applied["released"], true, "{applied}");
+        let record_path = laptop
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op}.json"));
+        let mut value: Value =
+            serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+        value["expires_at_ms"] = Value::from(1);
+        fs::write(&record_path, serde_json::to_string(&value).unwrap()).unwrap();
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("already Released"), "{stderr}");
+        assert!(!stderr.contains("expired"), "{stderr}");
+        assert!(!stderr.contains("nothing was sent"), "{stderr}");
+        assert_eq!(operation_record(&laptop, &repo, &op)["stage"], "Released");
+    }
+
+    // A record written before policy binding existed cannot be
+    // applied: it needs a fresh prepare with complete consent inputs.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let record_path = laptop
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op}.json"));
+        let mut value: Value =
+            serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+        value.as_object_mut().unwrap().remove("policy_digest");
+        value["v"] = Value::from(1);
+        fs::write(&record_path, serde_json::to_string(&value).unwrap()).unwrap();
+
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("prepare` again"), "{stderr}");
+        assert!(!laptop.root().join("remote").join(&repo).exists());
+    }
+
+    // A remote that cannot even be read (storage is read-only, and
+    // opening it writes its index) refuses apply before consent:
+    // the plan stays Prepared and usable, nothing is sent.
+    {
+        let (laptop, _desk, ws, repo, url) = scenario();
+        ok(&laptop, &ws, &["snap", "-m", "v1"]);
+        json(&laptop, &ws, &["push"]);
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let before = main_ref(&laptop, &ws);
+        let remote_dir = laptop.root().join("remote");
+        fn readonly(dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o555));
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    readonly(&path);
+                } else {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o444));
+                }
+            }
+        }
+        fn writable(dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    writable(&path);
+                } else {
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+                }
+            }
+        }
+        readonly(&remote_dir);
+        let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], "yes");
+        writable(&remote_dir);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(
+            !stderr.contains("give up ownership?"),
+            "consent was consumed for an unreadable remote: {stderr}"
+        );
+        let record = operation_record(&laptop, &repo, &op);
+        assert_eq!(record["stage"], "Prepared", "{record} stderr={stderr}");
+        assert_eq!(main_ref(&laptop, &ws), before);
+        let _ = url;
+    }
+    // Malformed operation ids are usage errors before any path is
+    // constructed; crafted records that break record semantics are
+    // refused by name and never acted on.
+    {
+        let (laptop, _desk, ws, repo, _url) = scenario();
+        for bad in ["../escape", "XYZ", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"] {
+            let shown = run(&laptop, &ws, &["operation", "show", bad]);
+            assert_eq!(
+                shown.status.code(),
+                Some(2),
+                "{bad}: {}",
+                String::from_utf8_lossy(&shown.stderr)
+            );
+            let applied = run(&laptop, &ws, &["handoff", "--apply", bad]);
+            assert_eq!(
+                applied.status.code(),
+                Some(2),
+                "{bad}: {}",
+                String::from_utf8_lossy(&applied.stderr)
+            );
+        }
+
+        let prepared = json(&laptop, &ws, &["handoff", "store", "--prepare"]);
+        let op = prepared["operation_id"].as_str().unwrap().to_owned();
+        let record_path = laptop
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op}.json"));
+        let original = fs::read_to_string(&record_path).unwrap();
+        let breakers: Vec<(&str, RecordBreaker)> = vec![
+            ("stage/direction mismatch", |value: &mut Value| {
+                value["stage"] = Value::from("Claiming");
+            }),
+            ("unknown reason", |value: &mut Value| {
+                value["reason"] = Value::from("made_up");
+            }),
+            ("malformed session selection", |value: &mut Value| {
+                value["session"] = serde_json::json!({ "agent": "bogus", "id": "sid-1" });
+            }),
+            ("corrupt checkout encoding", |value: &mut Value| {
+                value["checkout"]["path_b64"] = Value::from("!!!");
+            }),
+            ("side-ref guided send", |value: &mut Value| {
+                value["ref_name"] = Value::from("main@laptop-1");
+            }),
+            ("bad snapshot id", |value: &mut Value| {
+                value["snapshot"] = Value::from("xyz");
+            }),
+        ];
+        for (label, break_it) in breakers {
+            let mut value: Value = serde_json::from_str(&original).unwrap();
+            break_it(&mut value);
+            fs::write(&record_path, serde_json::to_string(&value).unwrap()).unwrap();
+            let shown = run(&laptop, &ws, &["operation", "show", &op]);
+            let stderr = String::from_utf8_lossy(&shown.stderr).into_owned();
+            assert_eq!(shown.status.code(), Some(1), "{label}: {stderr}");
+            assert!(
+                stderr.contains("cannot read local state"),
+                "{label}: {stderr}"
+            );
+            assert!(stderr.contains(&op), "{label}: {stderr}");
+            fs::write(&record_path, &original).unwrap();
+        }
+        // The restored record applies normally again.
+        let shown = json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(shown["stage"], "prepared");
+    }
 }
 
 #[test]
@@ -1647,6 +2906,120 @@ fn resume_refuses_live_owner() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(stderr.contains("desk"), "{stderr}");
+
+    // Asking too early must not spoil the way home: the refused attempt
+    // is closed, and the first resume after the desk hands back works.
+    let record = only_receive_record(&laptop, &repo_id);
+    assert_eq!(record["stage"], "Aborted", "{record}");
+    assert_eq!(record["reason"], "conflict", "{record}");
+    let op_id = record["id"].as_str().unwrap();
+    let shown = json(&laptop, &lap_ws, &["operation", "show", op_id]);
+    assert_eq!(shown["next_action"], "resume", "{shown}");
+    write_file(&desk_ws, "a.txt", b"desk work\n");
+    json(&desk, &desk_ws, &["handoff", "store"]);
+    let home = json(
+        &laptop,
+        &lap_ws,
+        &["resume", "shop-api", "--from", &url, "--to", "."],
+    );
+    assert!(home["saved_ref"].is_null(), "{home}");
+    assert_eq!(fs::read(lap_ws.join("a.txt")).unwrap(), b"desk work\n");
+}
+
+/// The single receive record this machine keeps for `repo_id`.
+fn only_receive_record(env: &TestEnv, repo_id: &str) -> Value {
+    let dir = env.paths().state_dir().join("operations").join(repo_id);
+    let mut found: Vec<Value> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .map(|entry| serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap())
+        .filter(|record: &Value| record["direction"] == "Receive")
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.pop().unwrap()
+}
+
+/// The retry the refusal asks for: it saves `late` on a side ref, then
+/// restores the folder.
+fn resume_saves_late_edit(env: &TestEnv, ws: &Path, late: &[u8], row: &str) {
+    let resumed = json(env, env.root(), &["resume", "shop-api"]);
+    let saved = resumed["saved_ref"].as_str().unwrap().to_owned();
+    assert_eq!(fs::read(ws.join("a.txt")).unwrap(), b"one\n", "{row}");
+    let recovered = env.root().join("late-edit");
+    ok(
+        env,
+        ws,
+        &["fork", "late", &saved, "--to", recovered.to_str().unwrap()],
+    );
+    assert_eq!(fs::read(recovered.join("a.txt")).unwrap(), late, "{row}");
+}
+
+/// Pause `child`. False when it finished first: the race was missed, and
+/// the caller sets its scenario up again.
+fn stop_child(child: &mut std::process::Child) -> bool {
+    let pid = child.id().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-STOP", pid.as_str()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Confirm the stop actually landed before the test edits files.
+    let stat_path = format!("/proc/{pid}/stat");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match fs::read_to_string(&stat_path) {
+            Ok(stat) => {
+                let state = stat.rsplit(')').next().unwrap_or("").trim();
+                if state.starts_with('T') {
+                    return true;
+                }
+                if state.starts_with('Z') {
+                    child.wait().unwrap();
+                    return false;
+                }
+            }
+            Err(error) => panic!("cannot read the state of child {pid}: {error}"),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child {pid} did not stop"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// A spawned resume held with SIGSTOP until the test releases it, so a
+/// late edit can land at a chosen point without sleeps or test seams.
+struct Suspended(Option<std::process::Child>);
+
+impl Suspended {
+    fn resume_and_wait(&mut self) -> std::process::ExitStatus {
+        let pid = self.0.as_ref().unwrap().id().to_string();
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-CONT", pid.as_str()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        self.0.take().unwrap().wait().unwrap()
+    }
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let pid = child.id().to_string();
+            let _ = std::process::Command::new("kill")
+                .args(["-CONT", pid.as_str()])
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 #[test]
@@ -1808,6 +3181,482 @@ fn resume_reuses_existing_checkout() {
         "{placed}"
     );
     assert!(!placed.contains("local divergent"), "{placed}");
+
+    // Late edits after the dirty checkout was saved are detected against
+    // that saved baseline before claiming: the edit is preserved, the
+    // remote tuple is untouched, and the saved snapshot still forks.
+    // The second row restores the file's mtime after a same-length edit;
+    // only comparing bytes catches it.
+    let mut missed = 0;
+    for restore_mtime in [false, true] {
+        loop {
+            let laptop3 = TestEnv::new();
+            let desk3 = TestEnv::new();
+            set_machine_name(&laptop3, "laptop");
+            set_machine_name(&desk3, "desk");
+            let ws3 = laptop3.workspace("shop-api");
+            write_file(&ws3, "a.txt", b"one\n");
+            // A wide tree makes the receiver's pull/planning long enough
+            // that the SIGSTOP reliably lands after the save, before the
+            // claim, even under full-suite load.
+            for n in 0..1200 {
+                write_file(&ws3, &format!("dir/f{n}.txt"), b"x\n");
+            }
+            let started3 = json(&laptop3, &ws3, &["init"]);
+            let repo3 = started3["repository"].as_str().unwrap().to_owned();
+            let desk3_key = ok(&desk3, desk3.root(), &["key", "show"]);
+            ok(&laptop3, &ws3, &["key", "add", desk3_key.trim()]);
+            let url3 = format!("file://{}", laptop3.root().join("remote").display());
+            ok(&laptop3, &ws3, &["remote", "add", "store", &url3]);
+            ok(&laptop3, &ws3, &["snap", "-m", "v1"]);
+            json(&laptop3, &ws3, &["push"]);
+            let desk3_ws = desk3.workspace("shop-api-desk");
+            ok(
+                &desk3,
+                desk3.root(),
+                &[
+                    "resume",
+                    &repo3,
+                    "--from",
+                    &url3,
+                    "--to",
+                    &desk3_ws.to_string_lossy(),
+                ],
+            );
+            write_file(&desk3_ws, "a.txt", b"desk dirty\n");
+            let row = format!("restore_mtime={restore_mtime}");
+            let ref_before3 = main_ref(&laptop3, &ws3);
+
+            let identity3 =
+                tidepack_store::load_or_create_identity(desk3.paths().config_dir()).unwrap();
+            let repo3_id: tidepack_store::RepoId = repo3.parse().unwrap();
+            let store3 =
+                tidepack_store::Store::open(&desk3.paths(), repo3_id, &[Box::new(identity3)])
+                    .unwrap();
+            let known: std::collections::HashSet<String> = store3
+                .db()
+                .list_refs(store3.crypto())
+                .unwrap()
+                .iter()
+                .map(|state| state.name.as_str().to_owned())
+                .collect();
+
+            let stdout3 = desk3.root().join("resume3.stdout");
+            let stderr3 = desk3.root().join("resume3.stderr");
+            let mut command3 = desk3.command(&tidepack_binary());
+            command3
+                .current_dir(desk3.root())
+                .args(["resume", "shop-api"])
+                .stdout(std::process::Stdio::from(
+                    fs::File::create(&stdout3).unwrap(),
+                ))
+                .stderr(std::process::Stdio::from(
+                    fs::File::create(&stderr3).unwrap(),
+                ));
+            let mut child3 = command3.spawn().unwrap();
+            let deadline3 = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let saved3 = loop {
+                let found = store3
+                    .db()
+                    .list_refs(store3.crypto())
+                    .unwrap()
+                    .into_iter()
+                    .find(|state| !known.contains(state.name.as_str()))
+                    .map(|state| state.name.as_str().to_owned());
+                if let Some(name) = found {
+                    break name;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline3,
+                    "{row}: the dirty checkout was never saved"
+                );
+                std::thread::yield_now();
+            };
+            if !stop_child(&mut child3) {
+                missed += 1;
+                assert!(missed < 10, "the receiver always finished before the edit");
+                continue;
+            }
+            let mut child3 = Suspended(Some(child3));
+
+            let a3 = desk3_ws.join("a.txt");
+            let mtime3 = fs::metadata(&a3).unwrap().modified().unwrap();
+            let late3: &[u8] = if restore_mtime {
+                b"late edit!\n"
+            } else {
+                b"late edit\n"
+            };
+            fs::write(&a3, late3).unwrap();
+            if restore_mtime {
+                set_mtime(&a3, mtime3);
+            }
+
+            let status3 = child3.resume_and_wait();
+            let err3 = fs::read_to_string(&stderr3).unwrap_or_default();
+            assert_eq!(status3.code(), Some(3), "{row}: {err3}");
+            assert!(err3.contains("changed after it was saved"), "{row}: {err3}");
+            assert_eq!(main_ref(&laptop3, &ws3), ref_before3, "{row}");
+            assert_eq!(fs::read(&a3).unwrap(), late3, "{row}");
+            let recovered3 = desk3.root().join("pre-resume3");
+            ok(
+                &desk3,
+                &desk3_ws,
+                &[
+                    "fork",
+                    "saved",
+                    &saved3,
+                    "--to",
+                    recovered3.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(
+                fs::read(recovered3.join("a.txt")).unwrap(),
+                b"desk dirty\n",
+                "{row}"
+            );
+            resume_saves_late_edit(&desk3, &desk3_ws, late3, &row);
+            break;
+        }
+    }
+
+    // An edit landing after the claim but before the restore is stopped
+    // by the same baseline comparison, with the edit left in place.
+    loop {
+        let laptop4 = TestEnv::new();
+        let desk4 = TestEnv::new();
+        set_machine_name(&laptop4, "laptop");
+        set_machine_name(&desk4, "desk");
+        let ws4 = laptop4.workspace("shop-api");
+        write_file(&ws4, "a.txt", b"one\n");
+        write_file(&ws4, "b.txt", b"two\n");
+        for n in 0..1200 {
+            write_file(&ws4, &format!("dir/f{n}.txt"), b"x\n");
+        }
+        let started4 = json(&laptop4, &ws4, &["init"]);
+        let repo4 = started4["repository"].as_str().unwrap().to_owned();
+        let desk4_key = ok(&desk4, desk4.root(), &["key", "show"]);
+        ok(&laptop4, &ws4, &["key", "add", desk4_key.trim()]);
+        let url4 = format!("file://{}", laptop4.root().join("remote").display());
+        ok(&laptop4, &ws4, &["remote", "add", "store", &url4]);
+        ok(&laptop4, &ws4, &["snap", "-m", "v1"]);
+        json(&laptop4, &ws4, &["push"]);
+        let desk4_ws = desk4.workspace("shop-api-desk");
+        ok(
+            &desk4,
+            desk4.root(),
+            &[
+                "resume",
+                &repo4,
+                "--from",
+                &url4,
+                "--to",
+                &desk4_ws.to_string_lossy(),
+            ],
+        );
+        write_file(&desk4_ws, "a.txt", b"desk dirty\n");
+
+        let identity4 =
+            tidepack_store::load_or_create_identity(desk4.paths().config_dir()).unwrap();
+        let repo4_id: tidepack_store::RepoId = repo4.parse().unwrap();
+        let store4 =
+            tidepack_store::Store::open(&desk4.paths(), repo4_id, &[Box::new(identity4)]).unwrap();
+        let main4 = tidepack_core::RefName::parse("main").unwrap();
+        let version4 = store4
+            .db()
+            .read_ref(&main4, store4.crypto())
+            .unwrap()
+            .unwrap()
+            .version;
+
+        let stdout4 = desk4.root().join("resume4.stdout");
+        let stderr4 = desk4.root().join("resume4.stderr");
+        let mut command4 = desk4.command(&tidepack_binary());
+        command4
+            .current_dir(desk4.root())
+            .args(["resume", "shop-api"])
+            .stdout(std::process::Stdio::from(
+                fs::File::create(&stdout4).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                fs::File::create(&stderr4).unwrap(),
+            ));
+        let mut child4 = command4.spawn().unwrap();
+        let deadline4 = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let now = store4
+                .db()
+                .read_ref(&main4, store4.crypto())
+                .unwrap()
+                .map(|state| state.version);
+            if now.is_some_and(|version| version != version4) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline4,
+                "the receiver never reached its claim"
+            );
+            std::thread::yield_now();
+        }
+        if !stop_child(&mut child4) {
+            missed += 1;
+            assert!(missed < 10, "the receiver always finished before the edit");
+            continue;
+        }
+        let mut child4 = Suspended(Some(child4));
+        // A second resume meanwhile stops at once: two of them would
+        // each claim, and leave the folder with two unfinished records.
+        let second = run(&desk4, desk4.root(), &["resume", "shop-api"]);
+        let second_err = String::from_utf8_lossy(&second.stderr).into_owned();
+        assert_eq!(second.status.code(), Some(6), "{second_err}");
+        assert!(second_err.contains("another resume"), "{second_err}");
+        write_file(&desk4_ws, "a.txt", b"after claim edit\n");
+
+        let status4 = child4.resume_and_wait();
+        let err4 = fs::read_to_string(&stderr4).unwrap_or_default();
+        assert_eq!(status4.code(), Some(3), "{err4}");
+        // Two guards can legitimately stop this edit depending on
+        // where the SIGSTOP landed: the baseline comparison before
+        // replacement, or guarded restore preserving the displaced
+        // bytes under a kept name. Either way the exit is 3 and the
+        // edited bytes survive intact somewhere in the workspace.
+        assert!(
+            err4.contains("changed after it was saved") || err4.contains("kept at"),
+            "{err4}"
+        );
+        let preserved = fs::read_dir(&desk4_ws)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".tidepack-kept-"))
+            })
+            .any(|path| fs::read(&path).is_ok_and(|bytes| bytes == b"after claim edit\n"));
+        assert!(
+            preserved || fs::read(desk4_ws.join("a.txt")).unwrap() == b"after claim edit\n",
+            "the after-claim edit was lost: {err4}"
+        );
+        assert_eq!(fs::read(desk4_ws.join("b.txt")).unwrap(), b"two\n");
+        // Whichever guard stopped it, the hinted retry finishes.
+        json(&desk4, desk4.root(), &["resume", "shop-api"]);
+        assert_eq!(fs::read(desk4_ws.join("a.txt")).unwrap(), b"one\n");
+        break;
+    }
+
+    // A brand-new target binds as absent: a file created there after
+    // the receiver bound the empty folder but before its claim is
+    // detected before ownership moves.
+    loop {
+        let laptop5 = TestEnv::new();
+        let desk5 = TestEnv::new();
+        set_machine_name(&laptop5, "laptop");
+        set_machine_name(&desk5, "desk");
+        let ws5 = laptop5.workspace("shop-api");
+        write_file(&ws5, "a.txt", b"one\n");
+        // A wide tree makes the receiver's pre-claim planning long
+        // enough to stop deterministically after it bound the folder.
+        for n in 0..1200 {
+            write_file(&ws5, &format!("dir/f{n}.txt"), b"x\n");
+        }
+        let started5 = json(&laptop5, &ws5, &["init"]);
+        let repo5 = started5["repository"].as_str().unwrap().to_owned();
+        let desk5_key = ok(&desk5, desk5.root(), &["key", "show"]);
+        ok(&laptop5, &ws5, &["key", "add", desk5_key.trim()]);
+        let url5 = format!("file://{}", laptop5.root().join("remote").display());
+        ok(&laptop5, &ws5, &["remote", "add", "store", &url5]);
+        ok(&laptop5, &ws5, &["snap", "-m", "v1"]);
+        json(&laptop5, &ws5, &["push"]);
+        let ref_before5 = main_ref(&laptop5, &ws5);
+        let desk5_ws = desk5.root().join("ws").join("copy-new");
+
+        let stdout5 = desk5.root().join("resume5.stdout");
+        let stderr5 = desk5.root().join("resume5.stderr");
+        let mut command5 = desk5.command(&tidepack_binary());
+        command5
+            .current_dir(desk5.root())
+            .args([
+                "resume",
+                &repo5,
+                "--from",
+                &url5,
+                "--to",
+                &desk5_ws.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::from(
+                fs::File::create(&stdout5).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                fs::File::create(&stderr5).unwrap(),
+            ));
+        let mut child5 = command5.spawn().unwrap();
+        let deadline5 = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if desk5_ws.exists() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline5,
+                "the receiver never created the target folder"
+            );
+            std::thread::yield_now();
+        }
+        if !stop_child(&mut child5) {
+            missed += 1;
+            assert!(missed < 10, "the receiver always finished before the edit");
+            continue;
+        }
+        let mut child5 = Suspended(Some(child5));
+        write_file(&desk5_ws, "a.txt", b"created meanwhile\n");
+
+        let status5 = child5.resume_and_wait();
+        let err5 = fs::read_to_string(&stderr5).unwrap_or_default();
+        assert_eq!(status5.code(), Some(3), "{err5}");
+        assert!(err5.contains("changed after it was saved"), "{err5}");
+        assert_eq!(main_ref(&laptop5, &ws5), ref_before5);
+        assert_eq!(
+            fs::read(desk5_ws.join("a.txt")).unwrap(),
+            b"created meanwhile\n"
+        );
+        break;
+    }
+
+    // Restore losses are preflighted before claiming: an excluded file
+    // inside a folder the incoming snapshot deletes refuses the resume
+    // under both force modes, with ownership and bytes untouched.
+    for force in [false, true] {
+        let laptop6 = TestEnv::new();
+        let desk6 = TestEnv::new();
+        set_machine_name(&laptop6, "laptop");
+        set_machine_name(&desk6, "desk");
+        let ws6 = laptop6.workspace("shop-api");
+        write_file(&ws6, "a.txt", b"one\n");
+        write_file(&ws6, "notes/tracked.txt", b"tracked\n");
+        let started6 = json(&laptop6, &ws6, &["init"]);
+        let repo6 = started6["repository"].as_str().unwrap().to_owned();
+        let desk6_key = ok(&desk6, desk6.root(), &["key", "show"]);
+        ok(&laptop6, &ws6, &["key", "add", desk6_key.trim()]);
+        let url6 = format!("file://{}", laptop6.root().join("remote").display());
+        ok(&laptop6, &ws6, &["remote", "add", "store", &url6]);
+        ok(&laptop6, &ws6, &["snap", "-m", "v1"]);
+        json(&laptop6, &ws6, &["push"]);
+        let desk6_ws = desk6.workspace("shop-api-desk");
+        ok(
+            &desk6,
+            desk6.root(),
+            &[
+                "resume",
+                &repo6,
+                "--from",
+                &url6,
+                "--to",
+                &desk6_ws.to_string_lossy(),
+            ],
+        );
+        write_file(&desk6_ws, "notes/.env", b"SECRET=1\n");
+        ok(&laptop6, &ws6, &["take", "store", "--force"]);
+        fs::remove_dir_all(ws6.join("notes")).unwrap();
+        ok(&laptop6, &ws6, &["snap", "-m", "v2"]);
+        json(&laptop6, &ws6, &["handoff", "store"]);
+        let ref_before6 = main_ref(&laptop6, &ws6);
+        let row6 = format!("force={force}");
+
+        let mut args6 = vec![
+            "resume".to_string(),
+            repo6.clone(),
+            "--from".to_string(),
+            url6.clone(),
+            "--to".to_string(),
+            desk6_ws.to_string_lossy().into_owned(),
+        ];
+        if force {
+            args6.push("--force".to_string());
+        }
+        let blocked6 = run(
+            &desk6,
+            desk6.root(),
+            &args6.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let err6 = String::from_utf8_lossy(&blocked6.stderr).into_owned();
+        assert_eq!(blocked6.status.code(), Some(1), "{row6}: {err6}");
+        assert!(err6.contains(".env"), "{row6}: {err6}");
+        assert_eq!(main_ref(&laptop6, &ws6), ref_before6, "{row6}");
+        assert_eq!(
+            fs::read(desk6_ws.join("notes/.env")).unwrap(),
+            b"SECRET=1\n",
+            "{row6}"
+        );
+        assert_eq!(
+            fs::read(desk6_ws.join("a.txt")).unwrap(),
+            b"one\n",
+            "{row6}"
+        );
+    }
+}
+
+#[test]
+fn resume_refuses_unsupported_session_target() {
+    // A directory at a transcript's destination is unsupported: it can
+    // never be replaced by a file, so `--force` must not authorize it.
+    // Preflight runs from the captured files even without a manifest.
+    for (force, drop_manifest) in [(false, false), (true, false), (false, true), (true, true)] {
+        let laptop = TestEnv::new();
+        let desk = TestEnv::new();
+        set_machine_name(&laptop, "laptop");
+        set_machine_name(&desk, "desk");
+        let ws = laptop.workspace("shop-api");
+        write_file(&ws, "a.txt", b"one\n");
+        claude_session(&laptop, &ws, "sid-1");
+        let started = json(&laptop, &ws, &["init"]);
+        let repo = started["repository"].as_str().unwrap().to_owned();
+        let desk_key = ok(&desk, desk.root(), &["key", "show"]);
+        ok(&laptop, &ws, &["key", "add", desk_key.trim()]);
+        let url = format!("file://{}", laptop.root().join("remote").display());
+        ok(&laptop, &ws, &["remote", "add", "store", &url]);
+        ok(&laptop, &ws, &["snap", "-m", "seed"]);
+        ok(&laptop, &ws, &["push"]);
+        if drop_manifest {
+            drop_manifest_from_head(&laptop, &repo);
+            ok(&laptop, &ws, &["push"]);
+        }
+        let before = main_ref(&laptop, &ws);
+
+        let desk_ws = desk.workspace("shop-api-desk");
+        let projects = desk
+            .paths()
+            .claude_config_dir()
+            .join("projects")
+            .join(encode_for_test(&desk_ws));
+        let target = projects.join("sid-1.jsonl");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep\n").unwrap();
+
+        let mut args = vec![
+            "resume".to_string(),
+            repo.clone(),
+            "--from".to_string(),
+            url.clone(),
+            "--to".to_string(),
+            desk_ws.to_string_lossy().into_owned(),
+        ];
+        if force {
+            args.push("--force".to_string());
+        }
+        let output = run(
+            &desk,
+            desk.root(),
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let row = format!("force={force} drop_manifest={drop_manifest}");
+        assert_eq!(output.status.code(), Some(3), "{row}: {stderr}");
+        assert!(stderr.contains("cannot be imported"), "{row}: {stderr}");
+        assert_eq!(main_ref(&laptop, &ws), before, "{row}: the refusal claimed");
+        assert!(
+            !desk_ws.join("a.txt").exists(),
+            "{row}: the refusal restored files"
+        );
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep\n");
+    }
 }
 
 #[test]

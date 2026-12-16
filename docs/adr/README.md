@@ -37,3 +37,4 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0023](0023-local-workflow-state-is-plain-json.md) | Local workflow state is plain private JSON, not sealed records | Accepted |
 | [0024](0024-pairing-trust-is-the-verified-ssh-connection.md) | Pairing trust is the verified SSH connection | Accepted |
 | [0025](0025-reviewed-handoff-operations.md) | Reviewed handoff operations are local records bound to expected remote state | Accepted |
+| [0026](0026-prepared-key-enrollment.md) | Key enrollment prepares first and binds the exact prepared wrap before publication | Accepted |

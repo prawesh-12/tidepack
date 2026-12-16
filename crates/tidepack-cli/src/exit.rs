@@ -32,6 +32,10 @@ impl Hinted {
         Self::with_code(USAGE, message, hint)
     }
 
+    pub fn busy(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
+        Self::with_code(BUSY, message, hint)
+    }
+
     pub fn conflict(message: impl Into<String>, hint: impl Into<String>) -> anyhow::Error {
         Self::with_code(CONFLICT, message, hint)
     }
@@ -153,6 +157,10 @@ fn sync_hint(error: &SyncError) -> Option<String> {
         SyncError::RemoteMoved { .. } => {
             "prepare or resume again from fresh instructions against the current ref".to_owned()
         }
+        SyncError::Published { .. } => "the remote accepted the change; run `tidepack pull` to \
+             repair this machine's record, then check the operation with \
+             `tidepack operation show --refresh`"
+            .to_owned(),
         SyncError::Fenced { side_ref, .. } => match side_ref {
             Some(side) => format!(
                 "nothing is lost. `tidepack pull` gets the new owner's work, `tidepack diff {side}` \
@@ -200,6 +208,17 @@ fn sync_hint(error: &SyncError) -> Option<String> {
         },
         _ => return None,
     })
+}
+
+/// Re-wrap an error with extra hint text, preserving its exit class
+/// and any hint it already carries.
+pub fn with_appended_hint(error: anyhow::Error, extra: &str) -> anyhow::Error {
+    let code = exit_code(&error);
+    let hint = hint(&error).map_or_else(
+        || extra.to_string(),
+        |existing| format!("{existing}; {extra}"),
+    );
+    Hinted::with_code(code, error.to_string(), hint)
 }
 
 pub fn exit_code(error: &anyhow::Error) -> u8 {

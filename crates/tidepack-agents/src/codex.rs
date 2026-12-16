@@ -86,6 +86,10 @@ impl SessionAdapter for CodexAdapter {
         AgentKind::Codex
     }
 
+    fn program_name(&self) -> &str {
+        &self.program
+    }
+
     fn detect(&self) -> Option<AgentInstall> {
         detect(AgentKind::Codex, &self.home, &self.program)
     }
@@ -214,6 +218,27 @@ impl SessionAdapter for CodexAdapter {
             Path::new("sessions"),
             &self.placed(files, old_ws, new_ws),
         ))
+    }
+
+    fn owns_file(&self, id: &str, rel: &[u8]) -> bool {
+        rel.ends_with(format!("-{id}.jsonl").as_bytes())
+    }
+
+    fn session_format_known(&self, id: &str, group: &SessionFiles) -> bool {
+        let Some(rel) = group.files.iter().find(|rel| self.owns_file(id, rel)) else {
+            return false;
+        };
+        match read_session_file(&self.home, &group.root, rel) {
+            Ok(Some(bytes)) => codex_format_known(&bytes),
+            _ => false,
+        }
+    }
+
+    fn primary_format_known(&self, id: &str, files: &[&CapturedFile]) -> bool {
+        let suffix = format!("-{id}.jsonl");
+        files
+            .iter()
+            .any(|file| file.path.ends_with(suffix.as_bytes()) && codex_format_known(&file.bytes))
     }
 
     fn resume_command(&self, session_id: &str) -> Vec<String> {

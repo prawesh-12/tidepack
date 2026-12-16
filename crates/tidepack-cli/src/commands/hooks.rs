@@ -335,12 +335,23 @@ fn recent_events(
         return Vec::new();
     };
     let root_bytes = workspace.root.as_os_str().as_encoded_bytes();
+    let now_ms = tidepack_store::store::now_ms();
     let mut events = Vec::new();
     for agent in ["claude", "codex"] {
-        let Ok(Some(file)) =
-            crate::state::read_hook_health(&context.paths, &repo_id, &machine.id, agent)
-        else {
-            continue;
+        let file = match crate::state::read_hook_health(
+            &context.paths,
+            &repo_id,
+            &machine.id,
+            agent,
+        ) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(error) => {
+                context.out.warn(format!(
+                    "hook health evidence for {agent} could not be read ({error}); treating it as unknown"
+                ));
+                continue;
+            }
         };
         for entry in &file.entries {
             let Ok(decoded) = BASE64.decode(entry.path_b64.as_bytes()) else {
@@ -349,23 +360,50 @@ fn recent_events(
             if decoded != root_bytes {
                 continue;
             }
-            context.out.line(event_line(agent, entry));
+            let historical = !installed_agents.contains(agent);
+            context
+                .out
+                .line(event_line(agent, entry, now_ms, historical));
             events.push(json!({
                 "agent": agent,
                 "checkout": output::path_json(root_bytes),
                 "at_ms": entry.at_ms,
+                "elapsed_ms": entry.elapsed_ms,
                 "outcome": entry.outcome,
                 "reason": entry.reason,
                 "snapshot": entry.snapshot,
-                "historical": !installed_agents.contains(agent),
+                "historical": historical,
             }));
         }
     }
     events
 }
 
-fn event_line(agent: &str, entry: &crate::state::HookEntry) -> String {
-    let time = &output::utc(entry.at_ms)[11..16];
+fn event_line(
+    agent: &str,
+    entry: &crate::state::HookEntry,
+    now_ms: u64,
+    historical: bool,
+) -> String {
+    let utc = output::utc(entry.at_ms);
+    let (date, time) = utc.split_at(10.min(utc.len()));
+    let time = &time[1..time.len().min(6)];
+    let delta = now_ms.saturating_sub(entry.at_ms);
+    let age = if delta < 60_000 {
+        "just now".to_string()
+    } else if delta < 3_600_000 {
+        format!("{}m ago", delta / 60_000)
+    } else if delta < 86_400_000 {
+        format!("{}h ago", delta / 3_600_000)
+    } else {
+        format!("{}d ago", delta / 86_400_000)
+    };
+    let historical_note = if historical {
+        "; agent no longer installed, historical evidence"
+    } else {
+        ""
+    };
+    let prefix = format!("{agent}: last observation {date} {time} ({age}){historical_note}");
     match entry.outcome.as_str() {
         "snapshot" => {
             let short: String = entry
@@ -375,27 +413,18 @@ fn event_line(agent: &str, entry: &crate::state::HookEntry) -> String {
                 .chars()
                 .take(12)
                 .collect();
-            format!(
-                "{agent}: last turn {time} saved snapshot {short} ({} ms)",
-                entry.elapsed_ms
-            )
+            format!("{prefix} saved snapshot {short} ({} ms)", entry.elapsed_ms)
         }
-        "no_changes" => format!(
-            "{agent}: last turn {time} no changes ({} ms)",
-            entry.elapsed_ms
-        ),
-        "ref_moved" => format!("{agent}: last turn {time} skipped (ref kept moving)"),
+        "no_changes" => format!("{prefix} no changes ({} ms)", entry.elapsed_ms),
+        "ref_moved" => format!("{prefix} skipped (ref kept moving)"),
         "skipped" => {
             let reason = match entry.reason.as_deref() {
                 Some("busy") => "store busy",
                 _ => "error",
             };
-            format!("{agent}: last turn {time} skipped ({reason})")
+            format!("{prefix} skipped ({reason})")
         }
-        other => format!(
-            "{agent}: last turn {time} {other} ({} ms)",
-            entry.elapsed_ms
-        ),
+        other => format!("{prefix} {other} ({} ms)", entry.elapsed_ms),
     }
 }
 

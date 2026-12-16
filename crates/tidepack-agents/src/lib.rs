@@ -45,6 +45,11 @@ pub enum AgentsError {
     /// nor a prefix of the incoming ones. Nothing was written.
     #[error("existing session files differ from the imported ones: {}", show_paths(.paths))]
     Conflict { paths: Vec<Vec<u8>> },
+    /// A destination is a directory, a symlink, unreadable, or otherwise
+    /// unsafe to replace with a file. `--force` cannot override this and
+    /// nothing was written.
+    #[error("session destinations cannot be imported: {}", show_paths(.paths))]
+    Unsupported { paths: Vec<Vec<u8>> },
 }
 
 fn show_paths(paths: &[Vec<u8>]) -> String {
@@ -160,17 +165,9 @@ pub fn launch_plan(
     manifest: &Manifest,
     choice: Option<&SessionChoice>,
     adapters: &[&dyn SessionAdapter],
+    captured: &[CapturedFile],
 ) -> std::result::Result<LaunchPlan, SelectError> {
-    let mut pairs = Vec::new();
-    for adapter in adapters {
-        let kind = adapter.agent();
-        if let Some(entry) = manifest.agent(kind)
-            && entry.format == "known"
-            && let Some(last) = &entry.last_session_id
-        {
-            pairs.push((kind, last.clone()));
-        }
-    }
+    let pairs = implicit_pairs(manifest, captured, adapters);
     if let Some(choice) = choice {
         let adapter = adapters
             .iter()
@@ -184,22 +181,32 @@ pub fn launch_plan(
                 agent: choice.agent,
                 id: choice.id.clone(),
             })?;
-        if entry.format != "known" {
+        let found: Vec<&ManifestSession> = entry
+            .sessions
+            .iter()
+            .filter(|session| session.id == choice.id)
+            .collect();
+        let session = match found.as_slice() {
+            [] => {
+                return Err(SelectError::NotInSnapshot {
+                    agent: choice.agent,
+                    id: choice.id.clone(),
+                });
+            }
+            [session] => session,
+            _ => {
+                return Err(SelectError::Duplicate {
+                    agent: choice.agent,
+                    id: choice.id.clone(),
+                });
+            }
+        };
+        // The conversation's own primary bytes decide eligibility;
+        // the agent-wide manifest format flag never does.
+        let files = session_files(captured, choice.agent, &session.files);
+        if !adapter.primary_format_known(&choice.id, &files) {
             return Err(SelectError::UnknownFormat {
                 agent: choice.agent,
-            });
-        }
-        let count = entry.sessions.iter().filter(|s| s.id == choice.id).count();
-        if count == 0 {
-            return Err(SelectError::NotInSnapshot {
-                agent: choice.agent,
-                id: choice.id.clone(),
-            });
-        }
-        if count > 1 {
-            return Err(SelectError::Duplicate {
-                agent: choice.agent,
-                id: choice.id.clone(),
             });
         }
         return Ok(LaunchPlan {
@@ -220,6 +227,69 @@ pub fn launch_plan(
         candidates: pairs.len(),
         pairs,
     })
+}
+
+/// Sessions an unchosen launch may pick from: each adapter's
+/// `last_session_id` when it is present exactly once and its own
+/// primary bytes are recognised. (Recorded versions newer than the
+/// fixture list still launch on byte evidence; the untested-version
+/// warning lives at import.)
+pub fn launchable_sessions(
+    manifest: &Manifest,
+    captured: &[CapturedFile],
+    adapters: &[&dyn SessionAdapter],
+) -> Vec<(AgentKind, String)> {
+    implicit_pairs(manifest, captured, adapters)
+}
+
+fn implicit_pairs(
+    manifest: &Manifest,
+    captured: &[CapturedFile],
+    adapters: &[&dyn SessionAdapter],
+) -> Vec<(AgentKind, String)> {
+    let mut pairs = Vec::new();
+    for adapter in adapters {
+        let kind = adapter.agent();
+        let Some(entry) = manifest.agent(kind) else {
+            continue;
+        };
+        let Some(last) = &entry.last_session_id else {
+            continue;
+        };
+        let found: Vec<&ManifestSession> = entry
+            .sessions
+            .iter()
+            .filter(|session| &session.id == last)
+            .collect();
+        let [session] = found.as_slice() else {
+            continue;
+        };
+        let files = session_files(captured, kind, &session.files);
+        if adapter.primary_format_known(last, &files) {
+            pairs.push((kind, last.clone()));
+        }
+    }
+    pairs
+}
+
+fn session_files<'a>(
+    captured: &'a [CapturedFile],
+    kind: AgentKind,
+    files: &[String],
+) -> Vec<&'a CapturedFile> {
+    let prefix = match kind {
+        AgentKind::Claude => "claude/",
+        AgentKind::Codex => "codex/",
+    };
+    files
+        .iter()
+        .filter_map(|file| {
+            let wanted = format!("{prefix}{file}");
+            captured
+                .iter()
+                .find(|candidate| candidate.path == wanted.as_bytes())
+        })
+        .collect()
 }
 
 /// What importing one file would do at its destination, classified
@@ -367,6 +437,12 @@ pub trait SessionAdapter: Send + Sync {
     fn agent(&self) -> AgentKind;
     /// Home folder and version, when the agent or its home is present.
     fn detect(&self) -> Option<AgentInstall>;
+    /// Whether the agent program resolves on PATH at all — distinct
+    /// from a version probe that answers nothing.
+    fn program_present(&self) -> bool {
+        program_found(self.program_name())
+    }
+    fn program_name(&self) -> &str;
     /// The session files belonging to `workspace`.
     fn discover(&self, workspace: &Path) -> Result<Vec<SessionFiles>>;
     /// Read each file stably, trimmed to its last complete line, at its
@@ -394,6 +470,18 @@ pub trait SessionAdapter: Send + Sync {
     ) -> Result<Vec<(Vec<u8>, Verdict)>>;
     /// The command that continues session `session_id` in the workspace.
     fn resume_command(&self, session_id: &str) -> Vec<String>;
+    /// Whether this session's own primary file, among its captured
+    /// files, has a recognised format. A known sibling never confers
+    /// eligibility on an unknown conversation.
+    fn primary_format_known(&self, id: &str, files: &[&CapturedFile]) -> bool;
+    /// Whether adapter-relative `rel` is one of session `id`'s own
+    /// files (exact primary or its support subtree — never a
+    /// substring match against another session's files).
+    fn owns_file(&self, id: &str, rel: &[u8]) -> bool;
+    /// Whether session `id`'s own primary file in `group` currently
+    /// reads as a recognised format (listing state; unreadable or
+    /// unrecognised reads false).
+    fn session_format_known(&self, id: &str, group: &SessionFiles) -> bool;
 }
 
 /// Both adapters for this machine's resolved agent homes.
@@ -404,18 +492,28 @@ pub fn adapters(paths: &Paths) -> Vec<Box<dyn SessionAdapter>> {
     ]
 }
 
-/// `<program> --version` (five seconds at most), first version-shaped
-/// token of its first line.
-pub(crate) fn program_version(program: &str) -> Option<String> {
-    let mut found: Option<PathBuf> = None;
+pub(crate) fn program_found(program: &str) -> bool {
+    program_path(program).is_some()
+}
+
+fn program_path(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        let path = PathBuf::from(program);
+        return path.is_file().then_some(path);
+    }
     for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
         let candidate = dir.join(program);
         if candidate.is_file() {
-            found = Some(candidate);
-            break;
+            return Some(candidate);
         }
     }
-    let path = found?;
+    None
+}
+
+/// `<program> --version` (five seconds at most), first version-shaped
+/// token of its first line.
+pub(crate) fn program_version(program: &str) -> Option<String> {
+    let path = program_path(program)?;
     let mut child = Command::new(path)
         .arg("--version")
         .stdin(Stdio::null())
@@ -699,13 +797,18 @@ fn agent_manifest(
             }
         }
         AgentKind::Codex => {
-            for (group, rel) in groups.iter().zip(&rels) {
-                let id = group
-                    .session_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| codex_id_from_name(rel_string(rel).as_str()));
-                sessions.entry(id).or_default().push(rel_string(rel));
+            // Attribute by the group that exported each file, never by
+            // zipping independently-ordered lists.
+            for group in groups {
+                let group_id = group.session_ids.first().cloned().unwrap_or_default();
+                for rel in &group.files {
+                    let id = if group_id.is_empty() {
+                        codex_id_from_name(rel_string(rel).as_str())
+                    } else {
+                        group_id.clone()
+                    };
+                    sessions.entry(id).or_default().push(rel_string(rel));
+                }
             }
             if sessions.is_empty() {
                 for rel in &rels {

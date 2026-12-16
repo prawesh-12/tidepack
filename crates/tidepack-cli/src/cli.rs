@@ -118,6 +118,7 @@ pub enum OperationCommand {
     /// Show one operation record; --refresh reconciles it with the remote authority
     Show {
         /// The operation id from prepare or resume output
+        #[arg(value_parser = operation_id_arg)]
         id: String,
         /// Read the remote authority and reconcile the record
         #[arg(long)]
@@ -257,7 +258,7 @@ pub struct HandoffArgs {
     #[arg(long = "allow-secret", value_name = "GLOB_OR_FINGERPRINT")]
     pub allow_secret: Vec<String>,
     /// The agent whose conversation to continue there (needs --session)
-    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"])]
+    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"], requires = "session")]
     pub agent: Option<String>,
     /// The exact session id to continue (needs --agent)
     #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
@@ -269,9 +270,18 @@ pub struct HandoffArgs {
     #[arg(
         long = "apply",
         value_name = "OP_ID",
+        value_parser = operation_id_arg,
         conflicts_with_all = ["remote", "ref_name", "message", "allow_secret", "agent", "session", "prepare"]
     )]
     pub apply: Option<String>,
+}
+
+fn operation_id_arg(text: &str) -> Result<String, String> {
+    if crate::state::valid_operation_id(text) {
+        Ok(text.to_string())
+    } else {
+        Err("an operation id is 32 lower-case hex characters".to_string())
+    }
 }
 
 fn session_id_arg(text: &str) -> Result<String, String> {
@@ -305,7 +315,7 @@ pub struct ResumeArgs {
     #[arg(long)]
     pub force: bool,
     /// The agent whose conversation to continue (needs --session)
-    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"])]
+    #[arg(long = "agent", value_name = "AGENT", value_parser = ["claude", "codex"], requires = "session")]
     pub agent: Option<String>,
     /// The exact session id to continue (needs --agent)
     #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
@@ -502,7 +512,11 @@ pub struct RestoreArgs {
 #[derive(Debug, Subcommand)]
 pub enum KeyCommand {
     /// Print this machine's public key (an age recipient)
-    Show,
+    Show {
+        /// Fail instead of creating an identity file if none exists yet
+        #[arg(long = "existing-only")]
+        existing_only: bool,
+    },
     /// Let one more key open the store
     Add(KeyAddArgs),
     /// List the key files and their key types

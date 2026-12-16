@@ -6,10 +6,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tidepack_store::{KeyFile, RepoId, StorageSide, StoreDirs};
+use tidepack_core::RefName;
+use tidepack_store::{KeyFile, RepoId, StorageSide, Store, StoreDirs};
 use tidepack_testkit::{TestEnv, read_tree, tidepack_binary};
 
 fn run(env: &TestEnv, dir: &Path, args: &[&str], ssh: Option<&Path>) -> Output {
@@ -81,6 +83,77 @@ fn fake_ssh(devbox: &TestEnv, name: &str, cut_after: Option<u64>) -> PathBuf {
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+/// Like [`fake_ssh`], but the `block_at`-th connection touches `ready` and
+/// then waits for `go` before running the remote command. A test uses this
+/// to change the remote between two client operations without sleeping in
+/// production code.
+fn fake_ssh_blocking(
+    devbox: &TestEnv,
+    name: &str,
+    block_at: u32,
+    ready: &Path,
+    go: &Path,
+) -> PathBuf {
+    let dir = devbox.root().join("bin");
+    fs::create_dir_all(&dir).unwrap();
+    let link = dir.join("tidepack");
+    if !link.exists() {
+        std::os::unix::fs::symlink(tidepack_binary(), &link).unwrap();
+    }
+    let paths = devbox.paths();
+    let count = devbox.root().join(format!("{name}.count"));
+    let mut script = String::from("#!/bin/sh\n");
+    script.push_str("while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\n");
+    script.push_str(&env_var("HOME", devbox.root()));
+    script.push_str(&env_var("TIDEPACK_HOME", paths.home()));
+    script.push_str(&env_var("TIDEPACK_CONFIG_DIR", paths.config_dir()));
+    script.push_str(&env_var("TIDEPACK_STATE_DIR", paths.state_dir()));
+    script.push_str(&env_var("CLAUDE_CONFIG_DIR", paths.claude_config_dir()));
+    script.push_str(&env_var("CODEX_HOME", paths.codex_home()));
+    script.push_str(&format!("export PATH={}:\"$PATH\"\n", quote(&dir)));
+    script.push_str(&format!(
+        "n=$(cat {} 2>/dev/null || echo 0)\nn=$((n + 1))\nprintf '%s' \"$n\" > {}\n\
+         if [ \"$n\" -eq {block_at} ]; then\n  : > {}\n  while [ ! -e {} ]; do sleep 0.01; done\nfi\n",
+        quote(&count),
+        quote(&count),
+        quote(ready),
+        quote(go),
+    ));
+    script.push_str("exec sh -c \"$1\"\n");
+    let path = dir.join(name);
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn wait_for_gate(child: &mut std::process::Child, path: &Path, stderr_path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if path.exists() {
+            return;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
+            panic!("receiver exited {status} before the gate: {stderr}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Releases a blocked fake-ssh connection even when an assertion fails.
+struct Gate(PathBuf);
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, b"");
+    }
 }
 
 /// On `to`, an empty store of `from`'s repository: the sealed config and
@@ -242,6 +315,69 @@ fn killed_transport_push_resumes() {
         "resent landed packs: {sent} + {landed} > {full_bytes}"
     );
     assert_eq!(resumed["snapshot"], full["snapshot"]);
+}
+
+/// A guided apply cut off during pack upload died before its CAS:
+/// the plan closes as aborted (definite), never unknown, and a
+/// fresh apply over a healthy connection still releases exactly once.
+#[test]
+fn apply_cut_during_upload_aborts_definite() {
+    let laptop = TestEnv::new();
+    let devbox = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "a.txt", b"one\n");
+    for n in 0..3u64 {
+        write(&ws, &format!("data/{n}.bin"), &noise(n + 10, 2 << 20));
+    }
+    let started = json(&laptop, &ws, &["init"], None);
+    let repo = started["repository"].as_str().unwrap().to_owned();
+    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    ok(&laptop, &ws, &["key", "add", &devbox_key], None);
+    ok(
+        &laptop,
+        &ws,
+        &["remote", "add", "devbox", "ssh://devbox"],
+        None,
+    );
+    let ssh = fake_ssh(&devbox, "ssh", None);
+    let prepared = json(
+        &laptop,
+        &ws,
+        &["handoff", "devbox", "--prepare"],
+        Some(&ssh),
+    );
+    let op = prepared["operation_id"].as_str().unwrap().to_owned();
+
+    let cut = fake_ssh(&devbox, "ssh-cut-apply", Some(3 << 20));
+    let output = run_confirm(&laptop, &ws, &["handoff", "--apply", &op], &cut, "yes");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let record_path = laptop
+        .paths()
+        .state_dir()
+        .join("operations")
+        .join(&repo)
+        .join(format!("{op}.json"));
+    let record: Value = serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    assert_eq!(record["stage"], "Aborted", "{record} stderr={stderr}");
+
+    // Control: a fresh plan over a healthy connection releases once.
+    let prepared = json(
+        &laptop,
+        &ws,
+        &["handoff", "devbox", "--prepare"],
+        Some(&ssh),
+    );
+    let op = prepared["operation_id"].as_str().unwrap().to_owned();
+    let applied = json_confirm(&laptop, &ws, &["handoff", "--apply", &op], &ssh, "yes");
+    assert_eq!(applied["released"], true, "{applied}");
+    let refs = json(&laptop, &ws, &["refs", "devbox"], Some(&ssh));
+    let main = listed_ref(&refs, "main");
+    assert_eq!(main["version"], 1);
+    assert_eq!(main["fence"], 1);
 }
 
 /// User story 3: push, change one file, push again: the second push
@@ -424,6 +560,7 @@ fn pair_compute_host() {
         RefusedLogin,
         UnsupportedRecipient,
         ForcedServe,
+        HeldStdout,
     }
     for row in [
         Row::MissingTool,
@@ -431,6 +568,7 @@ fn pair_compute_host() {
         Row::RefusedLogin,
         Row::UnsupportedRecipient,
         Row::ForcedServe,
+        Row::HeldStdout,
     ] {
         let laptop = TestEnv::new();
         let devbox = TestEnv::new();
@@ -483,6 +621,21 @@ fn pair_compute_host() {
                 fs::set_permissions(&link, PermissionsExt::from_mode(0o755)).unwrap();
                 base
             }
+            Row::HeldStdout => {
+                // A descendant inherits stdout and holds it open long
+                // past the lookup timeout: the whole lookup (reader
+                // included) must still stop at the deadline.
+                let path = laptop.root().join("held-stdout-ssh");
+                fs::write(
+                    &path,
+                    format!(
+                        "#!/bin/sh\nprintf '%s\\n' '{{\"recipient\":\"{recipient}\"}}'\n(sleep 40) &\nexit 0\n"
+                    ),
+                )
+                .unwrap();
+                fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+                path
+            }
             Row::UnsupportedRecipient => {
                 let base = fake_ssh(&devbox, "ssh-classic", None);
                 let link = devbox.root().join("bin").join("tidepack");
@@ -515,6 +668,7 @@ fn pair_compute_host() {
             }
         };
 
+        let started_at = std::time::Instant::now();
         let output = run(
             &laptop,
             &ws,
@@ -528,6 +682,13 @@ fn pair_compute_host() {
             ],
             Some(&script),
         );
+        let elapsed = started_at.elapsed();
+        if matches!(row, Row::HeldStdout) {
+            assert!(
+                elapsed < Duration::from_secs(35),
+                "lookup outlived its bound: {elapsed:?}"
+            );
+        }
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert_eq!(output.status.code(), Some(1), "{row:?}: {stderr}");
         assert!(
@@ -714,6 +875,64 @@ fn pair_binding_changes() {
     );
     assert_eq!(key_count(&laptop, &ws), own_keys + 1);
 
+    // The expected-recipient check fires even when already paired:
+    // an unchanged binding never silently accepts a different key.
+    let other = TestEnv::new();
+    let other_recipient = ok(&other, other.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    let wrong_expect = run(
+        &laptop,
+        &ws,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &other_recipient,
+        ],
+        Some(&ssh),
+    );
+    let wrong_stderr = String::from_utf8_lossy(&wrong_expect.stderr).into_owned();
+    assert_eq!(wrong_expect.status.code(), Some(1), "{wrong_stderr}");
+    assert!(
+        wrong_stderr.contains("not the expected recipient"),
+        "{wrong_stderr}"
+    );
+    assert_eq!(key_count(&laptop, &ws), own_keys + 1);
+
+    // A missing remote entry is repaired with the known wrap: no
+    // second wrap is enrolled for the same recipient.
+    let key_before_repair = pairing_record(&laptop, &repo_id, "devbox")["key_id"].clone();
+    ok(&laptop, &ws, &["remote", "remove", "devbox"], None);
+    assert!(
+        json(&laptop, &ws, &["remote", "list"], None)["remotes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let repaired = json(
+        &laptop,
+        &ws,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &recipient,
+        ],
+        Some(&ssh),
+    );
+    assert_eq!(repaired["state"], "paired", "{repaired}");
+    assert_eq!(repaired["key_id"], key_before_repair, "{repaired}");
+    assert_eq!(
+        key_count(&laptop, &ws),
+        own_keys + 1,
+        "repair enrolled anew"
+    );
+
     // The devbox identity is replaced: its key changed under the binding.
     fs::remove_file(devbox.paths().config_dir().join("identity.txt")).unwrap();
     let recipient2 = ok(&devbox, devbox.root(), &["key", "show"], None)
@@ -768,6 +987,339 @@ fn pair_binding_changes() {
     assert_eq!(
         pairing_record(&laptop, &repo_id, "devbox")["url"],
         "ssh://devbox"
+    );
+
+    // Receiver identity rotation: the devbox identity was replaced
+    // above (recipient2), same SSH name. The live recipient no
+    // longer matches the binding, so prepare refuses instead of
+    // reporting paired and sending an unopenable snapshot.
+    let rotated = run(
+        &laptop,
+        &ws,
+        &["handoff", "devbox", "--prepare"],
+        Some(&ssh),
+    );
+    let rotated_stderr = String::from_utf8_lossy(&rotated.stderr).into_owned();
+    assert_eq!(rotated.status.code(), Some(3), "{rotated_stderr}");
+    assert!(
+        rotated_stderr.contains("different key than the one paired"),
+        "{rotated_stderr}"
+    );
+
+    // Rotation after prepare is caught at apply, before publication.
+    {
+        let laptop_h = TestEnv::new();
+        let devbox_h = TestEnv::new();
+        set_machine_name(&laptop_h, "laptop");
+        set_machine_name(&devbox_h, "devbox");
+        let ssh_h = fake_ssh(&devbox_h, "ssh", None);
+        let ws_h = laptop_h.workspace("shop-api");
+        write(&ws_h, "a.txt", b"one\n");
+        let started_h = json(&laptop_h, &ws_h, &["init"], None);
+        let repo_h = started_h["repository"].as_str().unwrap().to_owned();
+        let paired_h = json_confirm(
+            &laptop_h,
+            &ws_h,
+            &["pair", "devbox", "--ssh", "devbox"],
+            &ssh_h,
+            "yes",
+        );
+        assert_eq!(paired_h["state"], "paired");
+        let prepared_h = json(
+            &laptop_h,
+            &ws_h,
+            &["handoff", "devbox", "--prepare"],
+            Some(&ssh_h),
+        );
+        assert_eq!(prepared_h["readers"]["paired"], true, "{prepared_h}");
+        let op_h = prepared_h["operation_id"].as_str().unwrap().to_owned();
+        // The receiver regenerates its identity; prepare is stale.
+        fs::remove_file(devbox_h.paths().config_dir().join("identity.txt")).unwrap();
+        let _rotated_h = ok(&devbox_h, devbox_h.root(), &["key", "show"], None);
+        let applied_h = run_confirm(
+            &laptop_h,
+            &ws_h,
+            &["handoff", "--apply", &op_h],
+            &ssh_h,
+            "yes",
+        );
+        let applied_h_err = String::from_utf8_lossy(&applied_h.stderr).into_owned();
+        assert_eq!(applied_h.status.code(), Some(3), "{applied_h_err}");
+        assert!(
+            applied_h_err.contains("different key than the one paired"),
+            "{applied_h_err}"
+        );
+        let record_h: Value = serde_json::from_str(
+            &fs::read_to_string(
+                laptop_h
+                    .paths()
+                    .state_dir()
+                    .join("operations")
+                    .join(&repo_h)
+                    .join(format!("{op_h}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record_h["stage"], "Aborted", "{record_h}");
+        assert_eq!(record_h["reason"], "inputs_changed", "{record_h}");
+    }
+
+    // B1: the pairing file vanishing after prepare must not silently
+    // turn the reviewed transfer unpaired. The fingerprint refuses it.
+    {
+        let laptop_k = TestEnv::new();
+        let devbox_k = TestEnv::new();
+        set_machine_name(&laptop_k, "laptop");
+        set_machine_name(&devbox_k, "devbox");
+        let ssh_k = fake_ssh(&devbox_k, "ssh", None);
+        let ws_k = laptop_k.workspace("shop-api");
+        write(&ws_k, "a.txt", b"one\n");
+        let started_k = json(&laptop_k, &ws_k, &["init"], None);
+        let repo_k = started_k["repository"].as_str().unwrap().to_owned();
+        let paired_k = json_confirm(
+            &laptop_k,
+            &ws_k,
+            &["pair", "devbox", "--ssh", "devbox"],
+            &ssh_k,
+            "yes",
+        );
+        assert_eq!(paired_k["state"], "paired");
+        let prepared_k = json(
+            &laptop_k,
+            &ws_k,
+            &["handoff", "devbox", "--prepare"],
+            Some(&ssh_k),
+        );
+        assert_eq!(prepared_k["readers"]["paired"], true, "{prepared_k}");
+        let op_k = prepared_k["operation_id"].as_str().unwrap().to_owned();
+        let pairing_path = laptop_k
+            .paths()
+            .state_dir()
+            .join("pairings")
+            .join(&repo_k)
+            .join("devbox.json");
+        fs::rename(&pairing_path, laptop_k.root().join("devbox.json.aside")).unwrap();
+        let applied_k = run_confirm(
+            &laptop_k,
+            &ws_k,
+            &["handoff", "--apply", &op_k],
+            &ssh_k,
+            "yes",
+        );
+        let applied_k_err = String::from_utf8_lossy(&applied_k.stderr).into_owned();
+        assert_eq!(applied_k.status.code(), Some(3), "{applied_k_err}");
+        assert!(
+            applied_k_err.contains("pairing changed since prepare"),
+            "{applied_k_err}"
+        );
+        let record_k: Value = serde_json::from_str(
+            &fs::read_to_string(
+                laptop_k
+                    .paths()
+                    .state_dir()
+                    .join("operations")
+                    .join(&repo_k)
+                    .join(format!("{op_k}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record_k["stage"], "Aborted", "{record_k}");
+        assert_eq!(record_k["reason"], "inputs_changed", "{record_k}");
+    }
+
+    // B2 positive: an explicit non-default executable, bound at
+    // pairing and configured for transfer, verifies and prepares.
+    {
+        let laptop_i = TestEnv::new();
+        let devbox_i = TestEnv::new();
+        set_machine_name(&laptop_i, "laptop");
+        set_machine_name(&devbox_i, "devbox");
+        let ssh_i = fake_ssh(&devbox_i, "ssh", None);
+        let ws_i = laptop_i.workspace("shop-api");
+        write(&ws_i, "a.txt", b"one\n");
+        let started_i = json(&laptop_i, &ws_i, &["init"], None);
+        let repo_i = started_i["repository"].as_str().unwrap().to_owned();
+        // A space-free absolute path to the same binary (remote_bin
+        // validation rightly refuses spaces).
+        let abs_link = laptop_i.root().join("tidepack-abs");
+        std::os::unix::fs::symlink(tidepack_binary(), &abs_link).unwrap();
+        let abs_bin = abs_link.to_string_lossy().into_owned();
+        ok(
+            &laptop_i,
+            &ws_i,
+            &[
+                "remote",
+                "add",
+                "devbox",
+                "ssh://devbox",
+                "--remote-bin",
+                &abs_bin,
+            ],
+            None,
+        );
+        let recipient_i = ok(&devbox_i, devbox_i.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        let paired_i = json(
+            &laptop_i,
+            &ws_i,
+            &[
+                "pair",
+                "devbox",
+                "--ssh",
+                "devbox",
+                "--remote-bin",
+                &abs_bin,
+                "--expect-recipient",
+                &recipient_i,
+            ],
+            Some(&ssh_i),
+        );
+        assert_eq!(paired_i["state"], "paired", "{paired_i}");
+        assert_eq!(
+            pairing_record(&laptop_i, &repo_i, "devbox")["remote_bin"],
+            abs_bin
+        );
+        let prepared_i = json(
+            &laptop_i,
+            &ws_i,
+            &["handoff", "devbox", "--prepare"],
+            Some(&ssh_i),
+        );
+        assert_eq!(prepared_i["readers"]["paired"], true, "{prepared_i}");
+    }
+
+    // B2 negative: changing the configured executable after pairing
+    // refuses prepare, even though the new program also answers.
+    {
+        let laptop_j = TestEnv::new();
+        let devbox_j = TestEnv::new();
+        set_machine_name(&laptop_j, "laptop");
+        set_machine_name(&devbox_j, "devbox");
+        let ssh_j = fake_ssh(&devbox_j, "ssh", None);
+        let ws_j = laptop_j.workspace("shop-api");
+        write(&ws_j, "a.txt", b"one\n");
+        json(&laptop_j, &ws_j, &["init"], None);
+        let paired_j = json_confirm(
+            &laptop_j,
+            &ws_j,
+            &["pair", "devbox", "--ssh", "devbox"],
+            &ssh_j,
+            "yes",
+        );
+        assert_eq!(paired_j["state"], "paired");
+        let other_bin = laptop_j.root().join("other-tidepack");
+        std::os::unix::fs::symlink(tidepack_binary(), &other_bin).unwrap();
+        ok(&laptop_j, &ws_j, &["remote", "remove", "devbox"], None);
+        ok(
+            &laptop_j,
+            &ws_j,
+            &[
+                "remote",
+                "add",
+                "devbox",
+                "ssh://devbox",
+                "--remote-bin",
+                &other_bin.to_string_lossy(),
+            ],
+            None,
+        );
+        let refused_j = run(
+            &laptop_j,
+            &ws_j,
+            &["handoff", "devbox", "--prepare"],
+            Some(&ssh_j),
+        );
+        let refused_j_err = String::from_utf8_lossy(&refused_j.stderr).into_owned();
+        assert_eq!(refused_j.status.code(), Some(3), "{refused_j_err}");
+        assert!(
+            refused_j_err.contains("remote executable for 'devbox' changed"),
+            "{refused_j_err}"
+        );
+    }
+
+    // B4: prepare revalidates read-only. With the receiver identity
+    // missing it refuses and creates nothing on the receiver.
+    {
+        let laptop_m = TestEnv::new();
+        let devbox_m = TestEnv::new();
+        set_machine_name(&laptop_m, "laptop");
+        set_machine_name(&devbox_m, "devbox");
+        let ssh_m = fake_ssh(&devbox_m, "ssh", None);
+        let ws_m = laptop_m.workspace("shop-api");
+        write(&ws_m, "a.txt", b"one\n");
+        json(&laptop_m, &ws_m, &["init"], None);
+        let paired_m = json_confirm(
+            &laptop_m,
+            &ws_m,
+            &["pair", "devbox", "--ssh", "devbox"],
+            &ssh_m,
+            "yes",
+        );
+        assert_eq!(paired_m["state"], "paired");
+        let identity_m = devbox_m.paths().config_dir().join("identity.txt");
+        assert!(identity_m.exists());
+        fs::remove_file(&identity_m).unwrap();
+        let refused_m = run(
+            &laptop_m,
+            &ws_m,
+            &["handoff", "devbox", "--prepare"],
+            Some(&ssh_m),
+        );
+        let refused_m_err = String::from_utf8_lossy(&refused_m.stderr).into_owned();
+        assert_eq!(refused_m.status.code(), Some(1), "{refused_m_err}");
+        assert!(
+            !identity_m.exists(),
+            "prepare created an identity on the receiver: {refused_m_err}"
+        );
+    }
+
+    // Reviewed transfers verify the binding: swapping the paired
+    // SSH destination for a file store under the same name must not
+    // prepare as paired, and must not release anything there.
+    let file_url = format!("file://{}", laptop.root().join("swap-remote").display());
+    ok(&laptop, &ws, &["remote", "remove", "devbox"], None);
+    ok(&laptop, &ws, &["remote", "add", "devbox", &file_url], None);
+    let swapped = run(&laptop, &ws, &["handoff", "devbox", "--prepare"], None);
+    let swapped_stderr = String::from_utf8_lossy(&swapped.stderr).into_owned();
+    assert_eq!(swapped.status.code(), Some(3), "{swapped_stderr}");
+    assert!(
+        swapped_stderr.contains("pairing for 'devbox' no longer matches"),
+        "{swapped_stderr}"
+    );
+    assert!(
+        !laptop.root().join("swap-remote").join(&repo_id).exists(),
+        "prepare against the swapped endpoint created the repository"
+    );
+
+    // With the endpoint restored but the enrolled wrap removed, the
+    // binding is stale the same way: prepare refuses, paired or not.
+    ok(&laptop, &ws, &["remote", "remove", "devbox"], None);
+    ok(
+        &laptop,
+        &ws,
+        &["remote", "add", "devbox", "ssh://devbox"],
+        None,
+    );
+    let enrolled_id = pairing_record(&laptop, &repo_id, "devbox")["key_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let keys_dir = tidepack_store::StoreDirs::new(&laptop.paths(), repo_id.parse().unwrap()).keys();
+    fs::remove_file(keys_dir.join(format!("{enrolled_id}.age"))).unwrap();
+    let unwrapped = run(
+        &laptop,
+        &ws,
+        &["handoff", "devbox", "--prepare"],
+        Some(&ssh),
+    );
+    let unwrapped_stderr = String::from_utf8_lossy(&unwrapped.stderr).into_owned();
+    assert_eq!(unwrapped.status.code(), Some(3), "{unwrapped_stderr}");
+    assert!(
+        unwrapped_stderr.contains("pairing for 'devbox' no longer matches"),
+        "{unwrapped_stderr}"
     );
 
     // Interrupted setup: the workspace folder is read-only when the
@@ -869,7 +1421,7 @@ fn pair_binding_changes() {
     ));
     fs::write(&config_path, text).unwrap();
 
-    let paired_c = json(
+    let paired_c_output = run(
         &laptop_c,
         &ws_c,
         &[
@@ -879,9 +1431,17 @@ fn pair_binding_changes() {
             "devbox",
             "--expect-recipient",
             &recipient_c,
+            "--json",
         ],
         Some(&ssh_c),
     );
+    let paired_c_stderr = String::from_utf8_lossy(&paired_c_output.stderr).into_owned();
+    assert!(paired_c_output.status.success(), "{paired_c_stderr}");
+    assert!(
+        paired_c_stderr.contains("remote_bin"),
+        "retained config remote_bin not warned about: {paired_c_stderr}"
+    );
+    let paired_c: Value = serde_json::from_slice(&paired_c_output.stdout).unwrap();
     assert_eq!(paired_c["state"], "paired");
     assert!(!signal.exists(), "pair executed the config's remote_bin");
     let _ = repo_c;
@@ -912,6 +1472,358 @@ fn pair_binding_changes() {
     let blocked_stderr = String::from_utf8_lossy(&blocked.stderr).into_owned();
     assert_eq!(blocked.status.code(), Some(1), "{blocked_stderr}");
     assert!(blocked_stderr.contains("identity.txt"), "{blocked_stderr}");
+
+    // Prepared enrollment (D6): an intent recorded with its exact
+    // prepared wrap publishes that wrap verbatim on retry, even when
+    // another key appeared in between — inventory never adopts.
+    {
+        let laptop_d = TestEnv::new();
+        let devbox_d = TestEnv::new();
+        let third_d = TestEnv::new();
+        set_machine_name(&laptop_d, "laptop");
+        set_machine_name(&devbox_d, "devbox");
+        let ssh_d = fake_ssh(&devbox_d, "ssh", None);
+        let ws_d = laptop_d.workspace("shop-api");
+        write(&ws_d, "a.txt", b"one\n");
+        let started_d = json(&laptop_d, &ws_d, &["init"], None);
+        let repo_d = started_d["repository"].as_str().unwrap().to_owned();
+        let recipient_d = ok(&devbox_d, devbox_d.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        let repo_id_d: tidepack_store::RepoId = repo_d.parse().unwrap();
+        let identity_d =
+            tidepack_store::load_or_create_identity(laptop_d.paths().config_dir()).unwrap();
+        let identities_d: Vec<Box<dyn age::Identity>> = vec![Box::new(identity_d)];
+        let store_d =
+            tidepack_store::Store::open(&laptop_d.paths(), repo_id_d, &identities_d).unwrap();
+        let recipient_key: age::pq::Recipient = recipient_d.parse().unwrap();
+        let prepared = store_d.prepare_key(&identities_d, &recipient_key).unwrap();
+        let staged_bytes = fs::read(&prepared.staged).unwrap();
+        let keys_dir_d = tidepack_store::StoreDirs::new(&laptop_d.paths(), repo_id_d).keys();
+        let keys_before_d: Vec<String> = fs::read_dir(&keys_dir_d)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "age"))
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let machine_d =
+            fs::read_to_string(laptop_d.paths().config_dir().join("machine.toml")).unwrap();
+        let machine_id_d = machine_d
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("id = \""))
+            .map(|rest| rest.trim_end_matches('"').to_owned())
+            .unwrap();
+        let record_dir_d = laptop_d.paths().state_dir().join("pairings").join(&repo_d);
+        fs::create_dir_all(&record_dir_d).unwrap();
+        fs::write(
+            record_dir_d.join("devbox.json"),
+            serde_json::to_string(&serde_json::json!({
+                "v": 1,
+                "kind": "pairing",
+                "repo_id": repo_d,
+                "machine_id": machine_id_d,
+                "name": "devbox",
+                "url": "ssh://devbox",
+                "recipient": recipient_d,
+                "key_id": "",
+                "stage": "intent",
+                "verified_at_ms": 1,
+                "keys_before": keys_before_d,
+                "pending_name": prepared.name,
+                "pending_digest": prepared.digest,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // A different key appears before the retry.
+        let third_recipient: age::pq::Recipient =
+            ok(&third_d, third_d.root(), &["key", "show"], None)
+                .trim()
+                .parse()
+                .unwrap();
+        store_d.add_key(&identities_d, &third_recipient).unwrap();
+        let count_before_d = key_count(&laptop_d, &ws_d);
+
+        let paired_d = json(
+            &laptop_d,
+            &ws_d,
+            &[
+                "pair",
+                "devbox",
+                "--ssh",
+                "devbox",
+                "--expect-recipient",
+                &recipient_d,
+            ],
+            Some(&ssh_d),
+        );
+        let expected_id = prepared.name.strip_suffix(".age").unwrap().to_owned();
+        assert_eq!(paired_d["key_id"], expected_id, "{paired_d}");
+        assert_eq!(
+            fs::read(keys_dir_d.join(&prepared.name)).unwrap(),
+            staged_bytes,
+            "retry did not publish the exact prepared wrap"
+        );
+        assert_eq!(
+            key_count(&laptop_d, &ws_d),
+            count_before_d + 1,
+            "retry enrolled a different wrap"
+        );
+        assert!(
+            !prepared.staged.exists(),
+            "staged wrap left behind after publication"
+        );
+        assert_eq!(
+            pairing_record(&laptop_d, &repo_d, "devbox")["stage"],
+            "complete"
+        );
+    }
+
+    // A7: pairing another host must not sweep a staged wrap that a
+    // durable intent still references. The interrupted devbox
+    // pairing keeps its exact wrap and finishes on retry.
+    {
+        let laptop_g = TestEnv::new();
+        let devbox_g = TestEnv::new();
+        let other_g = TestEnv::new();
+        set_machine_name(&laptop_g, "laptop");
+        set_machine_name(&devbox_g, "devbox");
+        set_machine_name(&other_g, "other");
+        let ssh_g = fake_ssh(&devbox_g, "ssh", None);
+        let ssh_other_g = fake_ssh(&other_g, "ssh-other", None);
+        let ws_g = laptop_g.workspace("shop-api");
+        write(&ws_g, "a.txt", b"one\n");
+        let started_g = json(&laptop_g, &ws_g, &["init"], None);
+        let repo_g = started_g["repository"].as_str().unwrap().to_owned();
+        let recipient_g = ok(&devbox_g, devbox_g.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        let recipient_other_g = ok(&other_g, other_g.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        let repo_id_g: tidepack_store::RepoId = repo_g.parse().unwrap();
+        let identity_g =
+            tidepack_store::load_or_create_identity(laptop_g.paths().config_dir()).unwrap();
+        let identities_g: Vec<Box<dyn age::Identity>> = vec![Box::new(identity_g)];
+        let store_g =
+            tidepack_store::Store::open(&laptop_g.paths(), repo_id_g, &identities_g).unwrap();
+        let recipient_key_g: age::pq::Recipient = recipient_g.parse().unwrap();
+        let prepared_g = store_g
+            .prepare_key(&identities_g, &recipient_key_g)
+            .unwrap();
+        let staged_g = prepared_g.staged.clone();
+        let keys_dir_g = tidepack_store::StoreDirs::new(&laptop_g.paths(), repo_id_g).keys();
+        let keys_before_g: Vec<String> = fs::read_dir(&keys_dir_g)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "age"))
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let machine_g =
+            fs::read_to_string(laptop_g.paths().config_dir().join("machine.toml")).unwrap();
+        let machine_id_g = machine_g
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("id = \""))
+            .map(|rest| rest.trim_end_matches('"').to_owned())
+            .unwrap();
+        let record_dir_g = laptop_g.paths().state_dir().join("pairings").join(&repo_g);
+        fs::create_dir_all(&record_dir_g).unwrap();
+        fs::write(
+            record_dir_g.join("devbox.json"),
+            serde_json::to_string(&serde_json::json!({
+                "v": 1,
+                "kind": "pairing",
+                "repo_id": repo_g,
+                "machine_id": machine_id_g,
+                "name": "devbox",
+                "url": "ssh://devbox",
+                "recipient": recipient_g,
+                "key_id": "",
+                "stage": "intent",
+                "verified_at_ms": 1,
+                "keys_before": keys_before_g,
+                "pending_name": prepared_g.name,
+                "pending_digest": prepared_g.digest,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Pairing a different host runs the fresh-enrollment sweep.
+        let paired_other_g = json(
+            &laptop_g,
+            &ws_g,
+            &[
+                "pair",
+                "other",
+                "--ssh",
+                "other",
+                "--expect-recipient",
+                &recipient_other_g,
+            ],
+            Some(&ssh_other_g),
+        );
+        assert_eq!(paired_other_g["state"], "paired", "{paired_other_g}");
+        assert!(
+            staged_g.exists(),
+            "pairing another host swept the referenced staged wrap"
+        );
+        // The interrupted devbox pairing then finishes with its wrap.
+        let paired_g = json(
+            &laptop_g,
+            &ws_g,
+            &[
+                "pair",
+                "devbox",
+                "--ssh",
+                "devbox",
+                "--expect-recipient",
+                &recipient_g,
+            ],
+            Some(&ssh_g),
+        );
+        let expected_g = prepared_g.name.strip_suffix(".age").unwrap().to_owned();
+        assert_eq!(paired_g["key_id"], expected_g, "{paired_g}");
+        assert_eq!(
+            pairing_record(&laptop_g, &repo_g, "devbox")["stage"],
+            "complete"
+        );
+    }
+
+    // Legacy intent (inventory diff only, no exact wrap bound) is
+    // refused for manual review instead of adopting the newest key.
+    {
+        let laptop_e = TestEnv::new();
+        let devbox_e = TestEnv::new();
+        set_machine_name(&laptop_e, "laptop");
+        set_machine_name(&devbox_e, "devbox");
+        let ssh_e = fake_ssh(&devbox_e, "ssh", None);
+        let ws_e = laptop_e.workspace("shop-api");
+        write(&ws_e, "a.txt", b"one\n");
+        let started_e = json(&laptop_e, &ws_e, &["init"], None);
+        let repo_e = started_e["repository"].as_str().unwrap().to_owned();
+        let recipient_e = ok(&devbox_e, devbox_e.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        let repo_id_e: tidepack_store::RepoId = repo_e.parse().unwrap();
+        let identity_e =
+            tidepack_store::load_or_create_identity(laptop_e.paths().config_dir()).unwrap();
+        let identities_e: Vec<Box<dyn age::Identity>> = vec![Box::new(identity_e)];
+        let store_e =
+            tidepack_store::Store::open(&laptop_e.paths(), repo_id_e, &identities_e).unwrap();
+        let keys_dir_e = tidepack_store::StoreDirs::new(&laptop_e.paths(), repo_id_e).keys();
+        let keys_before_e: Vec<String> = fs::read_dir(&keys_dir_e)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "age"))
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let recipient_key_e: age::pq::Recipient = recipient_e.parse().unwrap();
+        store_e.add_key(&identities_e, &recipient_key_e).unwrap();
+        let machine_e =
+            fs::read_to_string(laptop_e.paths().config_dir().join("machine.toml")).unwrap();
+        let machine_id_e = machine_e
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("id = \""))
+            .map(|rest| rest.trim_end_matches('"').to_owned())
+            .unwrap();
+        let record_dir_e = laptop_e.paths().state_dir().join("pairings").join(&repo_e);
+        fs::create_dir_all(&record_dir_e).unwrap();
+        fs::write(
+            record_dir_e.join("devbox.json"),
+            serde_json::to_string(&serde_json::json!({
+                "v": 1,
+                "kind": "pairing",
+                "repo_id": repo_e,
+                "machine_id": machine_id_e,
+                "name": "devbox",
+                "url": "ssh://devbox",
+                "recipient": recipient_e,
+                "key_id": "",
+                "stage": "intent",
+                "verified_at_ms": 1,
+                "keys_before": keys_before_e,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let count_e = key_count(&laptop_e, &ws_e);
+
+        let refused = run(
+            &laptop_e,
+            &ws_e,
+            &[
+                "pair",
+                "devbox",
+                "--ssh",
+                "devbox",
+                "--expect-recipient",
+                &recipient_e,
+            ],
+            Some(&ssh_e),
+        );
+        let stderr_e = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert_eq!(refused.status.code(), Some(1), "{stderr_e}");
+        assert!(stderr_e.contains("interrupt"), "{stderr_e}");
+        assert_eq!(
+            key_count(&laptop_e, &ws_e),
+            count_e,
+            "legacy intent enrolled"
+        );
+        assert_eq!(
+            pairing_record(&laptop_e, &repo_e, "devbox")["stage"],
+            "intent"
+        );
+    }
+
+    // Concurrent pairings serialize: exactly one wrap is enrolled,
+    // the other worker observes the completed binding.
+    {
+        let laptop_f = TestEnv::new();
+        let devbox_f = TestEnv::new();
+        set_machine_name(&laptop_f, "laptop");
+        set_machine_name(&devbox_f, "devbox");
+        let ssh_f = fake_ssh(&devbox_f, "ssh", None);
+        let ws_f = laptop_f.workspace("shop-api");
+        write(&ws_f, "a.txt", b"one\n");
+        let started_f = json(&laptop_f, &ws_f, &["init"], None);
+        let repo_f = started_f["repository"].as_str().unwrap().to_owned();
+        let own_f = key_count(&laptop_f, &ws_f);
+        let outputs: Vec<Output> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        run_confirm(
+                            &laptop_f,
+                            &ws_f,
+                            &["pair", "devbox", "--ssh", "devbox"],
+                            &ssh_f,
+                            "yes",
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for output in &outputs {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(
+            key_count(&laptop_f, &ws_f),
+            own_f + 1,
+            "concurrent pairings enrolled more than one wrap"
+        );
+        assert_eq!(
+            pairing_record(&laptop_f, &repo_f, "devbox")["stage"],
+            "complete"
+        );
+    }
 }
 
 /// The handoff story over fake ssh: the laptop hands off to the devbox
@@ -1025,6 +1937,367 @@ fn story_handoff_over_fake_ssh() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(fs::read(ws.join("a.txt")).unwrap(), b"devbox work\n");
+}
+
+fn listed_ref(refs: &Value, name: &str) -> Value {
+    refs["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("no ref {name} in {refs}"))
+        .clone()
+}
+
+/// WHEN the authority moves after the pull selected a snapshot but before
+/// the receiver's claim THE SYSTEM SHALL refuse against the original
+/// authenticated tuple, leave the winner's whole tuple and the destination
+/// unchanged, and take no ownership.
+#[test]
+fn resume_refuses_authority_moved_after_pull() {
+    for same_head in [false, true] {
+        let laptop = TestEnv::new();
+        let devbox = TestEnv::new();
+        let desk = TestEnv::new();
+        set_machine_name(&laptop, "laptop");
+        let ssh = fake_ssh(&devbox, "ssh", None);
+        let ws = laptop.workspace("shop-api");
+        write(&ws, "a.txt", b"one\n");
+        let started = json(&laptop, &ws, &["init"], None);
+        let repo = started["repository"].as_str().unwrap().to_owned();
+        let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        let desk_key = ok(&desk, desk.root(), &["key", "show"], None)
+            .trim()
+            .to_owned();
+        ok(&laptop, &ws, &["key", "add", &desk_key], None);
+        let paired = json(
+            &laptop,
+            &ws,
+            &[
+                "pair",
+                "devbox",
+                "--ssh",
+                "devbox",
+                "--expect-recipient",
+                &devbox_key,
+            ],
+            Some(&ssh),
+        );
+        assert_eq!(paired["state"], "paired");
+        ok(&laptop, &ws, &["snap", "-m", "one"], None);
+        let handed = json(&laptop, &ws, &["handoff", "devbox"], Some(&ssh));
+        assert_eq!(handed["released"], true);
+
+        // The receiver's third ssh connection is its claim on the fixed
+        // path (store, pull, claim); before the fix it was the extra
+        // expectation read that refreshed the reviewed tuple.
+        let tag = if same_head { "head" } else { "moved" };
+        let ready = laptop.root().join(format!("blocked-{tag}"));
+        let go = laptop.root().join(format!("go-{tag}"));
+        let blocking = fake_ssh_blocking(&devbox, "ssh-block", 3, &ready, &go);
+        let desk_ws = desk.workspace("shop-api");
+        let stdout_path = desk.root().join("resume.stdout");
+        let stderr_path = desk.root().join("resume.stderr");
+        let mut command = desk.command(&tidepack_binary());
+        command
+            .current_dir(desk.root())
+            .args([
+                "resume",
+                &repo,
+                "--from",
+                "ssh://devbox",
+                "--to",
+                desk_ws.to_str().unwrap(),
+                "--force",
+            ])
+            .env("TIDEPACK_SSH_COMMAND", &blocking)
+            .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+            .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()));
+        let mut child = command.spawn().unwrap();
+        let _gate = Gate(go.clone());
+        wait_for_gate(&mut child, &ready, &stderr_path);
+
+        // A second legitimate writer moves the authority while the
+        // receiver waits before its claim connection.
+        ok(&laptop, &ws, &["take", "devbox", "--force"], Some(&ssh));
+        if !same_head {
+            write(&ws, "a.txt", b"two\n");
+            ok(&laptop, &ws, &["snap", "-m", "two"], None);
+            json(&laptop, &ws, &["push", "devbox"], Some(&ssh));
+        }
+        let winner = listed_ref(&json(&laptop, &ws, &["refs", "devbox"], Some(&ssh)), "main");
+
+        fs::write(&go, b"").unwrap();
+        let status = child.wait().unwrap();
+        let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert_eq!(status.code(), Some(3), "{tag}: {stderr}");
+
+        let after = listed_ref(&json(&laptop, &ws, &["refs", "devbox"], Some(&ssh)), "main");
+        assert_eq!(after, winner, "{tag}: the refusal moved the winner");
+        assert!(
+            fs::read_dir(&desk_ws).unwrap().next().is_none(),
+            "{tag}: the destination changed"
+        );
+    }
+}
+
+/// WHEN a handoff's own snapshot lands on a side ref because the workspace
+/// was already handed off THE SYSTEM SHALL check layout and session
+/// selection against the head it actually publishes, refuse a choice that
+/// is only in the local side snapshot before publication, and keep that
+/// local recovery work.
+#[test]
+fn handoff_checks_the_head_it_publishes() {
+    let laptop = TestEnv::new();
+    let devbox = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    let ssh = fake_ssh(&devbox, "ssh", None);
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "a.txt", b"one\n");
+    let projects = laptop
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encode_for_test(&ws));
+    fs::create_dir_all(&projects).unwrap();
+    let session = |sid: &str| {
+        format!(
+            "{{\"sessionId\":\"{sid}\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"lorem\"}}}}\n",
+            ws.to_string_lossy()
+        )
+    };
+    fs::write(projects.join("sid-1.jsonl"), session("sid-1")).unwrap();
+    ok(&laptop, &ws, &["init"], None);
+    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    ok(&laptop, &ws, &["key", "add", &devbox_key], None);
+    json(
+        &laptop,
+        &ws,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &devbox_key,
+        ],
+        Some(&ssh),
+    );
+    let handed = json(&laptop, &ws, &["handoff", "devbox"], Some(&ssh));
+    assert_eq!(handed["released"], true);
+
+    // The new session exists only on this machine's side line. The main
+    // head that a second handoff would publish does not contain it.
+    fs::write(projects.join("sid-2.jsonl"), session("sid-2")).unwrap();
+    let side = json(&laptop, &ws, &["snap", "-m", "side"], None);
+    let side_ref = side["side_ref"].as_str().unwrap().to_owned();
+    assert!(!side_ref.is_empty());
+    let before = listed_ref(&json(&laptop, &ws, &["refs", "devbox"], Some(&ssh)), "main");
+
+    let output = run(
+        &laptop,
+        &ws,
+        &[
+            "handoff",
+            "devbox",
+            "--agent",
+            "claude",
+            "--session",
+            "sid-2",
+        ],
+        Some(&ssh),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("the checked snapshot is not the one that would be published"),
+        "{stderr}"
+    );
+    let after = listed_ref(&json(&laptop, &ws, &["refs", "devbox"], Some(&ssh)), "main");
+    assert_eq!(after, before, "the refusal moved the published head");
+    let local = json(&laptop, &ws, &["refs"], None);
+    let _ = listed_ref(&local, &side_ref);
+    assert_eq!(
+        json(
+            &laptop,
+            &ws,
+            &["show", side["snapshot"].as_str().unwrap()],
+            None
+        )["id"],
+        side["snapshot"],
+        "the local side snapshot was lost"
+    );
+}
+
+/// WHEN another snapshot moves the ref between the handoff's own snapshot
+/// and its scan THE SYSTEM SHALL refuse before publication rather than push
+/// a head whose layout and session selection were never checked.
+#[test]
+fn handoff_refuses_head_moved_after_snap() {
+    struct Stopped(Option<std::process::Child>);
+    impl Stopped {
+        fn resume_and_wait(&mut self) -> std::process::ExitStatus {
+            let pid = self.0.as_ref().unwrap().id().to_string();
+            assert!(
+                std::process::Command::new("kill")
+                    .args(["-CONT", pid.as_str()])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            self.0.take().unwrap().wait().unwrap()
+        }
+    }
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let pid = child.id().to_string();
+                let _ = std::process::Command::new("kill")
+                    .args(["-CONT", pid.as_str()])
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let laptop = TestEnv::new();
+    let devbox = TestEnv::new();
+    set_machine_name(&laptop, "laptop");
+    let ssh = fake_ssh(&devbox, "ssh", None);
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "a.txt", b"one\n");
+    let projects = laptop
+        .paths()
+        .claude_config_dir()
+        .join("projects")
+        .join(encode_for_test(&ws));
+    fs::create_dir_all(&projects).unwrap();
+    let session = |sid: &str, filler: usize| {
+        format!(
+            "{{\"sessionId\":\"{sid}\",\"cwd\":\"{}\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"{}\"}}}}\n",
+            ws.to_string_lossy(),
+            "x".repeat(filler)
+        )
+    };
+    fs::write(projects.join("sid-1.jsonl"), session("sid-1", 0)).unwrap();
+    let started = json(&laptop, &ws, &["init"], None);
+    let repo_id: RepoId = started["repository"].as_str().unwrap().parse().unwrap();
+    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    ok(&laptop, &ws, &["key", "add", &devbox_key], None);
+    json(
+        &laptop,
+        &ws,
+        &[
+            "pair",
+            "devbox",
+            "--ssh",
+            "devbox",
+            "--expect-recipient",
+            &devbox_key,
+        ],
+        Some(&ssh),
+    );
+    let seed = json(&laptop, &ws, &["snap", "-m", "seed"], None)["snapshot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    json(&laptop, &ws, &["push", "devbox"], Some(&ssh));
+    let before = listed_ref(&json(&laptop, &ws, &["refs", "devbox"], Some(&ssh)), "main");
+
+    // The handoff's own snapshot carries a large sessions tree so its
+    // post-snapshot layout and selection checks are observably long. That
+    // lets this fixture stop it there, as a file barrier would, instead of
+    // racing an ordinary fast path.
+    for n in 0..64 {
+        let sid = format!("00000000-0000-0000-0000-{n:012x}");
+        fs::write(
+            projects.join(format!("{sid}.jsonl")),
+            session(&sid, 1_000_000),
+        )
+        .unwrap();
+    }
+    write(&ws, "a.txt", b"two\n");
+
+    let identity = tidepack_store::load_or_create_identity(laptop.paths().config_dir()).unwrap();
+    let store = Store::open(&laptop.paths(), repo_id, &[Box::new(identity)]).unwrap();
+    let main = RefName::parse("main").unwrap();
+    let stdout_path = laptop.root().join("handoff.stdout");
+    let stderr_path = laptop.root().join("handoff.stderr");
+    let mut command = laptop.command(&tidepack_binary());
+    command
+        .current_dir(&ws)
+        .args([
+            "handoff",
+            "devbox",
+            "--agent",
+            "claude",
+            "--session",
+            "sid-1",
+        ])
+        .env("TIDEPACK_SSH_COMMAND", &ssh)
+        .stdout(Stdio::from(fs::File::create(&stdout_path).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&stderr_path).unwrap()));
+    let child = command.spawn().unwrap();
+    let pid = child.id().to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let handed = loop {
+        let now = store.db().read_ref(&main, store.crypto()).unwrap();
+        if let Some(state) = now
+            && state.snapshot.to_string() != seed
+        {
+            break state.snapshot.to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the handoff never saved its snapshot"
+        );
+        std::thread::yield_now();
+    };
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-STOP", pid.as_str()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Stopped(Some(child));
+
+    // A second writer moves the local ref on to a head the stopped handoff
+    // never checked. The selected session is not in that head.
+    fs::remove_dir_all(&projects).unwrap();
+    fs::create_dir_all(&projects).unwrap();
+    fs::write(projects.join("sid-2.jsonl"), session("sid-2", 0)).unwrap();
+    write(&ws, "a.txt", b"three\n");
+    let concurrent = json(&laptop, &ws, &["snap", "-m", "concurrent"], None)["snapshot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(concurrent, seed);
+
+    let status = child.resume_and_wait();
+    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
+    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
+    let after = listed_ref(&json(&laptop, &ws, &["refs", "devbox"], Some(&ssh)), "main");
+    assert_eq!(status.code(), Some(3), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stderr.contains("changed while it was being saved for handoff"),
+        "{stderr}"
+    );
+    assert_eq!(after, before, "the refusal published the unchecked head");
+    assert_ne!(after["snapshot"].as_str(), Some(handed.as_str()));
+    assert_eq!(
+        json(&laptop, &ws, &["show", &concurrent], None)["id"],
+        concurrent,
+        "the concurrent local snapshot was lost"
+    );
 }
 
 fn set_machine_name(env: &TestEnv, name: &str) {
@@ -1402,8 +2675,8 @@ fn stale_laptop_is_fenced_off() {
     write(&ws, "a.txt", b"stale laptop\n");
     let stale = json(&laptop, &ws, &["snap"], None);
     let output = run(&laptop, &ws, &["push"], Some(&ssh));
-    assert_eq!(output.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
     assert!(
         stderr.contains("main was handed off") && stderr.contains("hint:"),
         "{stderr}"

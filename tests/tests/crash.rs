@@ -453,6 +453,20 @@ fn encode_ws(ws: &Path) -> String {
         .collect()
 }
 
+fn receive_record(env: &TestEnv, repo: &str) -> (String, Value) {
+    let dir = env.paths().state_dir().join("operations").join(repo);
+    for entry in fs::read_dir(&dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            if value["direction"] == "Receive" {
+                return (value["id"].as_str().unwrap().to_owned(), value);
+            }
+        }
+    }
+    panic!("no receive record for {repo}");
+}
+
 /// A laptop/desk pair over a file remote with one session, plus its
 /// prepared operation id. Returns (laptop, desk, laptop ws, repo, url, op).
 fn recovery_pair() -> (TestEnv, TestEnv, PathBuf, String, String, String) {
@@ -511,9 +525,20 @@ fn handoff_recovery_table() {
         assert!(!laptop.root().join("remote").join(&repo).exists());
         let shown = rec_json(&laptop, &ws, &["operation", "show", &op]);
         assert_eq!(shown["stage"], "sending");
+        assert_eq!(shown["next_action"], "refresh");
+        // One absent observation does not prove the send never left:
+        // the outcome stays uncertain and a direct reapply refuses
+        // without aborting the record or sending anything.
         let refreshed = rec_json(&laptop, &ws, &["operation", "show", &op, "--refresh"]);
-        assert_eq!(refreshed["stage"], "aborted");
+        assert_eq!(refreshed["stage"], "sending");
         assert_eq!(refreshed["refreshed"], true);
+        assert_eq!(refreshed["observed"]["state"], "absent");
+        let again = rec_run(&laptop, &ws, &["handoff", "--apply", &op], None);
+        let again_stderr = String::from_utf8_lossy(&again.stderr).into_owned();
+        assert_eq!(again.status.code(), Some(1), "{again_stderr}");
+        assert!(again_stderr.contains("refresh"), "{again_stderr}");
+        let shown = rec_json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(shown["stage"], "sending");
         assert!(!laptop.root().join("remote").join(&repo).exists());
     }
 
@@ -534,6 +559,15 @@ fn handoff_recovery_table() {
         );
         let shown = rec_json(&laptop, &ws, &["operation", "show", &op]);
         assert_eq!(shown["stage"], "sending");
+        // Direct reapply before refresh must not abort a landed
+        // release or send again (E07).
+        let direct = rec_run(&laptop, &ws, &["handoff", "--apply", &op], None);
+        assert_eq!(direct.status.code(), Some(1));
+        let shown = rec_json(&laptop, &ws, &["operation", "show", &op]);
+        assert_eq!(
+            shown["stage"], "sending",
+            "direct reapply rewrote the record"
+        );
         let refreshed = rec_json(&laptop, &ws, &["operation", "show", &op, "--refresh"]);
         assert_eq!(refreshed["stage"], "released");
         assert_eq!(refreshed["achieved"]["version"], 1);
@@ -590,7 +624,72 @@ fn handoff_recovery_table() {
             .unwrap()
             .clone();
         assert_eq!(main["owner_name"], "desk");
-        rec_ok(
+        let (op_id, record) = receive_record(&desk, &repo);
+        assert_eq!(record["stage"], "Claimed", "{record}");
+        assert!(
+            record["baseline"].is_object(),
+            "receive record carries no baseline: {record}"
+        );
+        // Discoverable without any workspace: the desk root holds no
+        // checkout config, yet the record shows by id alone.
+        let shown = rec_ok(&desk, desk.root(), &["operation", "show", &op_id]);
+        assert!(shown.contains(&op_id), "{shown}");
+        assert!(shown.contains("claimed"), "{shown}");
+        // A3: with the receipt truncated, discovery must refuse by
+        // name instead of skipping the damage and claiming again.
+        let record_path = desk
+            .paths()
+            .state_dir()
+            .join("operations")
+            .join(&repo)
+            .join(format!("{op_id}.json"));
+        let intact = fs::read(&record_path).unwrap();
+        fs::write(&record_path, b"{\"id\":\"truncated").unwrap();
+        let shown_bad = rec_run(&desk, desk.root(), &["operation", "show", &op_id], None);
+        let shown_bad_err = String::from_utf8_lossy(&shown_bad.stderr).into_owned();
+        assert_eq!(shown_bad.status.code(), Some(1), "{shown_bad_err}");
+        assert!(
+            shown_bad_err.contains("cannot read local state"),
+            "{shown_bad_err}"
+        );
+        let refused = rec_run(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+            ],
+            None,
+        );
+        let refused_err = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert_eq!(refused.status.code(), Some(1), "{refused_err}");
+        assert!(
+            refused_err.contains("cannot read local state"),
+            "{refused_err}"
+        );
+        // Recovery guidance must preserve the evidence: telling the
+        // user to delete the record would recreate the second claim.
+        assert!(
+            refused_err.contains("keep the damaged record as evidence"),
+            "{refused_err}"
+        );
+        assert!(!refused_err.contains("fix or remove"), "{refused_err}");
+        assert!(!desk_ws.join("a.txt").exists());
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let still = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(still, main, "damaged receipt caused a second claim");
+        fs::write(&record_path, &intact).unwrap();
+        let retried = rec_json(
             &desk,
             desk.root(),
             &[
@@ -602,7 +701,22 @@ fn handoff_recovery_table() {
                 desk_ws.to_str().unwrap(),
             ],
         );
+        assert_eq!(retried["operation_id"], op_id, "{retried}");
         assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+        // E02: the retry continues the same claim — no second
+        // ownership transition, same journal record, terminal stage.
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let after = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(after, main, "retry moved the ref again");
+        let (again_id, record) = receive_record(&desk, &repo);
+        assert_eq!(again_id, op_id);
+        assert_eq!(record["stage"], "Imported", "{record}");
         let session = desk
             .paths()
             .claude_config_dir()
@@ -644,6 +758,16 @@ fn handoff_recovery_table() {
             .join(encode_ws(&desk_ws))
             .join("sid-1.jsonl");
         assert!(!session.exists(), "session imported before the crash point");
+        let (op_id, record) = receive_record(&desk, &repo);
+        assert_eq!(record["stage"], "Restored", "{record}");
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let before = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
         rec_ok(
             &desk,
             desk.root(),
@@ -657,11 +781,213 @@ fn handoff_recovery_table() {
             ],
         );
         assert!(session.is_file(), "session not imported on retry");
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let after = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(after, before, "retry claimed again");
+        let (again_id, record) = receive_record(&desk, &repo);
+        assert_eq!(again_id, op_id);
+        assert_eq!(record["stage"], "Imported", "{record}");
         let text = fs::read_to_string(&session).unwrap();
         assert!(
             text.contains(&desk_ws.to_string_lossy().into_owned()),
             "{text}"
         );
+    }
+
+    // An edit landing after the crash but before the retry is
+    // preserved at its kept path by the guarded continuation, and
+    // the claimed tuple does not move.
+    {
+        let (laptop, desk, ws, repo, url, op) = recovery_pair();
+        rec_json(&laptop, &ws, &["handoff", "--apply", &op]);
+        let desk_ws = desk.root().join("ws").join("copy");
+        let crashed = rec_run(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+            ],
+            Some("resume.after_claim_before_restore"),
+        );
+        assert_eq!(crashed.status.signal(), Some(6), "not aborted after claim");
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let before = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        fs::write(desk_ws.join("a.txt"), b"tampered after claim\n").unwrap();
+        let (op_id, _record) = receive_record(&desk, &repo);
+        let output = rec_run(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+            ],
+            None,
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("kept at"), "{stderr}");
+        assert!(
+            stderr.contains(&op_id),
+            "failure does not name its operation: {stderr}"
+        );
+        let kept: Vec<_> = fs::read_dir(&desk_ws)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.to_string_lossy().contains(".tidepack-kept-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read(&kept[0]).unwrap(), b"tampered after claim\n");
+        assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+        let refs = rec_json(&laptop, &ws, &["refs", "store"]);
+        let after = refs["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(after, before, "the refused retry moved the ref");
+    }
+
+    // Edits made in a restored folder before its imports finished: the
+    // old receipt is closed once, then a fresh resume saves the edits on
+    // a side ref and completes.
+    {
+        let (laptop, desk, ws, repo, url, op) = recovery_pair();
+        rec_json(&laptop, &ws, &["handoff", "--apply", &op]);
+        let desk_ws = desk.root().join("ws").join("copy");
+        let to = desk_ws.to_str().unwrap();
+        let resume = ["resume", repo.as_str(), "--from", &url, "--to", to];
+        let crashed = rec_run(
+            &desk,
+            desk.root(),
+            &resume,
+            Some("resume.after_restore_before_import"),
+        );
+        assert_eq!(crashed.status.signal(), Some(6));
+        fs::write(desk_ws.join("a.txt"), b"desk edit\n").unwrap();
+        let refused = rec_run(&desk, desk.root(), &resume, None);
+        let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert_eq!(refused.status.code(), Some(3), "{stderr}");
+        assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"desk edit\n");
+        let (_, record) = receive_record(&desk, &repo);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        let again = rec_json(&desk, desk.root(), &resume);
+        let saved = again["saved_ref"].as_str().unwrap().to_owned();
+        assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+        let recovered = desk.root().join("ws").join("saved");
+        rec_ok(
+            &desk,
+            &desk_ws,
+            &["fork", "saved", &saved, "--to", recovered.to_str().unwrap()],
+        );
+        assert_eq!(fs::read(recovered.join("a.txt")).unwrap(), b"desk edit\n");
+    }
+
+    // Ownership moved on after an interrupted claim, at a remote and in
+    // a local receipt: the old receipt refuses once without claiming,
+    // and the next resume starts over.
+    {
+        let (laptop, desk, ws, repo, url, op) = recovery_pair();
+        rec_json(&laptop, &ws, &["handoff", "--apply", &op]);
+        let desk_ws = desk.root().join("ws").join("copy");
+        let to = desk_ws.to_str().unwrap();
+        let resume = ["resume", repo.as_str(), "--from", &url, "--to", to];
+        let crashed = rec_run(
+            &desk,
+            desk.root(),
+            &resume,
+            Some("resume.after_claim_before_restore"),
+        );
+        assert_eq!(crashed.status.signal(), Some(6));
+        rec_ok(&laptop, &ws, &["take", "store", "--force"]);
+        fs::write(ws.join("a.txt"), b"two\n").unwrap();
+        rec_json(&laptop, &ws, &["handoff", "store"]);
+        let before = rec_json(&laptop, &ws, &["refs", "store"]);
+        let refused = rec_run(&desk, desk.root(), &resume, None);
+        let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert_eq!(refused.status.code(), Some(3), "{stderr}");
+        assert_eq!(rec_json(&laptop, &ws, &["refs", "store"]), before);
+        let (_, record) = receive_record(&desk, &repo);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        assert_eq!(record["reason"], "remote_moved", "{record}");
+        rec_ok(&desk, desk.root(), &resume);
+        assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"two\n");
+    }
+    {
+        let (laptop, _desk, ws, repo, _url, _op) = recovery_pair();
+        let copy = laptop.root().join("ws").join("copy");
+        let resume = ["resume", repo.as_str(), "--to", copy.to_str().unwrap()];
+        let crashed = rec_run(
+            &laptop,
+            laptop.root(),
+            &resume,
+            Some("resume.after_claim_before_restore"),
+        );
+        assert_eq!(crashed.status.signal(), Some(6));
+        fs::write(ws.join("a.txt"), b"two\n").unwrap();
+        rec_ok(&laptop, &ws, &["snap", "-m", "moved on"]);
+        let refused = rec_run(&laptop, laptop.root(), &resume, None);
+        let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert_eq!(refused.status.code(), Some(3), "{stderr}");
+        let (_, record) = receive_record(&laptop, &repo);
+        assert_eq!(record["stage"], "Aborted", "{record}");
+        rec_ok(&laptop, laptop.root(), &resume);
+        assert_eq!(fs::read(copy.join("a.txt")).unwrap(), b"two\n");
+    }
+
+    // A files-only receipt is terminal: the record reaches Imported
+    // with sessions skipped instead of stranding at Restored.
+    {
+        let (laptop, desk, ws, repo, url, op) = recovery_pair();
+        rec_json(&laptop, &ws, &["handoff", "--apply", &op]);
+        let desk_ws = desk.root().join("ws").join("copy");
+        rec_ok(
+            &desk,
+            desk.root(),
+            &[
+                "resume",
+                &repo,
+                "--from",
+                &url,
+                "--to",
+                desk_ws.to_str().unwrap(),
+                "--no-sessions",
+            ],
+        );
+        assert_eq!(fs::read(desk_ws.join("a.txt")).unwrap(), b"one\n");
+        let session = desk
+            .paths()
+            .claude_config_dir()
+            .join("projects")
+            .join(encode_ws(&desk_ws))
+            .join("sid-1.jsonl");
+        assert!(!session.exists(), "session imported despite --no-sessions");
+        let (_id, record) = receive_record(&desk, &repo);
+        assert_eq!(record["stage"], "Imported", "{record}");
+        assert_eq!(record["reason"], "sessions_skipped", "{record}");
     }
 
     // A corrupt journal refuses by name and acts on nothing.

@@ -31,7 +31,8 @@ cd "$WS_OLD"
 printf 'compat seed\n' > notes.txt
 mkdir -p src
 printf 'fn main() {}\n' > src/main.rs
-"$OLD_BIN" init --name compat >/dev/null
+repo_id=$("$OLD_BIN" init --name compat --json | jq -er .repository)
+[[ "$repo_id" =~ ^[0-9a-f]{32}$ ]] || fail "init did not return a full repository id"
 "$OLD_BIN" snap -m "old release snapshot" >/dev/null
 "$OLD_BIN" remote add store "file://$WORK/remote" >/dev/null
 "$OLD_BIN" push store >/dev/null
@@ -64,8 +65,13 @@ grep -qx 'second version' notes.txt || fail "pulled notes.txt content differs"
 echo "new binary pulls from old remote OK"
 
 # --- new build resumes from the remote with no local store
+# The lone-repository name fallback is gone since 0.3.0: pickup names
+# the full repository id, and a mismatched id refuses.
 mkdir -p "$WORK/home2"
-TIDEPACK_HOME="$WORK/home2" "$NEW_BIN" resume compat --from "file://$WORK/remote" --to "$WS_RESUMED" >/dev/null \
+if TIDEPACK_HOME="$WORK/home2" "$NEW_BIN" resume 00000000000000000000000000000000 --from "file://$WORK/remote" --to "$WORK/ws-wrong" >/dev/null 2>&1; then
+  fail "resume accepted a mismatched repository id"
+fi
+TIDEPACK_HOME="$WORK/home2" "$NEW_BIN" resume "$repo_id" --from "file://$WORK/remote" --to "$WS_RESUMED" >/dev/null \
   || fail "new binary cannot resume from an old remote"
 grep -qx 'second version' "$WS_RESUMED/notes.txt" || fail "resumed notes.txt content differs"
 echo "new binary resumes from old remote OK"

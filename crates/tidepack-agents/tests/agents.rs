@@ -45,7 +45,7 @@ fn manifest_roundtrip() {
             },
             AgentManifest {
                 agent: "codex".to_owned(),
-                version: None,
+                version: Some("0.174.0".to_owned()),
                 format: "unknown".to_owned(),
                 sessions: Vec::new(),
                 extra: Vec::new(),
@@ -104,7 +104,9 @@ fn claude_discover_by_cwd_scan() {
     let adapter = ClaudeAdapter::new(home.clone());
     let groups = adapter.discover(Path::new("/home/alice/ws")).unwrap();
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].files.len(), 2);
+    // Corroborated grouping: the elsewhere session in the same folder
+    // is not this workspace's to capture.
+    assert_eq!(groups[0].files.len(), 1);
     assert!(groups[0].session_ids.contains(&"sid-1".to_owned()));
 }
 
@@ -280,7 +282,7 @@ fn launch_plan_table() {
         agents: vec![
             AgentManifest {
                 agent: "claude".to_owned(),
-                version: None,
+                version: Some("2.1.337".to_owned()),
                 format: claude_format.to_owned(),
                 sessions: vec![
                     ManifestSession {
@@ -297,7 +299,7 @@ fn launch_plan_table() {
             },
             AgentManifest {
                 agent: "codex".to_owned(),
-                version: None,
+                version: Some("0.174.0".to_owned()),
                 format: codex_format.to_owned(),
                 sessions: vec![ManifestSession {
                     id: "cx-1".to_owned(),
@@ -309,13 +311,47 @@ fn launch_plan_table() {
         ],
     };
 
+    // Captured bytes decide eligibility per conversation now.
+    let claude_file = |id: &str| {
+        tidepack_agents::CapturedFile {
+        path: format!("claude/{id}.jsonl").into_bytes(),
+        bytes: format!(
+            "{{\"sessionId\":\"{id}\",\"cwd\":\"/home/alice/ws\",\"version\":\"2.1.337\",\"type\":\"user\",\"message\":{{\"content\":\"x\"}}}}\n"
+        )
+        .into_bytes(),
+    }
+    };
+    let codex_file = tidepack_agents::CapturedFile {
+        path: b"codex/rollout-cx-1.jsonl".to_vec(),
+        bytes: b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"cx-1\",\"cwd\":\"/home/alice/ws\"}}\n".to_vec(),
+    };
+    let captured_all = vec![
+        claude_file("sid-old"),
+        claude_file("sid-new"),
+        codex_file.clone(),
+    ];
+
     // Two launchable agents and no choice: nothing launches implicitly.
-    let plan = launch_plan(&manifest("known", "known"), None, &both).unwrap();
+    let plan = launch_plan(&manifest("known", "known"), None, &both, &captured_all).unwrap();
     assert_eq!(plan.argv, None);
     assert_eq!(plan.candidates, 2);
 
-    // Codex unknown format leaves Claude's last session as the one pair.
-    let plan = launch_plan(&manifest("known", "unknown"), None, &both).unwrap();
+    // Codex's own bytes are unknown: Claude's last session is the one pair.
+    let captured_unknown_codex = vec![
+        claude_file("sid-old"),
+        claude_file("sid-new"),
+        tidepack_agents::CapturedFile {
+            path: b"codex/rollout-cx-1.jsonl".to_vec(),
+            bytes: b"not json\n".to_vec(),
+        },
+    ];
+    let plan = launch_plan(
+        &manifest("known", "unknown"),
+        None,
+        &both,
+        &captured_unknown_codex,
+    )
+    .unwrap();
     assert_eq!(
         plan.argv,
         Some(vec![
@@ -328,7 +364,13 @@ fn launch_plan_table() {
 
     // An explicit older choice launches exactly that conversation.
     let choice = SessionChoice::new(AgentKind::Claude, "sid-old").unwrap();
-    let plan = launch_plan(&manifest("known", "known"), Some(&choice), &both).unwrap();
+    let plan = launch_plan(
+        &manifest("known", "known"),
+        Some(&choice),
+        &both,
+        &captured_all,
+    )
+    .unwrap();
     assert_eq!(
         plan.argv,
         Some(vec![
@@ -341,16 +383,41 @@ fn launch_plan_table() {
     // Missing, disabled, unknown-format, and duplicate choices refuse.
     let missing = SessionChoice::new(AgentKind::Claude, "sid-gone").unwrap();
     assert!(matches!(
-        launch_plan(&manifest("known", "known"), Some(&missing), &both),
+        launch_plan(
+            &manifest("known", "known"),
+            Some(&missing),
+            &both,
+            &captured_all
+        ),
         Err(tidepack_agents::SelectError::NotInSnapshot { .. })
     ));
     let disabled = SessionChoice::new(AgentKind::Codex, "cx-1").unwrap();
     assert!(matches!(
-        launch_plan(&manifest("known", "known"), Some(&disabled), &claude_only),
+        launch_plan(
+            &manifest("known", "known"),
+            Some(&disabled),
+            &claude_only,
+            &captured_all
+        ),
         Err(tidepack_agents::SelectError::AgentDisabled { .. })
     ));
+    // sid-old's own bytes are garbage even though its sibling and the
+    // agent-wide manifest flag say "known": eligibility is per chat.
+    let captured_unknown_claude = vec![
+        tidepack_agents::CapturedFile {
+            path: b"claude/sid-old.jsonl".to_vec(),
+            bytes: b"not json at all\n".to_vec(),
+        },
+        claude_file("sid-new"),
+        codex_file.clone(),
+    ];
     assert!(matches!(
-        launch_plan(&manifest("unknown", "known"), Some(&choice), &both),
+        launch_plan(
+            &manifest("known", "known"),
+            Some(&choice),
+            &both,
+            &captured_unknown_claude
+        ),
         Err(tidepack_agents::SelectError::UnknownFormat { .. })
     ));
     let mut duplicated = manifest("known", "known");
@@ -359,7 +426,7 @@ fn launch_plan_table() {
         files: vec!["sid-old-again.jsonl".to_owned()],
     });
     assert!(matches!(
-        launch_plan(&duplicated, Some(&choice), &both),
+        launch_plan(&duplicated, Some(&choice), &both, &captured_all),
         Err(tidepack_agents::SelectError::Duplicate { .. })
     ));
 
@@ -461,6 +528,30 @@ fn import_conflict_refuses() {
         "{error:?}"
     );
     assert_eq!(fs::read(&placed2).unwrap(), b"late divergent session\n");
+
+    // A directory at the destination is unsupported: preflight says so,
+    // and even --force refuses before replacing or writing anything.
+    fs::remove_file(&placed2).unwrap();
+    fs::create_dir(&placed2).unwrap();
+    fs::write(placed2.join("keep.txt"), b"keep\n").unwrap();
+    let verdicts = adapter2
+        .preflight(
+            &captured(&incoming),
+            b"/home/alice/ws",
+            Path::new("/home/bob/shop"),
+        )
+        .unwrap();
+    assert_eq!(
+        verdicts,
+        vec![(b"sid-1.jsonl".to_vec(), Verdict::Unsupported)]
+    );
+    let error = import_one(&home2, None, &incoming, true).unwrap_err();
+    assert!(
+        matches!(error, tidepack_agents::AgentsError::Unsupported { .. }),
+        "{error:?}"
+    );
+    assert!(placed2.is_dir());
+    assert_eq!(fs::read(placed2.join("keep.txt")).unwrap(), b"keep\n");
 }
 
 #[test]
@@ -687,4 +778,70 @@ fn fixture_roundtrip_codex_0_174_0() {
         .unwrap()
         .remove("runtime_workspace_roots");
     assert_eq!(imported_lines, original_lines);
+}
+
+#[test]
+fn claude_discover_corroborates_shared_encoded_folder() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("claude-home");
+    let adapter = ClaudeAdapter::new(home.clone());
+    let ws_a = Path::new("/home/u/a-b");
+    let ws_b = Path::new("/home/u/a/b");
+    // Both workspaces encode to the same project folder.
+    let folder = home
+        .join("projects")
+        .join(tidepack_agents::claude::encode_workspace_path(ws_a));
+    assert_eq!(
+        tidepack_agents::claude::encode_workspace_path(ws_b),
+        tidepack_agents::claude::encode_workspace_path(ws_a)
+    );
+    let write = |rel: &str, body: &str| {
+        let path = folder.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+    };
+    let line = |cwd: &str| {
+        format!(
+            "{{\"sessionId\":\"x\",\"cwd\":\"{cwd}\",\"type\":\"user\",\"message\":{{\"content\":\"hi\"}}}}\n"
+        )
+    };
+    write("sid-a.jsonl", &line("/home/u/a-b"));
+    write("sid-b.jsonl", &line("/home/u/a/b"));
+    write("sid-b/subagents/agent-1.jsonl", &line("/home/u/a/b"));
+    write("sid-x.jsonl", "not json at all\n");
+    write("memory/MEMORY.md", "notes\n");
+
+    let groups_a = adapter.discover(ws_a).unwrap();
+    let ids_a: Vec<&str> = groups_a
+        .iter()
+        .flat_map(|group| group.session_ids.iter().map(String::as_str))
+        .collect();
+    assert!(ids_a.contains(&"sid-a"), "{ids_a:?}");
+    assert!(ids_a.contains(&"sid-x"), "{ids_a:?}");
+    assert!(!ids_a.contains(&"sid-b"), "{ids_a:?}");
+    let files_a: Vec<String> = groups_a
+        .iter()
+        .flat_map(|group| {
+            group
+                .files
+                .iter()
+                .map(|rel| String::from_utf8_lossy(rel).into_owned())
+        })
+        .collect();
+    assert!(
+        files_a.contains(&"memory/MEMORY.md".to_string()),
+        "{files_a:?}"
+    );
+    assert!(
+        !files_a.iter().any(|rel| rel.starts_with("sid-b")),
+        "{files_a:?}"
+    );
+
+    let groups_b = adapter.discover(ws_b).unwrap();
+    let ids_b: Vec<&str> = groups_b
+        .iter()
+        .flat_map(|group| group.session_ids.iter().map(String::as_str))
+        .collect();
+    assert!(ids_b.contains(&"sid-b"), "{ids_b:?}");
+    assert!(!ids_b.contains(&"sid-a"), "{ids_b:?}");
 }

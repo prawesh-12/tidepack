@@ -729,6 +729,42 @@ fn fork_refuses_linked_snapshot() {
 /// named, and a fake SSH command records any attempt to run it. Log and
 /// refs must be identical before and after: ready takes no snapshot.
 #[test]
+fn ready_creates_nothing() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let remote_url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &remote_url]);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+
+    // Remove the machine identity and machine record: inspection must
+    // refuse rather than mint replacements, on both ready paths.
+    let config_dir = env.paths().config_dir().to_path_buf();
+    let identity = config_dir.join("identity.txt");
+    let machine = config_dir.join("machine.toml");
+    assert!(identity.is_file() && machine.is_file());
+    fs::remove_file(&identity).unwrap();
+    fs::remove_file(&machine).unwrap();
+    for args in [&["ready", "--json"][..], &["ready", "store", "--json"][..]] {
+        let output = env
+            .cmd()
+            .current_dir(&ws)
+            .args(args.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            !identity.exists() && !machine.exists(),
+            "ready created identity/machine state: {args:?}"
+        );
+    }
+}
+
+#[test]
 fn ready_local_table() {
     let env = TestEnv::new();
     let ws = workspace(&env);
@@ -835,7 +871,10 @@ fn ready_local_table() {
     assert_eq!(session_only["workspace"]["changed_files"], 0);
     assert_eq!(session_only["session"]["files_newer_than_snapshot"], 1);
     assert_eq!(session_only["state"], "changes_pending");
-    assert_eq!(reasons(&session_only), vec!["session_newer".to_string()]);
+    assert_eq!(
+        reasons(&session_only),
+        vec!["session_newer".to_string(), "session_settling".to_string()]
+    );
     fs::remove_file(&session_file).unwrap();
 
     // No baseline snapshot yet.
@@ -1329,6 +1368,13 @@ fn hook_reads_cwd_and_session_id() {
     assert_eq!(events[0]["outcome"], "snapshot");
     assert_eq!(events[0]["snapshot"], snap["id"]);
     assert_eq!(events[0]["historical"], true);
+    assert!(
+        events[0]["elapsed_ms"].as_u64().is_some(),
+        "elapsed_ms missing: {events:?}"
+    );
+    let human_status = ok(&env, &ws, &["hooks", "status"]);
+    assert!(human_status.contains("last observation"), "{human_status}");
+    assert!(human_status.contains("historical"), "{human_status}");
 
     // A second workspace under the same agent keeps its own event.
     let ws2 = env.workspace("other-api");
@@ -1383,6 +1429,108 @@ fn hook_never_fails() {
     assert!(stderr.contains("snapshot skipped (see"), "{stderr}");
     let hook_log = fs::read_to_string(env.paths().state_dir().join("hook.log")).unwrap();
     assert!(hook_log.contains("error:"), "{hook_log}");
+}
+
+#[test]
+fn hook_recovers_corrupt_health() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    ok(&env, &ws, &["snap", "-m", "first"]);
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+
+    let config_text = fs::read_to_string(ws.join(".tidepack.toml")).unwrap();
+    let repo_id: RepoId = config_text
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("id = ")
+                .and_then(|rest| rest.split('"').nth(1))
+        })
+        .unwrap()
+        .parse()
+        .unwrap();
+    let health = env
+        .paths()
+        .state_dir()
+        .join("hook-health")
+        .join(repo_id.to_string())
+        .join("claude.json");
+    assert!(health.is_file(), "health evidence was not recorded");
+
+    // Truncated (unparseable) health evidence is quarantined and
+    // rebuilt by the next hook; the capture itself still succeeds.
+    fs::write(&health, "{").unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stdout.is_empty());
+    let siblings: Vec<_> = fs::read_dir(health.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("claude.json.corrupt-")
+        })
+        .collect();
+    assert_eq!(
+        siblings.len(),
+        1,
+        "corrupt evidence not quarantined: {siblings:?}"
+    );
+    assert_eq!(fs::read_to_string(&siblings[0]).unwrap(), "{");
+    let rebuilt: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&health).unwrap()).unwrap();
+    assert_eq!(rebuilt["entries"].as_array().unwrap().len(), 1, "{rebuilt}");
+
+    // A future-version file is never quarantined or replaced: the
+    // hook still captures, and the foreign record stays untouched.
+    let future = "{\"v\":99,\"kind\":\"hook_health\"}\n";
+    fs::write(&health, future).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v3(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(&health).unwrap(), future);
+
+    // A symlinked health file is likewise never followed or replaced.
+    let outside = env.root().join("outside.json");
+    fs::write(&outside, "{}\n").unwrap();
+    fs::remove_file(&health).unwrap();
+    std::os::unix::fs::symlink(&outside, &health).unwrap();
+    fs::write(ws.join("src/main.rs"), b"fn main() { v4(); }\n").unwrap();
+    let output = run_stdin(
+        &env,
+        &ws,
+        &["snap", "--hook", "claude"],
+        &hook_json(&ws, "sid-1"),
+    );
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        fs::symlink_metadata(&health)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "{}\n");
 }
 
 #[test]

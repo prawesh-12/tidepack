@@ -3213,6 +3213,7 @@ dependencies = [
  "age",
  "anyhow",
  "assert_cmd",
+ "blake3",
  "clap",
  "data-encoding",
  "getrandom 0.4.3",

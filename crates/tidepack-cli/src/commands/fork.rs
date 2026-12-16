@@ -47,7 +47,7 @@ pub fn run(context: &Context, args: ForkArgs) -> Result<()> {
 
     let workspace = &opened.checkout.path;
     let target = match &args.to {
-        Some(dir) => context.start_dir()?.join(dir),
+        Some(dir) => context.target_folder(dir)?,
         None => {
             let mut folder = workspace
                 .file_name()
