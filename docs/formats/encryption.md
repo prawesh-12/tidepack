@@ -18,7 +18,7 @@ chunk_poly   = BLAKE3 derive_key("tidepack 2026-11-30 chunker polynomial v1",   
 chunk_aes    = BLAKE3 derive_key("tidepack 2026-11-30 chunker block cipher v1",   master_key)
 ```
 
-The context strings are part of the format. Never reuse one for another purpose, and never use `master_key` directly. Each derived key lives in one `RepoKeys` value, is wrapped in `secrecy::SecretBox`, is zeroized on drop, and is never printed (`Debug` says `RepoKeys(<redacted>)`). `RepoKeys` cannot be cloned.
+The context strings are part of the format. Never reuse one for another purpose, and never use `master_key` directly. Each derived key lives in one `RepoKeys` value, is zeroized on drop, and is never printed (`Debug` says `RepoKeys(<redacted>)`). The object, footer, record and name keys are held in `secrecy::SecretBox`; the id key and the chunker keys have their own types that zeroize on drop. `RepoKeys` cannot be cloned.
 
 `chunk_poly` is read as the first 16 bytes little-endian, reduced modulo `2^127 − 1`; a result of zero becomes one. It is the keyed Chk-PHTE polynomial described in [chunking](chunking.md). `chunk_aes` is the chunker's AES-256 key.
 

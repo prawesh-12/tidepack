@@ -48,7 +48,7 @@ Padding uses the Padmé rule ([Nikitin et al., PETS 2019](https://petsymposium.o
 
 ## Verify the release manifest
 
-Download `dist-manifest.json` and `dist-manifest.json.sig` from the [v0.1.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0). Use the [ML-DSA-87 public key](release-signing-key.pem) from a trusted copy of this repository. With OpenSSL 3.5 or later, run the following command from the directory containing the three files.
+For any release, check a downloaded archive's build provenance with `gh attestation verify ARCHIVE --repo prawesh-12/tidepack`. The v0.1.0 release also carries a separately signed manifest; v0.2.0 does not. To check a signed manifest, download `dist-manifest.json` and `dist-manifest.json.sig` from the [v0.1.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.1.0). Use the [ML-DSA-87 public key](release-signing-key.pem) from a trusted copy of this repository. With OpenSSL 3.5 or later, run the following command from the directory containing the three files.
 
 ```sh
 openssl pkeyutl -verify -rawin -pubin -inkey release-signing-key.pem \

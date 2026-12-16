@@ -15,6 +15,7 @@ Tidepack holds people's keys and moves their code between machines. A compromise
 
 ## Decision
 - Binaries are built by [dist](https://axodotdev.github.io/cargo-dist/book/reference/config.html) with `github-attestations`, `cargo-auditable` and `cargo-cyclonedx` turned on: Sigstore-signed build provenance ([GitHub artifact attestations](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)), an embedded dependency list and an SBOM. The README shows how to verify a download first.
+- The tools that build a release (dist, `cargo-auditable`, `cargo-cyclonedx`) are exact versions checked against recorded SHA-256 hashes before they run. The workflow never pipes a downloaded script into a shell (revised 2026-12-16: the commands dist generates did, and fetched the latest `cargo-auditable`).
 - crates.io releases use [trusted publishing](https://forge.rust-lang.org/infra/docs/trusted-publishing.html) from a protected, manually approved environment; no long-lived token exists.
 - CI: every action pinned to a full commit SHA, `permissions: {}` by default, no `pull_request_target`, [zizmor](https://docs.zizmor.sh/) on workflow changes, `cargo deny` advisories on every pull request. Dependency updates are made by hand: no bot opens pull requests (revised 2026-12-16, the automatic ones were not being reviewed).
 - `cargo deny` checks advisories, licences, bans and sources (crates.io only) on every pull request. New cryptographic dependencies need an ADR.

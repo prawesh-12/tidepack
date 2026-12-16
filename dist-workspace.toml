@@ -18,7 +18,8 @@ cargo-cyclonedx = true
 tap = "prawesh-12/homebrew-tap"
 publish-jobs = ["homebrew"]
 # On dist upgrades, compare the generated workflow with release.yml to preserve
-# its per-job permissions, pinned actions and separate CLI SBOM upload.
+# its per-job permissions, pinned actions, hash-checked tools and separate CLI
+# SBOM upload, and update .github/scripts/install-dist.sh.
 allow-dirty = ["ci"]
 
 [dist.github-action-commits]
