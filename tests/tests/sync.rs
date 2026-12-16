@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tidepack_core::RefName;
-use tidepack_store::{KeyFile, RepoId, StorageSide, Store, StoreDirs};
+use tidepack_store::{KeyFile, RepoId, StorageSide, Store, StoreDirs, StoreError, StoreLock};
 use tidepack_testkit::{TestEnv, read_tree, tidepack_binary};
 
 fn run(env: &TestEnv, dir: &Path, args: &[&str], ssh: Option<&Path>) -> Output {
@@ -2431,6 +2431,21 @@ fn handoff_refuses_head_moved_after_snap() {
         );
         std::thread::yield_now();
     };
+    // The snapshot is visible before its writer lets go of the store lock.
+    // Hold the lock across the stop, so the stopped handoff cannot own it
+    // and block the concurrent snapshot below.
+    let idle = loop {
+        match StoreLock::acquire(&store.dirs().lock_file(), Duration::ZERO) {
+            Ok(lock) => break lock,
+            Err(StoreError::StoreBusy { .. }) => {}
+            Err(error) => panic!("cannot take the store lock: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the handoff never released the store"
+        );
+        std::thread::yield_now();
+    };
     assert!(
         std::process::Command::new("kill")
             .args(["-STOP", pid.as_str()])
@@ -2438,6 +2453,7 @@ fn handoff_refuses_head_moved_after_snap() {
             .unwrap()
             .success()
     );
+    drop(idle);
     let mut child = Stopped(Some(child));
 
     // A second writer moves the local ref on to a head the stopped handoff
