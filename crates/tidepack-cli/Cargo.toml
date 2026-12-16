@@ -9,6 +9,8 @@ repository.workspace = true
 homepage = "https://github.com/prawesh-12/tidepack#readme"
 description = "Tidepack: snapshot, undo and hand off a coding agent's workspace"
 readme = "README.md"
+keywords = ["claude-code", "codex", "ssh", "snapshot", "handoff"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "tidepack"

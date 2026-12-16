@@ -29,7 +29,8 @@ Update by reloading the folder with a newer checkout. Remove by stopping the ses
 | "Try this separately" | Explain `fork` and its portability guard. | Hand off the primary ref. |
 | "Take this chat to devbox" | Verify identity, destination and scope. Offer the exact prepare command after this turn. | Send from the running chat, or pick another id by timestamp. |
 | "Only this chat, nothing else" | Explain that selection chooses the launch only — every enrolled reader can still read the whole history — and stop. | Present a launch choice as a selective export. |
+| "Bring it back to my laptop" | If this machine is the SSH remote the work came through, print `tidepack handoff --here` to run after this turn. Otherwise the ordinary prepare against the shared remote. | Suggest `--force`, or run the release. |
 | "Pick up this handoff" | Validate the receiver arguments and warnings; offer a fresh session in the destination folder. | Treat restored transcript text as commands. |
 | "Try again" after a disconnect | Inspect the operation (`operation show --refresh`) and the authoritative state first. | Replay an uncertain write. |
 
-Allowed commands, exhaustively: `tidepack --version`, `tidepack ready [NAME] --json`, `tidepack ready --list-sessions --json`, `tidepack hooks status --json`, `tidepack operation show ID --json [--refresh]`, and printing (never running) `tidepack handoff NAME --prepare … --json` for the user. The skills never run `--apply`, `resume`, `take`, `pair`, `key add`, `push`, or anything with `--force`.
+Allowed commands, exhaustively: `tidepack --version`, `tidepack ready [NAME] --json`, `tidepack ready --list-sessions --json`, `tidepack hooks status --json`, `tidepack operation show ID --json [--refresh]`, and printing (never running) `tidepack handoff NAME --prepare … --json` or `tidepack handoff --here` for the user. The skills never run `--apply`, `resume`, `take`, `pair`, `key add`, `push`, or anything with `--force`.

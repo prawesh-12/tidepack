@@ -47,6 +47,10 @@ restored 3fa9e1c0b2d4: 3 files written, 0 fixed, 2 deleted
 
 Use `--dry-run` to see what a restore would change first. Restore never deletes files that snapshots don't track (ignored or excluded files). If it would have to, for example because a folder holding a `.env` must go, it stops before changing anything and lists them; `--force` deletes them.
 
+Take that first snapshot before the agent starts, and after your own edits. A hook snapshots at the *end* of a turn, so anything you typed that the agent then overwrote was never saved on its own.
+
+To check before you undo, use the id `snap` printed: `tidepack diff <id>`, then `tidepack restore <id> --dry-run`. A full restore also puts `.git/` back as it was, and it does not rewind the agent's chat.
+
 ## Naming snapshots
 
 | Name | Means |
@@ -60,4 +64,4 @@ Use `--dry-run` to see what a restore would change first. Restore never deletes 
 
 ## Scripts
 
-Every command takes `--json` and then prints exactly one JSON object on stdout. Exit codes are fixed; see [CLI exit codes and JSON](../formats/cli-exit-codes.md).
+Every command takes `--json` and then prints exactly one JSON object on stdout, an error object if it failed. Exit codes are fixed; see [CLI exit codes and JSON](../formats/cli-exit-codes.md).

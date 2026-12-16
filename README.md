@@ -5,7 +5,7 @@
 <h1 align="center">Tidepack</h1>
 
 <p align="center">
-  <strong>Snapshot your coding agent's workspace. Undo any turn. Move the work to any machine.</strong>
+  <strong>Snapshot your coding agent's workspace. Undo its edits. Carry on from another machine you control.</strong>
 </p>
 
 <p align="center">
@@ -15,10 +15,10 @@
 </p>
 
 <p align="center">
-  Tidepack snapshots your workspace files, the build folders you choose, and your Claude Code or Codex sessions.
-  Restore a snapshot to undo an agent's turn, fork the workspace so a second agent gets its own copy, or hand the
-  whole thing off to another machine over SSH, a mounted disk, or an S3 bucket. Storage never sees your files'
-  names or contents.
+  Tidepack snapshots your workspace files (uncommitted ones too), the build folders you choose, and the agent's
+  conversation. Hand all of it to another Linux or macOS machine over SSH, a mounted disk, or an S3 bucket and carry on there.
+  Restore a snapshot to undo what an agent did, or fork the workspace so a second agent gets its own copy.
+  Storage never sees your files' names or contents.
 </p>
 
 <p align="center">
@@ -38,8 +38,8 @@ cd ~/code/shop-api
 tidepack init
 tidepack snap -m "before the refactor"
 # … the agent works …
-tidepack restore @    # put everything back (the current state is saved first)
-tidepack push devbox  # send the snapshots to another machine
+tidepack restore @    # put the files back (the current state is saved first)
+tidepack handoff devbox   # send it all to another machine and pick it up there
 ```
 
 ---
@@ -90,7 +90,11 @@ tidepack push devbox  # send the snapshots to another machine
 
 - `tidepack fork experiment` gives a second agent its own copy of the workspace, sharing disk blocks on filesystems that support clones (btrfs, XFS with `reflink=1`, bcachefs).
 - One machine owns a ref at a time. Ownership is enforced by a fence number and a lease, not by clocks, so a stale machine cannot overwrite the owner's work. Conflicts land on side refs and are never merged.
-- `tidepack handoff devbox` plus `tidepack resume` moves the files and the agent conversation to another machine and picks up where you left off.
+- `tidepack handoff devbox` plus `tidepack resume` moves the files and the agent conversation to another machine. `tidepack handoff --here` on that machine lets you fetch the work back, even when it can't reach your laptop.
+- `tidepack ready devbox` says what is saved, what has been sent, and what is still only on this machine. It changes nothing.
+- `tidepack pair devbox --ssh devbox` lets a machine you can already SSH to open this workspace, without copying a key by hand.
+- `tidepack handoff devbox --prepare` shows exactly what would be sent and who can read it. Nothing leaves until you approve it in a terminal with `--apply`.
+- Small [Claude Code and Codex plugins](docs/guides/claude-code-and-codex.md) answer "can I close my laptop?" and prepare a move. They never send anything themselves.
 
 ### Transports
 
@@ -126,7 +130,9 @@ tidepack push devbox  # send the snapshots to another machine
 
 ## Limitations
 
-- No capture of running processes, open ports, or databases.
+- No capture of running processes, open ports, or databases. Agent logins, user settings and the toolchain stay on each machine.
+- Choosing a conversation chooses what opens, not what travels: every machine you enroll can read the workspace's whole saved history.
+- Claude Code memory stored outside the workspace's own project folder [does not travel](docs/guides/handoff.md#which-agent-memory-travels).
 - No merging of concurrent edits. Conflicting lines are kept apart on side refs for you to choose between.
 - Linux and macOS only. There is no Windows build for now.
 - Storage can delete your data. Tidepack notices tampering and rollback, but keep a versioned bucket or a second remote if that matters to you.
@@ -186,7 +192,7 @@ tidepack restore @            # do it
 ```sh
 tidepack hooks install claude   # or: tidepack hooks install codex
 # … the agent works …
-tidepack restore @-1            # undo its last turn
+tidepack restore @-1            # back to the snapshot before the newest one
 ```
 
 ### A second agent in parallel
@@ -217,12 +223,8 @@ When you move between machines, one at a time owns the workspace. Run `tidepack 
 ### First handoff in 5 minutes
 
 ```sh
-# on the devbox, once:
-tidepack key show                        # note the age1pq1… recipient it prints
-
-# on the laptop, in the workspace:
-tidepack key add age1pq1…                # let the devbox open this store
-tidepack remote add devbox ssh://devbox
+# on the laptop, in the workspace (you can already `ssh devbox`, and Tidepack is installed there):
+tidepack pair devbox --ssh devbox        # let the devbox open this workspace; asks first
 tidepack handoff devbox
 # handed off 'shop-api' to devbox (snapshot 3fa9e1c0b2d4, 2.1 MB sent)
 # on devbox run:
@@ -236,6 +238,18 @@ tidepack resume 7c1e0d9a4b2f48e6a1c3d5e7f9b0a2c4 --ref main
 # cd /home/me/code/shop-api && claude --resume 3b5f…
 claude --resume 3b5f…                    # or: tidepack resume shop-api --launch
 ```
+
+Bring it home when you're done. The laptop does not need to be reachable from the devbox:
+
+```sh
+# on the devbox, in the folder:
+tidepack handoff --here
+
+# on the laptop:
+tidepack resume 7c1e0d9a4b2f48e6a1c3d5e7f9b0a2c4 --ref main
+```
+
+`pair`, `ready` and `--here` are new in v0.3.0. With v0.2.0, or for a machine you can't log in to, [add its key by hand](docs/guides/handoff.md#before-the-first-handoff).
 
 The handoff snaps (with the agent's session), secret-scans, pushes only what is new, and releases ownership in the same compare-and-swap that moves the ref. Resuming pulls, claims the ref, restores the folder at whatever path this machine uses, and places the session with its recorded paths rewritten. The printed receiver command carries the full repository id and `--ref`; for a `file://` remote it assumes the other machine mounts the same path (change only the `--from` URL if not), for `s3://` the other machine needs its own bucket credentials, and for custom SSH storage it prints a `RECEIVER_URL` template to replace with a URL the receiver can reach. See [handoff](docs/guides/handoff.md).
 
@@ -271,7 +285,7 @@ Where it wins: second pushes send kilobytes where rsync resends tens to hundreds
 
 ## For scripts
 
-Every command takes `--json` and then prints exactly one JSON object on stdout. Logs go to stderr. Exit codes are fixed:
+Every command takes `--json` and then prints exactly one JSON object on stdout. If it fails, that object is `{"error": {…}}` with a stable `kind` and `reason`. Logs go to stderr. Exit codes are fixed:
 
 | Code | Meaning |
 |---|---|
@@ -307,7 +321,7 @@ Read [docs/security.md](docs/security.md) for the threat model. To report a vuln
 
 - [Architecture](docs/architecture.md), [security](docs/security.md), and [decisions (ADRs)](docs/adr/README.md)
 - [Formats](docs/formats/README.md): object encoding, chunking, encryption, packs, `meta.db`, the wire protocol, restore, verify, workspace config, exit codes
-- Guides: [your first undo](docs/guides/first-undo.md), [parallel agents](docs/guides/parallel-agents.md), [remotes](docs/guides/remotes.md), [two machines, one workspace](docs/guides/two-machines.md), [a locked-down storage box](docs/guides/storage-box.md), [checking and repairing a store](docs/guides/check-and-repair.md), [gc and retention](docs/guides/gc-and-retention.md), [rekey](docs/guides/rekey.md)
+- Guides: [handoff](docs/guides/handoff.md), [pairing](docs/guides/pairing.md), [Claude Code and Codex](docs/guides/claude-code-and-codex.md), [agent hooks](docs/guides/agent-hooks.md), [your first undo](docs/guides/first-undo.md), [parallel agents](docs/guides/parallel-agents.md), [remotes](docs/guides/remotes.md), [two machines, one workspace](docs/guides/two-machines.md), [a locked-down storage box](docs/guides/storage-box.md), [checking and repairing a store](docs/guides/check-and-repair.md), [gc and retention](docs/guides/gc-and-retention.md), [rekey](docs/guides/rekey.md)
 
 ---
 

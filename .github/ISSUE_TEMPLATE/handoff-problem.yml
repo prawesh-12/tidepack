@@ -1,0 +1,66 @@
+name: Handoff or resume problem
+description: Moving a session to another machine, or bringing it back, did not work.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please leave out transcripts, file contents, keys, remote URLs, host names and account names. Read what you paste before you send it.
+
+        Found a security problem? Don't open an issue. Follow SECURITY.md to report it privately.
+  - type: dropdown
+    id: stage
+    attributes:
+      label: What was the last thing that worked?
+      options:
+        - Nothing; the first command failed
+        - Pairing or adding the other machine's key
+        - Handoff (the work was sent)
+        - Resume (the files arrived)
+        - The agent opened the conversation there
+        - Continuing the work there
+        - Bringing it back
+    validations:
+      required: true
+  - type: input
+    id: reason
+    attributes:
+      label: Reason code
+      description: Run the failing command again with `--json` and copy `error.reason` and `error.exit_code`. Use `operation show ID --refresh --json` instead of repeating a handoff whose outcome is unknown.
+      placeholder: ssh_failed, exit 1
+  - type: input
+    id: machines
+    attributes:
+      label: Operating systems, from and to
+      placeholder: macOS 26 arm64 to Ubuntu 24.04 x86_64
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions on each machine
+      description: From `tidepack --version`, and `claude --version` or `codex --version`.
+      placeholder: tidepack 0.3.0 on both, Claude Code 2.1.346 on both
+    validations:
+      required: true
+  - type: dropdown
+    id: remote
+    attributes:
+      label: Remote type
+      options: ["ssh:// to the other machine", "ssh:// storage", "file://", "s3://"]
+    validations:
+      required: true
+  - type: dropdown
+    id: back
+    attributes:
+      label: Could you get your work back?
+      options: ["Yes", "Partly", "No", "Not tried"]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The commands you ran, with names replaced, are more useful than a screenshot.
+    validations:
+      required: true
