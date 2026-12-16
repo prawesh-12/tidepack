@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # Other branches are tested by their pull request; both would run it twice.
   push:
-    branches: ["**"]
+    branches: [main]
     paths-ignore: ["README.md"]
   pull_request:
   workflow_dispatch:
