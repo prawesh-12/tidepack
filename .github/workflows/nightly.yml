@@ -1,6 +1,7 @@
 name: Nightly benchmarks
 
 # Hosted runner timings vary. Regressions produce warnings for review.
+# Results are a workflow artifact; nothing is committed and no PR is opened.
 on:
   schedule:
     - cron: "23 4 * * *"
@@ -17,10 +18,7 @@ jobs:
     name: Workload benchmarks (rust)
     runs-on: ubuntu-latest
     permissions:
-      actions: write
-      checks: read
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,25 +41,10 @@ jobs:
         run: python3 bench/report.py
       - name: Compare with previous nightly (warn only)
         run: python3 bench/nightly-compare.py
-      # Dispatch CI explicitly so the bot-created PR has the checks required by main.
-      - name: Commit results to bench/results/ci
-        env:
-          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
-        run: |
-          mkdir -p bench/results/ci
-          cp bench/results/"$(date +%F)"-*.md bench/results/"$(date +%F)"-*.json bench/results/ci/
-          git config user.name "tidepack nightly benchmarks"
-          git config user.email "nightly@tidepack.invalid"
-          git add bench/results/ci
-          if git diff --cached --quiet; then
-            echo "no new nightly results to commit"
-            exit 0
-          fi
-          git commit -m "bench: nightly results $(date +%F)"
-          branch="bench/nightly-$(date +%F)-${GITHUB_RUN_ID}"
-          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:"refs/heads/$branch"
-          gh pr create --title "bench: nightly results $(date +%F)" --body "Automated nightly benchmark results from the Nightly benchmarks workflow." --head "$branch" --base main
-          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
-            -H "X-GitHub-Api-Version: 2026-03-10" -f ref="$branch" --jq '.workflow_run_id')
-          gh run watch "$run_id" --exit-status --interval 30
-          gh pr merge "$branch" --match-head-commit "$(git rev-parse HEAD)" --squash --delete-branch
+      - name: Upload results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nightly-bench-${{ github.run_id }}
+          path: |
+            bench/results/*.md
+            bench/results/*.json
