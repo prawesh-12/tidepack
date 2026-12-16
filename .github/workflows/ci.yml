@@ -113,9 +113,9 @@ jobs:
         with:
           tool: cargo-nextest
       - name: cargo nextest
-        run: cargo nextest run --workspace
+        run: cargo nextest run --profile ci --workspace
       - name: crash tests (every crash point, a short kill loop)
-        run: cargo nextest run -p tidepack-e2e --features failpoints
+        run: cargo nextest run --profile ci -p tidepack-e2e --features failpoints
 
   test-macos:
     name: Test (macos-latest)

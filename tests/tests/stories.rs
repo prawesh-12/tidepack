@@ -394,12 +394,14 @@ fn story_handoff_and_back() {
 
     // The desk machine resumes at a renamed path (with a space in it),
     // using the emitted arguments plus only the destination choice, typed
-    // the way a shell completes it: the folder is recorded by its real
-    // path, or the agent would look for the conversation elsewhere.
+    // the way a shell completes it and through a linked parent: the folder
+    // is recorded by its real path, or the agent would look for the
+    // conversation elsewhere.
     let desk_ws = desk.workspace("shop-api desk");
+    std::os::unix::fs::symlink(desk.root().join("ws"), desk.root().join("linked")).unwrap();
     let mut desk_args = pickup.clone();
     desk_args.push("--to".to_string());
-    desk_args.push("ws/../ws/shop-api desk/".to_string());
+    desk_args.push("ws/../linked/shop-api desk/".to_string());
     let desk_refs: Vec<&str> = desk_args.iter().map(String::as_str).collect();
     let output = run(&desk, desk.root(), &desk_refs);
     assert!(
