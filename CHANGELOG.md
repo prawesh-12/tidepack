@@ -11,6 +11,88 @@ version interoperate.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Added
+
+- `tidepack handoff --here`: release the workspace in this machine's own
+  store, so a laptop the devbox cannot reach fetches the work back with a
+  plain `resume`. Until now the only way home from an `ssh://` machine
+  was `--force` (ADR 0028).
+- A failed `--json` command prints one error object with a stable `kind`
+  and `reason`, instead of nothing (ADR 0027). Exit codes and stderr are
+  unchanged. Scripts that took any stdout for success should check the
+  exit code.
+- `ready` reports `next_action: "resume"` with `resume_argv` when another
+  machine handed work off and nobody has picked it up.
+- `tidepack ready`: what is saved, what has reached a named remote,
+  and what is still only on this machine (read-only inspection).
+- `tidepack pair`: enroll a trusted SSH machine as a reader without
+  copying its key by hand, with the recipient verified over the SSH
+  connection and enrollment resumable after interruption.
+- Reviewed handoffs: `handoff --prepare` snapshots and binds the
+  exact inputs (destination, readers, scan policy, remote state),
+  `handoff --apply` revalidates them after consent and releases
+  ownership in the same compare-and-swap, and `operation show`
+  inspects or reconciles the local record. Interrupted sends and
+  resumes reconcile by reading the authority, never by repeating
+  the ownership change.
+- `--agent`/`--session` conversation selection on handoff and
+  resume, `ready --list-sessions`, and `resume --expect-snapshot`
+  for reviewed pickup arguments.
+- Claude Code and Codex plugin packages (status and explicit-only
+  handoff skills); hook health evidence in `hooks status`.
+- Resume preserves a dirty destination checkout: late edits are
+  detected against the bound baseline and displaced bytes are kept
+  under scanner-excluded `*.tidepack-kept-*` names, never silently
+  overwritten.
+
+### Changed
+
+- Handoff, fork and resume refuse checkouts whose `.git` metadata
+  lives outside the workspace (linked worktrees) instead of
+  capturing a tree that cannot be restored elsewhere.
+- Pickup arguments name the full repository id and the exact
+  `--from` URL; the lone-repository name fallback is gone.
+- `resume --launch` refuses before claiming when no eligible
+  conversation exists or several agents would make it ambiguous.
+- Private local state (operation and pairing records) is validated
+  before use and written descriptor-relative with private modes;
+  a damaged receive record refuses resume instead of claiming
+  again.
+
+### Fixed
+
+- `resume --to` and `fork --to` use the folder's real path. A trailing
+  slash, `.` or `..` used to be recorded as typed, so the agent could
+  not find the restored conversation and a later resume did not
+  recognise the checkout.
+
+### Security
+
+- Pairing prepares before it publishes: the exact prepared key wrap is
+  bound into the durable intent before publication, so a retry
+  completes that wrap or refuses for review — it never adopts a
+  key by inventory difference (ADR 0026).
+- Reviewed transfers verify the pairing binding against the actual
+  destination, freeze the reviewed reader set, and revalidate the
+  endpoint and every captured file after consent; a vanished
+  repository with prior authenticated observations is rollback
+  (exit 4), never a silent fresh start.
+- `ready` reports an incomplete session tail as a blocker: equal
+  refs alone no longer read as fully saved when the last turn is
+  not proven on disk.
+
+### Known limitations
+
+- Selecting a conversation chooses the launch only; every enrolled
+  reader can still decrypt the whole snapshot history. Removing a
+  reader does not revoke access already granted.
+- Linked worktrees are refused, not converted. Live authenticated
+  Claude/Codex continuation across separate physical machines and
+  macOS routes remain unverified at this revision.
+
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
