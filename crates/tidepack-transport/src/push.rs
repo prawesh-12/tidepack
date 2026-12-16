@@ -552,12 +552,12 @@ fn mirror_released(store: &Store, name: &RefName, released: &RefState) -> Result
     let txn = store.begin_write()?;
     let local = store.db().read_ref(name, store.crypto())?;
     let mirror = local
-        .filter(|local| local.ownership() != released.ownership())
-        .map(|local| RefUpdate {
+        .and_then(|local| Some((local.adopt_ownership(released)?, local)))
+        .map(|(ownership, local)| RefUpdate {
             name: name.clone(),
             expect_version: Some(local.version),
             new_snapshot: local.snapshot,
-            ownership: Some(released.ownership()),
+            ownership: Some(ownership),
         });
     let outcome = txn.commit(CommitRequest {
         ref_update: mirror,
@@ -657,12 +657,12 @@ fn keep_locally(
     }
     let local = store.db().read_ref(name, store.crypto())?;
     let mirror = local
-        .filter(|local| local.ownership() != owned.ownership())
-        .map(|local| RefUpdate {
+        .and_then(|local| Some((local.adopt_ownership(owned)?, local)))
+        .map(|(ownership, local)| RefUpdate {
             name: name.clone(),
             expect_version: Some(local.version),
             new_snapshot: local.snapshot,
-            ownership: Some(owned.ownership()),
+            ownership: Some(ownership),
         });
     let outcome = txn.commit(CommitRequest {
         ref_update: mirror,

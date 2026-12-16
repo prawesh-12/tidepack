@@ -63,6 +63,15 @@ version interoperate.
 
 ### Fixed
 
+- Large pushes over a slow SSH connection finish. A request used to fail
+  two minutes after it was queued, even while data was still moving; it now
+  fails only after two minutes in which nothing moved.
+- Large pushes and pulls over a slow line finish on S3. Each pack had
+  30 seconds to transfer, the client library's default; it now has
+  15 minutes, and `AWS_TIMEOUT` sets another limit.
+- Using an SSH machine and a second remote for the same project no longer
+  makes the machine look tampered with. Syncing with the second remote
+  could lower the ownership counter in the machine's own store (ADR 0029).
 - `resume --to` and `fork --to` use the folder's real path. A trailing
   slash, `.` or `..` used to be recorded as typed, so the agent could
   not find the restored conversation and a later resume did not
@@ -88,9 +97,10 @@ version interoperate.
 - Selecting a conversation chooses the launch only; every enrolled
   reader can still decrypt the whole snapshot history. Removing a
   reader does not revoke access already granted.
-- Linked worktrees are refused, not converted. Live authenticated
-  Claude/Codex continuation across separate physical machines and
-  macOS routes remain unverified at this revision.
+- Linked worktrees are refused, not converted.
+- A live Claude Code chat was moved to a Linux server and back over SSH.
+  A live Codex chat, and a Mac as either machine, have not been tried
+  ([testing](docs/testing.md)).
 
 
 ## [0.2.0] - 2026-12-08

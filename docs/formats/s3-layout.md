@@ -62,6 +62,10 @@ Whether an owner's lease is still live is decided against the server's clock: a 
 
 Range requests are planned before any GET: if the wanted bytes are at least half the pack, the whole pack is fetched once; otherwise ranges are merged into runs whose gaps are under 1 MiB (a merged run is at most 64 MiB), fetched with at most eight GETs in flight, and sliced back to the exact ranges asked for. A reply of the wrong length, or a range past the end of the pack, is an error. The client checks the GET response range and size before allocating its buffer. It checks each body chunk against the remaining length, including whole pack, header, footer, ref, lease and config reads. Footer batches share the wire protocol’s 64 MiB reply limit, including the 36-byte framing for each pack. Every object downloaded is verified against its keyed id by the client, as on every transport.
 
+## Time limits
+
+A request that carries pack bytes, up or down, may take 15 minutes, body included; every other request may take 30 seconds. `AWS_TIMEOUT` (for example `AWS_TIMEOUT=1h`), when set, replaces both.
+
 ## Endpoint rules
 
 HTTPS only. A plain-`http://` endpoint (from `AWS_ENDPOINT`, `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_S3`) is refused unless `TIDEPACK_ALLOW_HTTP=1` is set **and** the host is loopback (`localhost` or a loopback IP). Local test servers such as MinIO use this opt-in. Certificate checks are never disabled. Credentials come from the environment or the usual AWS configuration and credential chain (`object_store`'s defaults); they are never written to `.tidepack.toml`, which snapshots capture. A server that ignores `If-Match`/`If-None-Match` is unsafe for Tidepack remotes: the conformance test (`s3_server_supports_conditional_writes`, and the Docker suite against MinIO) checks both are rejected and says so plainly when they are not.

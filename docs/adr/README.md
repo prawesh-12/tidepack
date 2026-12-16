@@ -40,3 +40,4 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0026](0026-prepared-key-enrollment.md) | Key enrollment prepares first and binds the exact prepared wrap before publication | Accepted |
 | [0027](0027-failed-json-commands-print-an-error-object.md) | A failed `--json` command prints one error object | Accepted |
 | [0028](0028-release-in-this-machines-own-store.md) | A machine that is the remote can release in its own store | Accepted |
+| [0029](0029-a-store-never-lowers-its-own-fence.md) | A store never lowers its own fence | Accepted |

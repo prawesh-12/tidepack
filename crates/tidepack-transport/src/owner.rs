@@ -191,12 +191,12 @@ fn take_locally(store: &Store, name: &RefName, remote: &RefState, claimed: bool)
     let txn = store.begin_write()?;
     let local = store.db().read_ref(name, store.crypto())?;
     let mirror = local
-        .filter(|local| local.ownership() != remote.ownership())
-        .map(|local| RefUpdate {
+        .and_then(|local| Some((local.adopt_ownership(remote)?, local)))
+        .map(|(ownership, local)| RefUpdate {
             name: name.clone(),
             expect_version: Some(local.version),
             new_snapshot: local.snapshot,
-            ownership: Some(remote.ownership()),
+            ownership: Some(ownership),
         });
     let forget = claimed && store.active_side_ref(name)?.is_some();
     if mirror.is_none() && !forget {
