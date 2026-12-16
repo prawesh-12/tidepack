@@ -97,9 +97,10 @@ version interoperate.
 - Selecting a conversation chooses the launch only; every enrolled
   reader can still decrypt the whole snapshot history. Removing a
   reader does not revoke access already granted.
-- Linked worktrees are refused, not converted. Live authenticated
-  Claude/Codex continuation across separate physical machines and
-  macOS routes remain unverified at this revision.
+- Linked worktrees are refused, not converted.
+- A live Claude Code chat was moved to a Linux server and back over SSH.
+  A live Codex chat, and a Mac as either machine, have not been tried
+  ([testing](docs/testing.md)).
 
 
 ## [0.2.0] - 2026-12-08

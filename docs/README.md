@@ -6,8 +6,9 @@ Tidepack is a command-line tool that snapshots a coding agent's whole workspace 
 |---|---|---|
 | [Architecture](architecture.md) | How Tidepack is put together: components, data model, store layout, the write path, sync, ownership, garbage collection | Current design |
 | [Security](security.md) | Threat model: what Tidepack protects, from whom, what storage can see, known limits | Current design |
-| [Decisions (ADRs)](adr/README.md) | Why each important design choice was made, what else was considered, and what it costs | 17 accepted |
+| [Decisions (ADRs)](adr/README.md) | Why each important design choice was made, what else was considered, and what it costs | 28 accepted |
 | [Formats](formats/README.md) | Exact byte formats, database schema, wire protocol, bucket layout | Written as each part ships |
+| [Testing](testing.md) | The test suites, how to run them, the latest results, and what is still untested | Results for 0.3.0 |
 | [Guides](guides/README.md) | Install, first undo, first handoff, two machines, security | Written as each feature ships |
 
 ## How these docs are kept
