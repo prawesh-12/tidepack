@@ -281,6 +281,8 @@ cas_ref(expect R's version, the held fence, a new sealed record: version + 1, sa
 
 The command reports both names and exits 3. Nothing is merged.
 
+**Reviewed pushes and a losing CAS.** A push carrying a reviewed remote expectation (guided apply) is checked against that tuple at the leased read and again at the final CAS, including the release-only CAS. A `cas_conflict` or `cas_fenced` reply is first authenticated against the sealed record; if the tuple moved, the push reports the movement (exit 3, naming the found version/fence/snapshot and its owner where known) and never redirects to a side ref. If the tuple is unchanged, the backend's refusal stands. Losing the CAS loses only the ref move: packs and key wraps already uploaded stay on the remote until garbage collection, and are never retracted. A reader enrolled after the freeze holds no wrap for those packs unless one was in the reviewed set.
+
 **Closure.** Data lands before trees, and a tree pack is sent only after every pack before it landed, a remote never holds a tree whose children it lacks. An indexed tree from an abandoned push can survive collection of its descendants. Only a subtree of a live ref establishes closure. Local tree packs are never sent whole: one can hold a tree whose child sits in an older pack the remote lacks.
 
 **Resuming.** Run push again. The index refresh finds every pack that landed, and the walk skips what they hold. Packs a failed push left stay on the remote; no ref reaches them, so a gc of the remote may remove them once the upload lease has ended.
@@ -315,6 +317,7 @@ A ref (never a side ref) can have an owner: the one machine whose snapshots and 
 
 - **Claim** (`tidepack take`): `cas_ref` with the ref's own fence and `claim` (default lease 7 days). It succeeds if nobody owns the ref, its lease ran out, it is this machine's already, or with `force`. On success this machine holds the new fence, its local copy of the ref takes the new owner, and its active side ref is forgotten. Refused against a live owner, the command names the owner and when the lease runs out.
 - **Release** (a handoff): `cas_ref` with the held fence and `release`. Nobody owns the ref afterwards, and the fence is one higher than anything held.
+- **Release in the local store** (`tidepack handoff --here`): the same change made by a local commit instead of `cas_ref`, on the machine whose own store is the remote. The commit expects the version it read, clears the owner and raises the fence by one, so the next claim over the wire finds an ordinary released ref.
 - **Renew:** every push by the owner that moves the ref renews its lease.
 - **Listing** (`tidepack refs <remote>`): `list_refs`, with every record opened and checked as above; refs it shows are sorted by name and appear once.
 

@@ -14,7 +14,7 @@ use serde_json::json;
 use tidepack_agents::{AgentKind, adapters};
 use tidepack_core::{ObjectId, RefName};
 use tidepack_restore::{DiffOptions, GitLayout, diff_with_folder, live_layout};
-use tidepack_store::{RefState, Store, store::now_ms};
+use tidepack_store::{RefState, RepoId, Store, store::now_ms};
 use tidepack_transport::proto::ErrorCode;
 use tidepack_transport::{Remote, SyncError, is_ancestor, read_remote_ref};
 
@@ -135,6 +135,7 @@ pub fn run(context: &Context, args: ReadyArgs) -> Result<()> {
         let remote = classify_remote(raw, &opened, &local, remote_name)?;
         let readiness = Readiness {
             workspace_name,
+            repo_id: opened.engine.store().repo_id(),
             ref_name,
             local,
             remote: Some(remote),
@@ -150,6 +151,7 @@ pub fn run(context: &Context, args: ReadyArgs) -> Result<()> {
     let (local, stale) = gather_local(context, &opened, &ref_name)?;
     let readiness = Readiness {
         workspace_name,
+        repo_id: opened.engine.store().repo_id(),
         ref_name,
         local,
         remote: None,
@@ -162,6 +164,7 @@ pub fn run(context: &Context, args: ReadyArgs) -> Result<()> {
 
 struct Readiness {
     workspace_name: String,
+    repo_id: RepoId,
     ref_name: RefName,
     local: LocalFacts,
     remote: Option<RemoteFacts>,
@@ -707,6 +710,29 @@ impl Readiness {
         }
     }
 
+    /// Another machine handed this ref off with a snapshot this one
+    /// lacks, and nobody has claimed it since.
+    fn waiting(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| {
+            remote.owner == Owner::Unowned
+                && remote.fence.is_some_and(|fence| fence > 0)
+                && (remote.state == RemoteState::Ahead
+                    || remote.reason == Some("remote_head_not_local"))
+        })
+    }
+
+    /// The arguments that pick waiting work up, after the binary name.
+    fn resume_argv(&self) -> Option<Vec<String>> {
+        (self.next_action() == "resume").then(|| {
+            vec![
+                "resume".to_owned(),
+                self.repo_id.to_string(),
+                "--ref".to_owned(),
+                self.ref_name.to_string(),
+            ]
+        })
+    }
+
     fn next_action(&self) -> &'static str {
         if !self.local.git.is_portable() {
             return "fix_git_layout";
@@ -727,6 +753,9 @@ impl Readiness {
         }
         if self.dirty() {
             return "review_local_changes";
+        }
+        if self.waiting() {
+            return "resume";
         }
         match self.remote.as_ref().map(|remote| remote.state) {
             None => "name_a_remote",
@@ -813,6 +842,10 @@ impl Readiness {
                 }
                 _ => "check the remote again when it is reachable; nothing was changed".to_string(),
             },
+            "resume" => format!(
+                "another machine handed this work off; pick it up with `tidepack {}`",
+                self.resume_argv().unwrap_or_default().join(" ")
+            ),
             "name_a_remote" => "name a remote to check it, or hand off when ready".to_string(),
             "handoff" => match self.remote.as_ref().map(|remote| remote.state) {
                 Some(RemoteState::Absent) => "hand off or push to send the first copy".to_string(),
@@ -857,6 +890,9 @@ impl Readiness {
             Some(RemoteState::Absent | RemoteState::Behind) => {
                 format!("review {what} first, then push or hand off")
             }
+            Some(_) if self.waiting() => format!(
+                "review {what}; newer work is waiting there, and `tidepack resume` saves yours on a side ref before taking it"
+            ),
             Some(RemoteState::Unknown) => {
                 format!("review {what}; the remote could not be checked")
             }
@@ -903,6 +939,7 @@ impl Readiness {
                 .map(|reason| json!({ "reason": reason }))
                 .collect::<Vec<_>>(),
             "next_action": self.next_action(),
+            "resume_argv": self.resume_argv(),
         })
     }
 }

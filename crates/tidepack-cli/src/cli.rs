@@ -263,6 +263,10 @@ pub struct HandoffArgs {
     /// The exact session id to continue (needs --agent)
     #[arg(long = "session", value_name = "ID", requires = "agent", value_parser = session_id_arg)]
     pub session: Option<String>,
+    /// Release the workspace in this machine's own store, for a machine
+    /// that resumes from here over SSH. Sends nothing
+    #[arg(long = "here", conflicts_with_all = ["remote", "prepare", "apply"])]
+    pub here: bool,
     /// Prepare a reviewed handoff without sending anything
     #[arg(long = "prepare", conflicts_with_all = ["apply", "allow_secret"])]
     pub prepare: bool,

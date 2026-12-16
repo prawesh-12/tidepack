@@ -312,10 +312,25 @@ pub fn handoff_command(context: &Context, args: HandoffArgs) -> Result<()> {
     if let Some(op_id) = &args.apply {
         return apply_handoff(context, op_id);
     }
-    if args.prepare {
-        return prepare_handoff(context, &args);
+    if args.here {
+        return release_here(context, &args);
     }
-    legacy_handoff(context, args)
+    let result = if args.prepare {
+        prepare_handoff(context, &args)
+    } else {
+        legacy_handoff(context, args)
+    };
+    // The restored config names the machine it came through. On that
+    // machine the name leads nowhere, and the way out is `--here`.
+    result.map_err(|error| match error.downcast_ref::<SyncError>() {
+        Some(SyncError::SshFailed { host, .. }) => {
+            let extra = format!(
+                "if this machine is {host} itself, use `tidepack handoff --here` and resume on the other one"
+            );
+            crate::exit::with_appended_hint(error, &extra)
+        }
+        _ => error,
+    })
 }
 
 fn abort_record(
@@ -1691,20 +1706,21 @@ fn apply_handoff(context: &Context, op_id: &str) -> Result<()> {
     }
 }
 
-/// `tidepack handoff <remote>`: warn about a just-touched session file,
-/// snapshot, scan, push with the release riding on the push's own
-/// compare-and-swap, and print how to resume on the other side.
-fn legacy_handoff(context: &Context, args: HandoffArgs) -> Result<()> {
-    let workspace = config::discover(&context.start_dir()?)?;
-    guard_live(&workspace.root)?;
-    let runtime = sync::runtime()?;
-    let _entered = runtime.enter();
-    let sync_args = crate::cli::SyncArgs {
-        remote: args.remote.clone(),
-        ref_name: args.ref_name.clone(),
-    };
-    let session = sync::start(context, &sync_args)?;
-    let opened = &session.opened;
+/// The snapshot a one-shot handoff moves.
+struct HandoffSnapshot {
+    head: ObjectId,
+    side_ref: Option<String>,
+    choice: Option<SessionChoice>,
+}
+
+/// Snapshot the workspace for a one-shot handoff: check the chosen
+/// conversation, warn about a session still being written, and refuse a
+/// checkout that cannot stand alone.
+fn snapshot_for_handoff(
+    context: &Context,
+    opened: &crate::context::Opened,
+    args: &HandoffArgs,
+) -> Result<HandoffSnapshot> {
     let choice = session_choice(&args.agent, &args.session)?;
     if let Some(choice) = &choice {
         let enabled = match choice.agent {
@@ -1733,7 +1749,7 @@ fn legacy_handoff(context: &Context, args: HandoffArgs) -> Result<()> {
     let outcome = opened.engine.snap(
         &opened.checkout,
         SnapOptions {
-            message: args.message.unwrap_or_default(),
+            message: args.message.clone().unwrap_or_default(),
             method: SnapMethod::Manual,
             sessions,
             allow_empty: false,
@@ -1765,6 +1781,214 @@ fn legacy_handoff(context: &Context, args: HandoffArgs) -> Result<()> {
     if let Some(choice) = &choice {
         validate_captured_choice(context, opened, head, choice)?;
     }
+    Ok(HandoffSnapshot {
+        head,
+        side_ref: side_ref_name,
+        choice,
+    })
+}
+
+/// The newest snapshot of `ref_name` this machine took over from a
+/// handoff into its own store. Every handoff scans before it releases, so
+/// the line up to there needs no second scan. A claim of a ref nobody had
+/// released proves nothing: that work may have started here, unscanned.
+fn last_received(
+    context: &Context,
+    repo_id: &RepoId,
+    machine_id: &str,
+    ref_name: &RefName,
+) -> Result<Option<ObjectId>> {
+    Ok(state::list_operations(&context.paths, repo_id, machine_id)?
+        .into_iter()
+        .filter(|record| {
+            record.direction == Direction::Receive
+                && record.remote_url.is_empty()
+                && record.ref_name == ref_name.as_str()
+                && matches!(
+                    record.stage,
+                    Stage::Claimed | Stage::Restored | Stage::Imported
+                )
+                && matches!(
+                    record.expected,
+                    ExpectRecord::At { fence, owner: None, .. } if fence > 0
+                )
+        })
+        .max_by_key(|record| record.created_at_ms)
+        .and_then(|record| record.snapshot.parse().ok()))
+}
+
+/// `tidepack handoff --here`: this machine's own store is the other
+/// machine's remote, so the release is a local compare-and-swap (ADR
+/// 0028). Nothing is sent; the other machine fetches with `resume`.
+fn release_here(context: &Context, args: &HandoffArgs) -> Result<()> {
+    let workspace = config::discover(&context.start_dir()?)?;
+    guard_live(&workspace.root)?;
+    let opened = context.open_workspace(workspace, false)?;
+    let store = opened.engine.store();
+    let machine = opened.engine.machine();
+    let ref_name = match &args.ref_name {
+        Some(text) => RefName::parse(text).map_err(|error| {
+            Hinted::error(
+                format!("'{text}' is not a ref name: {error}"),
+                "use lower-case letters, digits, '.', '_', '-' and '/'",
+            )
+        })?,
+        None => opened.checkout.ref_name.clone(),
+    };
+    if ref_name.is_side() {
+        return Err(Hinted::conflict(
+            "a side ref has no owner to release",
+            "hand off the ref it belongs to",
+        ));
+    }
+    // Read first: iterating the call itself would hold the index lock
+    // that each lookup in the loop needs.
+    let remotes = store.db().seen_remotes()?;
+    for url in remotes {
+        if tidepack_transport::index::seen_remote_ref(store, &url, &ref_name)?.is_some() {
+            return Err(Hinted::conflict(
+                format!("{ref_name} is synced with {url}, which decides who owns it; nothing was released"),
+                "hand off to that remote instead: `tidepack handoff <remote>` (see `tidepack remote list`)",
+            )
+            .because("synced_elsewhere"));
+        }
+    }
+
+    let HandoffSnapshot {
+        head,
+        side_ref,
+        choice,
+    } = snapshot_for_handoff(context, &opened, args)?;
+    let current = store.db().read_ref(&ref_name, store.crypto())?;
+    let not_ours = |owner: Option<&str>| {
+        Hinted::conflict(
+            match owner {
+                Some(name) => format!("{ref_name} is owned by {name}; nothing was released"),
+                None => {
+                    format!("{ref_name} was handed off already, and this machine has newer work")
+                }
+            },
+            match &side_ref {
+                Some(side) => format!(
+                    "this machine's work is kept as {side}; `tidepack resume` here takes {ref_name} back once its owner hands it off"
+                ),
+                None => format!(
+                    "`tidepack resume` here takes {ref_name} back once its owner hands it off"
+                ),
+            },
+        )
+    };
+    let Some(current) = current else {
+        return Err(SyncError::NoLocalRef {
+            name: ref_name.to_string(),
+        }
+        .into());
+    };
+    let released_before = current.owner.is_none() && current.fence > 0;
+    match current.owner.as_deref() {
+        Some(owner) if owner != machine.id => {
+            let name = current.owner_name.as_deref().map(output::one_line);
+            return Err(not_ours(Some(name.as_deref().unwrap_or("another machine")))
+                .because("owned_elsewhere"));
+        }
+        None if side_ref.is_some() => return Err(not_ours(None).because("handed_off")),
+        _ => {}
+    }
+
+    let moved = || {
+        Hinted::conflict(
+            format!("{ref_name} moved while it was being handed off; nothing was released"),
+            "another tidepack process is snapshotting this workspace; run it again",
+        )
+        .because("ref_moved")
+    };
+    if current.snapshot != head {
+        return Err(moved());
+    }
+
+    let fence = if released_before {
+        // Already fetchable, and nothing newer is in it.
+        current.fence
+    } else {
+        // The release lets the other machine fetch this line, so it is scanned
+        // like a push, from the last snapshot that came from over there.
+        let mut allow = opened.config.secrets.allow.clone();
+        allow.extend(args.allow_secret.iter().cloned());
+        let base = last_received(context, &store.repo_id(), &machine.id, &ref_name)?;
+        let (_scan, scanned) =
+            sync::scan_line(store, &ref_name, base, &allow, "handoff", &context.out)?;
+        if scanned != Some(head) {
+            return Err(moved());
+        }
+        let fence = current.fence + 1;
+        // Expecting the version read above: a claim or a snapshot that
+        // landed since then wins, and this release changes nothing.
+        let outcome = store.begin_write()?.commit(CommitRequest {
+            ref_update: Some(RefUpdate {
+                name: ref_name.clone(),
+                expect_version: Some(current.version),
+                new_snapshot: head,
+                ownership: Some(Ownership {
+                    fence,
+                    owner: None,
+                    owner_name: None,
+                    lease_ms: DEFAULT_LEASE_MS,
+                }),
+            }),
+            ..CommitRequest::default()
+        })?;
+        if let CommitOutcome::RefConflict { .. } = outcome {
+            return Err(moved());
+        }
+        fence
+    };
+
+    let pickup = pickup_args(store.repo_id(), &ref_name, None, choice.as_ref(), None);
+    let out = &context.out;
+    out.line(format!(
+        "handed off '{}' here (snapshot {}); nothing was sent",
+        workspace_display_name(&opened),
+        output::short(&head)
+    ));
+    out.line("on the machine that has this one as its ssh remote, run:");
+    out.line(format!("    {}", pickup.display));
+    out.line("(a machine that never held this workspace also needs --from ssh://THIS_HOST)");
+    out.json(&json!({
+        "remote": null,
+        "url": null,
+        "ref": ref_name.as_str(),
+        "snapshot": head.to_string(),
+        "bytes_sent": 0,
+        "released": true,
+        "fence": fence,
+        "side_ref": null,
+        "resume_command": pickup.display,
+        "repository": store.repo_id().to_string(),
+        "resume_argv": pickup.argv,
+        "needs_location": false,
+    }));
+    Ok(())
+}
+
+/// `tidepack handoff <remote>`: warn about a just-touched session file,
+/// snapshot, scan, push with the release riding on the push's own
+/// compare-and-swap, and print how to resume on the other side.
+fn legacy_handoff(context: &Context, args: HandoffArgs) -> Result<()> {
+    let workspace = config::discover(&context.start_dir()?)?;
+    guard_live(&workspace.root)?;
+    let runtime = sync::runtime()?;
+    let _entered = runtime.enter();
+    let sync_args = crate::cli::SyncArgs {
+        remote: args.remote.clone(),
+        ref_name: args.ref_name.clone(),
+    };
+    let session = sync::start(context, &sync_args)?;
+    let opened = &session.opened;
+    let HandoffSnapshot {
+        head,
+        side_ref: side_ref_name,
+        choice,
+    } = snapshot_for_handoff(context, opened, &args)?;
 
     let key = session.url.to_string();
     let mut allow = session.secrets_allow.clone();
@@ -1860,7 +2084,7 @@ fn emit_handoff_success(context: &Context, success: &HandoffSuccess<'_>) {
     let pickup = pickup_args(
         success.repository,
         success.ref_name,
-        success.url,
+        Some(success.url),
         success.choice,
         success.expect_snapshot,
     );
@@ -1924,10 +2148,12 @@ struct Pickup {
 /// S3 location repeats the sender's URL; custom SSH storage has no
 /// known receiver route, so the vector is `None` and the display line
 /// is a template holding `RECEIVER_URL`, never an executable command.
+/// `None` is a release in this machine's own store: the other machine
+/// resumes over the remote it already has.
 fn pickup_args(
     repo_id: RepoId,
     ref_name: &RefName,
-    url: &RemoteUrl,
+    url: Option<&RemoteUrl>,
     choice: Option<&SessionChoice>,
     expect_snapshot: Option<ObjectId>,
 ) -> Pickup {
@@ -1961,7 +2187,7 @@ fn pickup_args(
         base.push(expect.to_string());
     }
     match url {
-        RemoteUrl::Ssh { root: None, .. } => {
+        None | Some(RemoteUrl::Ssh { root: None, .. }) => {
             let display = render(&base);
             Pickup {
                 argv: Some(base),
@@ -1969,7 +2195,7 @@ fn pickup_args(
                 display,
             }
         }
-        RemoteUrl::Ssh { root: Some(_), .. } => {
+        Some(RemoteUrl::Ssh { root: Some(_), .. }) => {
             let mut template = base;
             template.push("--from".to_string());
             template.push("RECEIVER_URL".to_string());
@@ -1980,7 +2206,7 @@ fn pickup_args(
                 display,
             }
         }
-        RemoteUrl::File { .. } | RemoteUrl::S3 { .. } => {
+        Some(url @ (RemoteUrl::File { .. } | RemoteUrl::S3 { .. })) => {
             let mut argv = base;
             argv.push("--from".to_string());
             argv.push(url.to_string());
@@ -4194,7 +4420,7 @@ mod tests {
             ),
         ];
         for (url, argv, needs_location, display) in rows {
-            let pickup = pickup_args(repo, &reference, &url, None, None);
+            let pickup = pickup_args(repo, &reference, Some(&url), None, None);
             assert_eq!(pickup.argv, argv, "{url}");
             assert_eq!(pickup.needs_location, needs_location, "{url}");
             assert_eq!(pickup.display, display, "{url}");
@@ -4208,7 +4434,7 @@ mod tests {
             port: None,
             root: Some("/srv/store".to_string()),
         };
-        let pickup = pickup_args(repo, &reference, &url, Some(&choice), None);
+        let pickup = pickup_args(repo, &reference, Some(&url), Some(&choice), None);
         assert_eq!(pickup.argv, None);
         assert!(pickup.needs_location);
         assert_eq!(
@@ -4226,7 +4452,7 @@ mod tests {
             port: None,
             root: None,
         };
-        let pickup = pickup_args(repo, &reference, &url, Some(&dash), None);
+        let pickup = pickup_args(repo, &reference, Some(&url), Some(&dash), None);
         assert_eq!(
             pickup.argv,
             Some(

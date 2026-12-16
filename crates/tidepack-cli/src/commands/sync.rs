@@ -232,14 +232,34 @@ pub fn scan_before_push(
     allow_patterns: &[String],
     out: &crate::output::Out,
 ) -> Result<(tidepack_scan::ScanOutcome, Option<ObjectId>)> {
+    let seen = tidepack_transport::index::seen_remote_ref(store, remote_key, ref_name)?;
+    scan_line(
+        store,
+        ref_name,
+        seen.map(|seen| seen.snapshot),
+        allow_patterns,
+        "push",
+        out,
+    )
+}
+
+/// Scan a ref's line back to (not including) `base`, the newest snapshot
+/// the other side already has, or to the beginning. `what` names the
+/// command a finding stops.
+pub fn scan_line(
+    store: &tidepack_store::Store,
+    name: &RefName,
+    base: Option<ObjectId>,
+    allow_patterns: &[String],
+    what: &str,
+    out: &crate::output::Out,
+) -> Result<(tidepack_scan::ScanOutcome, Option<ObjectId>)> {
     let allow = AllowList::new(allow_patterns).map_err(|error| {
         Hinted::error(
             error.to_string(),
             "fix the glob in --allow-secret or [secrets] allow",
         )
     })?;
-    let key = remote_key;
-    let name = ref_name;
     let local = store.db().read_ref(name, store.crypto())?;
     let Some(local) = local else {
         return Err(tidepack_transport::SyncError::NoLocalRef {
@@ -248,10 +268,6 @@ pub fn scan_before_push(
         .into());
     };
     let scanned_head = local.snapshot;
-    let seen = tidepack_transport::index::seen_remote_ref(store, key, name)?;
-    let base = seen.map(|seen| seen.snapshot);
-    // The snapshots being pushed: this ref's line back to (not including)
-    // the one the remote had, or to the beginning.
     let chain =
         tidepack_transport::walk::chain_until(store, local.snapshot, |id| Ok(Some(id) == base))?;
     let base = match base {
@@ -274,7 +290,7 @@ pub fn scan_before_push(
             }));
         }
         let mut message = format!(
-            "push blocked: {} possible secret{} in files about to leave this machine",
+            "{what} blocked: {} possible secret{} in files about to leave this machine",
             outcome.blocked.len(),
             plural(outcome.blocked.len())
         );

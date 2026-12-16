@@ -380,6 +380,176 @@ fn apply_cut_during_upload_aborts_definite() {
     assert_eq!(main["fence"], 1);
 }
 
+/// The devbox is the laptop's remote and has no route back to it. The
+/// devbox releases in its own store with `handoff --here`, and the laptop
+/// picks the work up with a plain `resume`: no force, no second remote.
+#[test]
+fn story_return_without_route() {
+    let (laptop, devbox) = (TestEnv::new(), TestEnv::new());
+    let ws = laptop.workspace("shop-api");
+    write(&ws, "notes.txt", b"one\n");
+    let repo = json(&laptop, &ws, &["init"], None)["repository"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let devbox_key = ok(&devbox, devbox.root(), &["key", "show"], None)
+        .trim()
+        .to_owned();
+    ok(&laptop, &ws, &["key", "add", &devbox_key], None);
+    ok(
+        &laptop,
+        &ws,
+        &["remote", "add", "devbox", "ssh://devbox"],
+        None,
+    );
+    let ssh = fake_ssh(&devbox, "ssh", None);
+    // The restored config names `ssh://devbox`, which the devbox itself
+    // cannot reach; never let a test fall through to the real ssh.
+    let no_route = Path::new("/bin/false");
+    let dev_ws = devbox.root().join("shop");
+    let error_of = |env: &TestEnv, dir: &Path, args: &[&str], ssh: &Path| {
+        let mut all = args.to_vec();
+        all.push("--json");
+        let output = run(env, dir, &all, Some(ssh));
+        let object: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "{args:?}: {error}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        (output.status.code(), object["error"]["reason"].clone())
+    };
+    let local_main = |env: &TestEnv, dir: &Path| {
+        listed_ref(&json(env, dir, &["refs"], Some(no_route)), "main").clone()
+    };
+
+    // The laptop decides this ref on the devbox, not in its own store.
+    ok(&laptop, &ws, &["handoff", "devbox"], Some(&ssh));
+    let before = local_main(&laptop, &ws);
+    assert_eq!(
+        error_of(&laptop, &ws, &["handoff", "--here"], &ssh),
+        (Some(3), "synced_elsewhere".into())
+    );
+    assert_eq!(local_main(&laptop, &ws), before);
+
+    let to = dev_ws.to_str().unwrap();
+    ok(
+        &devbox,
+        devbox.root(),
+        &["resume", &repo, "--ref", "main", "--to", to],
+        Some(no_route),
+    );
+
+    // A secret blocks the release: the owner stays.
+    let secret = format!("{}-{}", "sk", "a".repeat(40));
+    write(
+        &dev_ws,
+        "key.ts",
+        format!("const k = \"{secret}\";\n").as_bytes(),
+    );
+    let blocked = run(
+        &devbox,
+        &dev_ws,
+        &["handoff", "--here", "--json"],
+        Some(no_route),
+    );
+    assert_eq!(blocked.status.code(), Some(5));
+    let blocked: Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(blocked["blocked"], true, "{blocked}");
+    assert!(!blocked.to_string().contains(&secret[4..]), "{blocked}");
+    assert!(local_main(&devbox, &dev_ws)["owner"].is_string());
+    fs::remove_file(dev_ws.join("key.ts")).unwrap();
+    write(&dev_ws, "notes.txt", b"one\ntwo\n");
+
+    let owned = local_main(&devbox, &dev_ws);
+    let released = json(
+        &devbox,
+        &dev_ws,
+        &["handoff", "--here", "--allow-secret", "key.ts"],
+        Some(no_route),
+    );
+    let fence = owned["fence"].as_u64().unwrap() + 1;
+    assert_eq!(released["released"], true, "{released}");
+    assert_eq!(released["fence"], fence, "{released}");
+    assert!(released["remote"].is_null(), "{released}");
+    assert_eq!(
+        released["resume_argv"],
+        serde_json::json!(["resume", repo, "--ref", "main"])
+    );
+    let row = local_main(&devbox, &dev_ws);
+    assert!(row["owner"].is_null(), "{row}");
+
+    // Again with nothing new: the same release, no second fence.
+    let again = json(&devbox, &dev_ws, &["handoff", "--here"], Some(no_route));
+    assert_eq!(again["fence"], fence, "{again}");
+    assert_eq!(local_main(&devbox, &dev_ws), row);
+
+    // The laptop can tell that work is waiting, and how to fetch it.
+    let ready = json(&laptop, &ws, &["ready", "devbox"], Some(&ssh));
+    assert_eq!(ready["next_action"], "resume", "{ready}");
+    assert_eq!(ready["resume_argv"], released["resume_argv"], "{ready}");
+
+    let argv: Vec<String> = serde_json::from_value(ready["resume_argv"].clone()).unwrap();
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let resumed = json(&laptop, &ws, &argv, Some(&ssh));
+    assert!(resumed["saved_ref"].is_null(), "{resumed}");
+    assert_eq!(fs::read(ws.join("notes.txt")).unwrap(), b"one\ntwo\n");
+    let ready = json(&laptop, &ws, &["ready", "devbox"], Some(&ssh));
+    assert_eq!(ready["remote"]["owner"], "self", "{ready}");
+    assert!(ready["resume_argv"].is_null(), "{ready}");
+
+    // The devbox no longer owns the ref, so it cannot release it, and
+    // its later work goes to a side ref.
+    let claimed = local_main(&devbox, &dev_ws);
+    assert_eq!(
+        error_of(&devbox, &dev_ws, &["handoff", "--here"], no_route),
+        (Some(3), "owned_elsewhere".into())
+    );
+    write(&dev_ws, "notes.txt", b"late\n");
+    assert_eq!(
+        error_of(&devbox, &dev_ws, &["handoff", "--here"], no_route),
+        (Some(3), "owned_elsewhere".into())
+    );
+    assert_eq!(local_main(&devbox, &dev_ws), claimed);
+
+    // Out and back again, so the second trip works like the first.
+    write(&ws, "notes.txt", b"three\n");
+    ok(&laptop, &ws, &["handoff", "devbox"], Some(&ssh));
+    ok(&devbox, &dev_ws, &["resume", &repo], Some(no_route));
+    assert_eq!(fs::read(dev_ws.join("notes.txt")).unwrap(), b"three\n");
+    write(&dev_ws, "notes.txt", b"four\n");
+    ok(&devbox, &dev_ws, &["handoff", "--here"], Some(no_route));
+    ok(&laptop, &ws, &["resume", &repo], Some(&ssh));
+    assert_eq!(fs::read(ws.join("notes.txt")).unwrap(), b"four\n");
+}
+
+/// Work that started here was never scanned, even if this machine once
+/// resumed its own ref: `--here` must not take that for work another
+/// machine handed over.
+#[test]
+fn handoff_here_scans_own_work() {
+    let env = TestEnv::new();
+    let ws = env.workspace("shop-api");
+    let secret = format!("{}-{}", "sk", "a".repeat(40));
+    write(
+        &ws,
+        "key.ts",
+        format!("const k = \"{secret}\";\n").as_bytes(),
+    );
+    ok(&env, &ws, &["init"], None);
+    ok(&env, &ws, &["snap"], None);
+    ok(&env, &ws, &["resume"], None);
+    let blocked = run(&env, &ws, &["handoff", "--here"], None);
+    assert_eq!(
+        blocked.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    let refs = json(&env, &ws, &["refs"], None);
+    assert!(listed_ref(&refs, "main")["owner"].is_string(), "{refs}");
+}
+
 /// User story 3: push, change one file, push again: the second push
 /// sends a small fraction of the first. Through `file://`, which runs
 /// `serve` as a child process.

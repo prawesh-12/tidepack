@@ -34,5 +34,6 @@ expression: pretty
       "reason": "local_changes"
     }
   ],
-  "next_action": "review_local_changes"
+  "next_action": "review_local_changes",
+  "resume_argv": null
 }
