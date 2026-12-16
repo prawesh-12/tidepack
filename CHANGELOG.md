@@ -66,6 +66,9 @@ version interoperate.
 - Large pushes over a slow SSH connection finish. A request used to fail
   two minutes after it was queued, even while data was still moving; it now
   fails only after two minutes in which nothing moved.
+- Large pushes and pulls over a slow line finish on S3. Each pack had
+  30 seconds to transfer, the client library's default; it now has
+  15 minutes, and `AWS_TIMEOUT` sets another limit.
 - `resume --to` and `fork --to` use the folder's real path. A trailing
   slash, `.` or `..` used to be recorded as typed, so the agent could
   not find the restored conversation and a later resume did not

@@ -392,6 +392,44 @@ fn s3_push_pull_through_minio() {
         b"fn main() { desk(); }\n"
     );
     assert_eq!(read_tree(&ws).unwrap(), read_tree(&desk_ws).unwrap());
+
+    // A slow line: one pack body takes about a minute, twice the client
+    // library's default limit for a whole request, up and then down.
+    for (name, direction) in [("slowup", "--upstream"), ("slowdown", "--downstream")] {
+        toxiproxy_cli(
+            &lab,
+            &[
+                "toxic",
+                "add",
+                "-n",
+                name,
+                "-t",
+                "bandwidth",
+                "-a",
+                "rate=600",
+                direction,
+                "s3",
+            ],
+        );
+    }
+    write(&ws, "data/slow.bin", &noise(99, 30 << 20));
+    ok(&laptop, &ws, &["snap", "-m", "slow line"]);
+    let pushing = Instant::now();
+    ok(&laptop, &ws, &["push"]);
+    assert!(
+        pushing.elapsed() > Duration::from_secs(35),
+        "the line was not slow enough to prove anything"
+    );
+    let pulling = Instant::now();
+    ok(&desk, &desk_ws, &["pull"]);
+    assert!(pulling.elapsed() > Duration::from_secs(35));
+    for name in ["slowup", "slowdown"] {
+        toxiproxy_cli(&lab, &["toxic", "remove", "-n", name, "s3"]);
+    }
+
+    ok(&desk, &desk_ws, &["restore", "main"]);
+    assert_eq!(read_tree(&desk_ws).unwrap(), read_tree(&ws).unwrap());
+
     ok(
         &laptop,
         &ws,

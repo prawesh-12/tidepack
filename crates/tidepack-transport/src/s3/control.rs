@@ -442,7 +442,7 @@ impl S3Remote {
         let size = bytes.len() as u64;
         // A revoker may have written an empty fence here while this client
         // was suspended. A conditional create cannot overwrite that fence.
-        self.store
+        self.packs
             .put_opts(&ObjPath::from(key), bytes.into(), PutMode::Create.into())
             .await
             .map_err(|e| store_failed(&e))?;

@@ -20,7 +20,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use object_store::ClientConfigKey;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::path::Path as ObjPath;
 use object_store::{
     DynObjectStore, GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutPayload,
@@ -239,9 +240,17 @@ enum Layout {
     Managed(Token),
 }
 
+/// How long one request carrying pack bytes may take. The client library
+/// counts the whole body, and its 30 second default cuts off a 32 MiB pack
+/// on any line slower than about 1 MiB/s. Four packs go up at once, so this
+/// allows about 150 KiB/s in total.
+const PACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
 /// One S3-compatible bucket and prefix, as a remote.
 pub struct S3Remote {
     store: Arc<dyn ObjectStore>,
+    /// The same bucket with [`PACK_TIMEOUT`], for pack bodies.
+    packs: Arc<dyn ObjectStore>,
     prefix: String,
     crypto: Option<Arc<RepoCrypto>>,
     session: Mutex<Option<(RepoId, Layout)>>,
@@ -266,6 +275,7 @@ impl S3Remote {
         crypto: Option<Arc<RepoCrypto>>,
     ) -> Self {
         Self {
+            packs: store.clone(),
             store,
             prefix: prefix.into().trim_end_matches('/').to_owned(),
             crypto,
@@ -292,12 +302,20 @@ impl S3Remote {
         if http_ok {
             builder = builder.with_allow_http(true);
         }
-        let store: Arc<dyn ObjectStore> = Arc::new(
-            builder
-                .build()
-                .map_err(|_| SyncError::BadUrl("the bucket settings are not usable".to_owned()))?,
-        );
-        let mut remote = Self::from_store(store, prefix.clone(), crypto);
+        let mut pack_builder = builder.clone();
+        if std::env::var_os("AWS_TIMEOUT").is_none() {
+            pack_builder = pack_builder.with_config(
+                AmazonS3ConfigKey::Client(ClientConfigKey::Timeout),
+                format!("{}s", PACK_TIMEOUT.as_secs()),
+            );
+        }
+        let build = |builder: AmazonS3Builder| -> Result<Arc<dyn ObjectStore>> {
+            Ok(Arc::new(builder.build().map_err(|_| {
+                SyncError::BadUrl("the bucket settings are not usable".to_owned())
+            })?))
+        };
+        let mut remote = Self::from_store(build(builder)?, prefix.clone(), crypto);
+        remote.packs = build(pack_builder)?;
         // S3 general-purpose buckets return lexical key order and support
         // StartAfter. Directory buckets use an unordered listing.
         remote.ordered_index = !bucket.ends_with("--x-s3");
@@ -396,10 +414,9 @@ impl S3Remote {
 
     /// Create-only write. `Ok(true)` when this write landed it, `Ok(false)`
     /// when something was already there.
-    async fn put_create(&self, key: &str, bytes: &[u8]) -> Result<bool> {
+    async fn put_create(&self, store: &dyn ObjectStore, key: &str, bytes: &[u8]) -> Result<bool> {
         let path = ObjPath::from(key);
-        match self
-            .store
+        match store
             .put_opts(
                 &path,
                 PutPayload::from(bytes.to_vec()),
@@ -776,7 +793,8 @@ impl Remote for S3Remote {
                 .await;
         }
         let key = join_key(&self.prefix, &format!("keys/{}", key_file.name));
-        self.put_create(&key, &key_file.bytes).await?;
+        self.put_create(self.store.as_ref(), &key, &key_file.bytes)
+            .await?;
         Ok(())
     }
 
@@ -899,7 +917,7 @@ impl Remote for S3Remote {
                 .await;
         }
         let pkey = pack_key(&self.prefix, &pack_id);
-        if !self.put_create(&pkey, &bytes).await? {
+        if !self.put_create(self.packs.as_ref(), &pkey, &bytes).await? {
             let meta = self
                 .head_object(&pkey)
                 .await?
@@ -921,7 +939,7 @@ impl Remote for S3Remote {
         idx.extend_from_slice(&shape.header);
         idx.extend_from_slice(&bytes[start..end]);
         let ikey = idx_key(&self.prefix, &pack_id);
-        if !self.put_create(&ikey, &idx).await? {
+        if !self.put_create(self.packs.as_ref(), &ikey, &idx).await? {
             let meta = self
                 .head_object(&ikey)
                 .await?
@@ -1029,8 +1047,7 @@ impl Remote for S3Remote {
                         "a pack reply is over the pack size limit",
                     ));
                 }
-                let (bytes, _) = self
-                    .get_object_capped(&key, MAX_PACK_LEN)
+                let (bytes, _) = read_bounded(self.packs.as_ref(), &path, None, MAX_PACK_LEN)
                     .await?
                     .ok_or_else(|| not_found("a pack"))?;
                 if bytes.len() as u64 != meta.size {
@@ -1048,7 +1065,7 @@ impl Remote for S3Remote {
                 for (chunk_at, chunk) in runs.chunks(8).enumerate() {
                     let mut tasks = tokio::task::JoinSet::new();
                     for (run_at, run) in chunk.iter().enumerate() {
-                        let store = self.store.clone();
+                        let store = self.packs.clone();
                         let path = path.clone();
                         let index = chunk_at * 8 + run_at;
                         let (start, end) = (run.start, run.end);
