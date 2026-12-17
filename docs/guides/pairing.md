@@ -1,26 +1,48 @@
 # Pairing a compute host
 
-`pair` enrolls another machine's public key as a reader of this workspace, fetched over the SSH connection you already trust — no copying a 1,959-character recipient by hand. Use it when you can already ssh to the machine and it runs Tidepack. For a storage-only host (including an SSH key forced to `serve`), an offline machine, or a custom store root, keep using the manual `key add` flow in [handoff](handoff.md); pairing only speaks to a normal login shell.
+`pair` lets another machine open this workspace. It fetches that machine's public key over the SSH connection you already trust, so you never copy a 1,959-character key by hand.
+
+Use `pair` when you can already `ssh` to the machine and Tidepack is installed there. For the cases below, add the key by hand with `key add`, as the [handoff guide](handoff.md#before-the-first-handoff) shows:
+
+- a storage-only host, including an SSH key locked to `tidepack serve`
+- an offline machine
+- a store in a custom folder on the host
+
+## Pair a machine
+
+On the laptop, in the workspace:
 
 ```sh
-# on the laptop, in the workspace:
 tidepack pair devbox --ssh devbox
 ```
 
-Before connecting, pairing says what it is about to do: the far side runs `tidepack key show --json`, which creates that machine's identity if it has none yet. The reply must be one bounded JSON object with one recipient, or pairing stops without enrolling anything.
+1. Tidepack tells you what it is about to do, then connects. The other machine runs `tidepack key show --json`, which creates its key if it has none yet. The reply must be one JSON object with one key, or pairing stops and adds nothing.
+2. Tidepack asks you to confirm. Read the warning first: the machine you add can decrypt **every snapshot already sent and every snapshot sent later, including past conversations**.
+3. After you confirm, Tidepack adds the machine's key to the store, adds a remote called `devbox` with the URL `ssh://devbox`, and records the pairing on this machine. The key reaches the remote with the next push or handoff.
 
-## The prompt
+Pairing again with the same host and key checks the pairing and changes nothing.
 
-The confirmation shows the host, the workspace, and the recipient in a short recognisable form, labelled "for recognition only, not a security check" — the SSH host key and your login are what prove the machine; nobody compares 1,959 characters by eye. Read the warning before answering: adding a reader lets that machine decrypt **every snapshot already sent and sent later, including past session transcripts**. `--show-full-recipient` prints the whole key at the prompt if you want it.
+## The confirmation prompt
 
-Non-interactive runs need `--expect-recipient` with the full key obtained independently (for example from `key show` on the host beforehand). It compares the complete string fetched over SSH; a different key is refused and nothing is enrolled. There is no `--yes` flag, and piped stdin never counts as consent: confirmation is read from the terminal.
+The prompt shows the host, the workspace, and a shortened form of the machine's public key. The short form is for recognition only. It is not a security check: the SSH host key and your login prove which machine you reached. To see the whole key, add `--show-full-recipient`.
 
-On success a KEY file for the new reader is added locally (it reaches the remote on the next push), a `[remotes.NAME]` entry for `ssh://HOST` is written, and the binding — endpoint, recipient, KEY id, progress — is recorded in the machine-local [pairing record](../formats/local-state.md). Pairing again with the same endpoint and key verifies the binding and changes nothing.
+Without a terminal, for example in a script, pass the full key that you got another way, such as from `tidepack key show` on the host:
 
-## When the binding changes
+```sh
+tidepack pair devbox --ssh devbox --expect-recipient age1pq1…
+```
 
-If the name is later paired with a different endpoint or a different key, `pair` exits 3 and leaves the record untouched. That is the moment to check the host actually changed (new machine? reinstalled identity?) before pairing under a new name. Pairing never deletes or replaces an existing reader as a side effect.
+Tidepack compares it with the key fetched over SSH. A different key is refused, and nothing is added. There is no `--yes` flag, and piped input never counts as a yes.
 
-## Removing a reader is not revoking access
+The pairing record format is in [local state](../formats/local-state.md#pairing-records).
 
-`key remove <id>` stops future wraps for that key, and deleting the pairing record only forgets the local binding. Neither takes back packs the machine has already received — it can still decrypt those forever. To rotate history away from a removed reader, run `rekey` (see [rekey](rekey.md)); that rewrites the kept history under a new master key. Pairing a replacement key is not a rotation: use `pair` (or `key add`) to enroll, `key remove` to stop enrolling, and `rekey` when past access itself must go.
+## When the host or key changes
+
+If you pair the same name with a different host or a different key, `pair` exits 3 and changes nothing. Check that the machine really changed, for example because it is new or its key was reinstalled. Then pair it under a new name. Pairing never removes or replaces a machine you added before.
+
+## Removing a machine doesn't take back access
+
+- `tidepack key remove <id>` deletes that key file, so new data is no longer shared with it. `tidepack key list` shows the ids.
+- Deleting the pairing record only forgets the local record.
+
+Neither one takes back data the machine already received. It can still decrypt that data. To shut it out of the history as well, run `tidepack rekey`, which rewrites the kept history under a new master key. See [rekey](rekey.md).

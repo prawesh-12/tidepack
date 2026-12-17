@@ -126,7 +126,7 @@ Teardown fences the entire incarnation before reclaiming its registered data.
 
 A version 1 bucket admits writers that bypass this coordination. Inspection
 and ordinary sync work there. A destructive collector reports that it needs a
-fresh coordinated prefix. See the [remotes guide](../guides/remotes.md#moving-a-layout-1-bucket-remote).
+fresh coordinated prefix. See the [remotes guide](../guides/remotes.md#advanced-move-a-layout-1-bucket-remote).
 
 ## gc on SSH and file remotes
 

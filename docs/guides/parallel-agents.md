@@ -1,6 +1,8 @@
 # Parallel agents with fork
 
-Give a second agent its own copy of the workspace, starting from exactly the state the first one has, without the two stepping on each other.
+Give a second agent its own copy of the workspace. The copy starts from exactly the state the first agent has, and the two agents never touch each other's files.
+
+## Make a fork
 
 ```sh
 cd ~/code/shop-api
@@ -12,24 +14,39 @@ fork 'try-redis' at /home/you/code/shop-api-try-redis (reflinked 1812 files, cop
 snapshots taken inside it go to fork/try-redis; the original stays on main
 ```
 
-- The folder is snapshotted first, so the fork starts from a recorded point. Fork an older state with `tidepack fork try-redis @-3`, and choose the folder with `--to <dir>`.
-- Start the second agent in the new folder. `tidepack snap`, `log`, `restore` inside it work on `fork/try-redis`; the original folder stays on `main`. Both use the same store, so files they share are stored once.
-- See the fork's history from anywhere in the workspace with `tidepack log --all-refs` or `tidepack show fork/try-redis`.
-- When you're done, delete the folder. The ref and its snapshots stay until gc forgets them.
-- Forking a snapshot whose recorded `.git` is a file, shares a common directory, or is a symlink is refused (exit 1): the copy would arrive with Git metadata pointing at the original machine. No folder is created and no `fork/<name>` ref is published. Make a standalone clone, re-apply your changes there, and fork that instead. Snapshotting a linked worktree for backup on the same machine still works.
+Tidepack saves the folder first, so the fork starts from a recorded point.
+
+| To | Run |
+|---|---|
+| Fork an older state | `tidepack fork try-redis @-3` |
+| Choose the fork's folder | `tidepack fork try-redis --to ~/code/redis-try` |
+
+## Work in the fork
+
+1. Start the second agent in the new folder.
+2. Inside it, `tidepack snap`, `log`, `undo`, and `restore` work on the fork's own line of snapshots, `fork/try-redis`. The original folder stays on `main`.
+3. To see the fork's history from the original folder, run `tidepack log --all-refs` or `tidepack show fork/try-redis`.
+4. To bring changes back to the original folder, use Git in both folders. Tidepack doesn't merge.
+5. When you're done, delete the folder. Its snapshots stay until [cleanup](gc-and-retention.md) forgets them.
+
+Both folders use the same store, so files they share are stored once.
 
 ## How much disk it takes
 
-On btrfs, XFS (formatted with `reflink=1`) and bcachefs, unchanged files are cloned: the fork shares disk blocks with the original until either side changes a file. Elsewhere (ext4, tmpfs, or the fork on another filesystem) files are copied. `tidepack doctor` says which applies next to your workspace. Files changed since the snapshot always come from the store, so the fork is exactly the snapshot.
+On btrfs, bcachefs, and XFS formatted with `reflink=1`, unchanged files are cloned. The fork shares disk blocks with the original until either side changes a file. On ext4, tmpfs, or when the fork is on another file system, Tidepack copies the files. `tidepack doctor` says which applies to your workspace.
 
-A fork is never made of hard links: an edit in one copy never changes the other.
+Files changed since the snapshot always come from the store, so the fork matches the snapshot exactly. A fork never uses hard links, so an edit in one copy never changes the other.
 
-To bring changes from a fork back to the original workspace, use Git in both folders.
+## A linked Git worktree is refused
 
-## Checking your machine
+`fork` refuses a snapshot whose `.git` is a file, shares a common folder with another checkout, or is a symlink, and exits 1. That happens with `git worktree add`, submodules, and separate Git folders. The copy would arrive with Git data that points back at the original. No folder is created.
+
+Make a standalone clone, apply your changes there, and fork that instead. Saving snapshots of a linked worktree on the same machine still works.
+
+## Check your machine
 
 ```sh
 tidepack doctor
 ```
 
-prints one line per check (`ok`, `warn` or `fail`, with a hint): free space, filesystems, reflink support, case sensitivity, key file permissions, whether there's a recovery key, core dumps, `ssh`, and which agents are installed.
+It prints one line per check, marked `ok`, `warn`, or `fail`, with a hint for each problem. It checks free space, file systems, file cloning support, case sensitivity, key file permissions, whether there is a recovery key, core dumps, `ssh`, and which agents are installed.

@@ -58,5 +58,5 @@ updates and ownership changes during adoption. After copying and verifying
 the retained heads at an isolated layout 2 destination, the same cleanup
 commands work on that destination. Retirement of the original layout 1 prefix
 requires external writer exclusion and identification of its owned keys.
-The [remotes guide](../guides/remotes.md#moving-a-layout-1-bucket-remote)
+The [remotes guide](../guides/remotes.md#advanced-move-a-layout-1-bucket-remote)
 describes the cutover.
