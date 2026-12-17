@@ -4,6 +4,8 @@
 
 Snapshot a coding agent's files and its conversation. Undo a bad turn, fork it for a second agent, or hand it to another machine and carry on there. Works with Claude Code and Codex, over SSH, an S3 bucket, or a mounted disk, and everything stored is encrypted.
 
+[Watch the demo (69 seconds)](https://youtu.be/nob1F88N6DY)
+
 ## Install
 
 ```sh

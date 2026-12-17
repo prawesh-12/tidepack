@@ -20,10 +20,11 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/tidepack-handoff.gif" width="820" alt="Claude Code is asked if the laptop can be closed and answers: No, don't close it yet. The session is handed to a devbox, where the same page and the same conversation open and Claude carries on. Then a bad turn is undone, and two agents work on two forks at once." />
+  <a href="https://youtu.be/nob1F88N6DY"><img src="docs/assets/tidepack-handoff.gif" width="820" alt="Claude Code is asked if the laptop can be closed and answers: No, don't close it yet. The session is handed to a devbox, where the same page and the same conversation open and Claude carries on. Then a bad turn is undone, and two agents work on two forks at once." /></a>
 </p>
 
 <p align="center">
+  <strong><a href="https://youtu.be/nob1F88N6DY">▶ Watch the demo with sound (69 seconds)</a></strong><br/>
   <em>Real recordings of Claude Code and Tidepack on two machines. The waiting is cut out and long ids are covered.</em>
 </p>
 
@@ -39,7 +40,30 @@ tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main --launch
 
 **Status: pre-alpha.** v0.3.0 runs on Linux (x86_64, arm64) and macOS (arm64). See [what was tested end to end](docs/testing.md) and the [limitations](#limitations).
 
-**Jump to:** [Install](#install) · [Move a session](#move-a-session) · [Built for agents](#built-for-agents) · [Undo](#undo-what-an-agent-did) · [Second agent](#give-a-second-agent-its-own-copy) · [What it protects](#what-it-protects) · [Limitations](#limitations) · [Security](#security-model) · [Docs](#documentation)
+---
+
+## Table of contents
+
+- [What travels, and what stays](#what-travels-and-what-stays)
+- [Install](#install)
+- [Move a session](#move-a-session)
+  - [I can already ssh to the other machine](#i-can-already-ssh-to-the-other-machine)
+  - [My machines can't reach each other](#my-machines-cant-reach-each-other)
+  - [Before and after you move](#before-and-after-you-move)
+- [Built for agents](#built-for-agents)
+- [Undo what an agent did](#undo-what-an-agent-did)
+- [Give a second agent its own copy](#give-a-second-agent-its-own-copy)
+- [What it protects](#what-it-protects)
+- [Limitations](#limitations)
+- [How it works](#how-it-works)
+- [Performance, honestly](#performance-honestly)
+- [For scripts](#for-scripts)
+- [Security model](#security-model)
+- [Documentation](#documentation)
+- [Development](#development)
+  - [Repository layout](#repository-layout)
+- [Contributing](#contributing)
+- [License](#license)
 
 ---
 
