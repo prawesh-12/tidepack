@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  Snapshot a coding agent's files and its conversation. Undo a bad turn, fork the work for a second agent,<br/>
-  or hand it to another machine and continue there. Works with Claude Code and Codex.
+  Tidepack saves your project folder and your coding agent's conversation after every turn.<br/>
+  Undo a bad turn, give a second agent its own copy, or continue the task on another machine.
 </p>
 
 <p align="center">
@@ -24,164 +24,115 @@
 </p>
 
 <p align="center">
-  <a href="https://youtu.be/nob1F88N6DY"><strong>Watch demo</strong></a>
+  <a href="https://youtu.be/nob1F88N6DY"><strong>Watch the demo</strong></a> ·
+  <a href="docs/user-guide.md">User guide</a>
 </p>
-
-Tidepack is a command-line tool. Use it when you have to close your laptop in the middle of a task, with uncommitted changes and an agent that already knows the problem:
-
-```sh
-# on the laptop
-tidepack handoff devbox
-
-# on the devbox
-tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main --launch
-```
-
-The second command restores your files on the devbox and opens the same conversation there.
-
-**Status: pre-alpha.** Version 0.3.0 runs on Linux (x86_64 and arm64) and macOS (arm64). Read [what was tested](docs/testing.md) and the [limitations](#limitations) before you rely on it.
-
----
 
 ## Table of contents
 
-- [What moves and what stays](#what-moves-and-what-stays)
-- [Install](#install)
-- [Move to another machine](#move-to-another-machine)
-  - [Over SSH](#over-ssh)
-  - [Back to the laptop](#back-to-the-laptop)
-  - [Through a bucket or a shared drive](#through-a-bucket-or-a-shared-drive)
-  - [Check before you move](#check-before-you-move)
-- [Let your agent use it](#let-your-agent-use-it)
-- [Undo what an agent did](#undo-what-an-agent-did)
-- [Give a second agent its own copy](#give-a-second-agent-its-own-copy)
-- [How your work is protected](#how-your-work-is-protected)
-- [Limitations](#limitations)
-- [Use it in scripts](#use-it-in-scripts)
-- [Performance](#performance)
-- [How it works](#how-it-works)
-- [Security](#security)
-- [Documentation](#documentation)
-- [Contributing](#contributing)
-- [License](#license)
+1. [What Tidepack does](#what-tidepack-does)
+2. [Install](#install)
+3. [Set up a project](#set-up-a-project)
+4. [Undo what an agent did](#undo-what-an-agent-did)
+5. [Give a second agent its own copy](#give-a-second-agent-its-own-copy)
+6. [Move to another machine](#move-to-another-machine)
+7. [Ask your agent](#ask-your-agent)
+8. [Command cheat sheet](#command-cheat-sheet)
+9. [Safety and security](#safety-and-security)
+10. [Limitations](#limitations)
+11. [Under the hood](#under-the-hood)
+12. [Documentation](#documentation)
+13. [Contributing](#contributing) and [license](#license)
 
----
+## What Tidepack does
 
-## What moves and what stays
+- **Undo a bad turn.** Every agent turn is saved, including files the agent changed with shell commands. One command puts the folder back.
+- **Run a second agent on its own copy.** Two agents work at once without touching each other's files.
+- **Move the task to another machine.** Your files, uncommitted changes, and the agent's conversation go to the other machine, and the agent carries on there.
 
-| Moves with you | Stays on each machine |
-|---|---|
-| Every file in the folder, including uncommitted and untracked files | `.env` files and private keys |
-| `.git/`, with your branches and history | Agent logins, user settings, and your toolchain |
-| The agent's conversation, with its paths rewritten for the new machine | Running processes, open ports, and databases |
-| Ignored folders that you choose, such as `node_modules` or `target` | Claude Code memory kept [outside the workspace's project folder](docs/guides/handoff.md#which-agent-memory-travels) |
+It works with Claude Code and Codex, and with other agents through a setup prompt.
 
-To see what was left out and why, run `tidepack snap --show-excluded`.
-
----
+**Status: pre-alpha.** Version 0.3.0 runs on Linux (x86_64 and arm64) and macOS (arm64). Read [what was tested](docs/testing.md) and the [limitations](#limitations) before you rely on it.
 
 ## Install
 
-Install Tidepack on both machines with Homebrew or Cargo:
-
 ```sh
+# Mac with Apple silicon, or Linux with Homebrew
 brew install prawesh-12/tap/tidepack-cli
+
+# Linux without Homebrew
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/prawesh-12/tidepack/releases/latest/download/tidepack-cli-installer.sh | sh
+
+# Intel Mac, or any machine with Rust
 cargo install tidepack-cli --locked
 ```
 
-Then run `tidepack doctor` on each machine to check its setup.
+Then run `tidepack doctor` to check the machine. To check a release archive by hand, or to update later, read [install](docs/install.md).
 
-<details>
-<summary>Download a release archive, or build from source</summary>
+## Set up a project
 
-Download the archive for your platform from the [v0.3.0 release](https://github.com/prawesh-12/tidepack/releases/tag/v0.3.0). Verify it before you extract it:
+Pick the row for your agent. Install the plugin once per machine, then run setup once in each project folder:
 
-```sh
-tarball=tidepack-cli-x86_64-unknown-linux-gnu.tar.xz
-sha256sum -c $tarball.sha256
-gh attestation verify $tarball --repo prawesh-12/tidepack
-tar -xJf $tarball
-install -Dm755 tidepack-cli-x86_64-unknown-linux-gnu/tidepack "$HOME/.local/bin/tidepack"
-```
+| You use | Once per machine, in your terminal | Once per project, in the agent |
+|---|---|---|
+| Claude Code | `claude plugin install tidepack --marketplace prawesh-12/tidepack` | `/tidepack:setup` |
+| Codex | `codex plugin marketplace add prawesh-12/tidepack && codex plugin add tidepack@tidepack` | `$tidepack-setup` |
+| Another agent, such as Cursor or Aider | Nothing | `Set up Tidepack in this project by following https://github.com/prawesh-12/tidepack/blob/main/docs/agent-setup.md` |
+| No agent | Nothing | Run `tidepack init` in your project folder |
 
-The release also has a shell installer and a CycloneDX software bill of materials. Read the installer before you run it.
+Setup makes an encrypted store for the folder, saves the first snapshot, and adds a hook that saves a snapshot after every agent turn. Restart Claude Code once so it loads the hook. In Codex, type `/hooks` once and trust the Tidepack hook.
 
-To build from a checkout, run this command at the repository root:
+Then make a recovery key in your own terminal, not in the agent chat. Without it, losing this machine means losing your snapshots:
 
 ```sh
-cargo install --locked --path crates/tidepack-cli
+tidepack key add --recovery
 ```
 
-</details>
+## Undo what an agent did
 
----
+Type `/tidepack:undo` (Claude Code) or `$tidepack-undo` (Codex) in the agent, or run it yourself:
+
+```sh
+tidepack undo --dry-run     # see what undo would change
+tidepack undo               # go back one turn; run it again to go further
+```
+
+Undo brings back every file, even ones changed only by shell commands or never committed to Git. Tidepack saves the folder first, so you can undo an undo.
+
+→ [Your first undo](docs/guides/first-undo.md)
+
+## Give a second agent its own copy
+
+```sh
+tidepack fork experiment    # creates ../<project>-experiment
+```
+
+Open the second agent in the new folder. Each copy has its own snapshots.
+
+→ [Parallel agents](docs/guides/parallel-agents.md)
 
 ## Move to another machine
 
-### Over SSH
-
-1. Set up the project folder on the laptop. You do this once:
-
-   ```sh
-   tidepack init                        # creates an encrypted store for this folder
-   tidepack key add --recovery          # shows a recovery key once, so save it
-   tidepack pair devbox --ssh devbox    # lets the devbox open this workspace
-   ```
-
-2. Hand off the workspace when you want to move:
-
-   ```sh
-   tidepack handoff devbox
-   # handed off 'courier' to devbox (snapshot 14c5d2a0dc3a, 106.0 KB sent)
-   # on devbox run:
-   #     tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main
-   ```
-
-3. Run the printed command on the devbox. Add `--launch` to open the conversation as well.
-
-You can close the laptop as soon as the handoff finishes.
-
-### Back to the laptop
-
-The devbox does not need to reach your laptop. Release the work on the devbox, and then fetch it from the laptop:
+Here `devbox` is the other machine, by the name you use with `ssh`. Install Tidepack on both machines, and check that `ssh devbox` works from your laptop without a password prompt. Then:
 
 ```sh
-# on the devbox
-tidepack handoff --here
+# on the laptop, once per project
+tidepack pair devbox --ssh devbox
 
-# on the laptop
-tidepack ready devbox     # prints the resume command when work is waiting
-tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main
+# on the laptop, whenever you want to move
+tidepack handoff devbox
+
+# on the devbox, run the command that handoff printed; --launch also opens the agent
+tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main --launch
 ```
 
-### Through a bucket or a shared drive
+You can close the laptop as soon as `handoff` finishes. The guide also covers moving through an S3 bucket or a shared drive, and bringing the work back.
 
-If your machines can't reach each other, use storage that both can reach:
+→ [Move to another machine](docs/guides/handoff.md)
 
-```sh
-tidepack remote add bucket s3://my-bucket/workspaces    # or file:///mnt/shared
-tidepack handoff bucket
-```
+## Ask your agent
 
-The other machine needs its own access to that storage. It also needs a key that can open the workspace, which you can [add by hand](docs/guides/handoff.md#before-the-first-handoff).
-
-### Check before you move
-
-| Question | Command |
-|---|---|
-| Is everything saved and sent? | `tidepack ready devbox` |
-| What will a handoff send, and who can read it? | `tidepack handoff devbox --prepare` |
-| Which conversations are in this workspace? | `tidepack ready --list-sessions` |
-
-`--prepare` sends nothing. To send what it showed you, run `tidepack handoff --apply` with the id that it printed. To choose one conversation, add `--agent` and `--session` to `handoff`.
-
-For more detail, read the guides to [handoff](docs/guides/handoff.md), [pairing](docs/guides/pairing.md), and [remotes](docs/guides/remotes.md).
-
----
-
-## Let your agent use it
-
-The [Claude Code and Codex plugins](docs/guides/claude-code-and-codex.md) teach the agent to check with Tidepack before it answers:
+With the Claude Code or Codex plugin, the agent checks with Tidepack before it answers:
 
 ```text
 ❯ can i close my laptop? is it all on devbox?
@@ -190,167 +141,75 @@ The [Claude Code and Codex plugins](docs/guides/claude-code-and-codex.md) teach 
 ● No, don't close it yet. Tidepack says your work isn't saved.
 ```
 
-To try the Claude Code plugin, run this command in a checkout of this repository. For Codex, read the [install guide](docs/guides/claude-code-and-codex.md#install).
+The plugin's skills never send anything.
 
-```sh
-claude --plugin-dir integrations/claude-code
-```
+→ [Claude Code and Codex](docs/guides/claude-code-and-codex.md)
 
-In Claude Code, `/tidepack:handoff devbox` checks the move and gives you the commands to run. The skill never sends anything itself. `tidepack handoff --apply` asks a person at the terminal to type `y` before it sends.
+## Command cheat sheet
 
----
+| Task | Command |
+|---|---|
+| Set up this folder | `tidepack init` |
+| What changed since the last snapshot? | `tidepack status` |
+| Save a snapshot now | `tidepack snap -m "message"` |
+| Go back one turn | `tidepack undo` |
+| List snapshots, or go to one | `tidepack log`, then `tidepack restore <id>` |
+| Make a copy for another agent | `tidepack fork <name>` |
+| Let another machine open this project | `tidepack pair devbox --ssh devbox` |
+| Is everything saved and sent? | `tidepack ready devbox` |
+| Send the task to another machine | `tidepack handoff devbox` |
+| Check this machine, or update Tidepack | `tidepack doctor`, `tidepack update` |
 
-## Undo what an agent did
+Run `tidepack` with no arguments to see every command. Add `--json` to any command for scripts.
 
-Install the hook once in a workspace. Tidepack then takes a snapshot after every agent turn:
+→ [User guide](docs/user-guide.md)
 
-```sh
-tidepack hooks install claude     # or codex
-```
+## Safety and security
 
-When a turn goes wrong, look at what changed and go back:
+- **Encrypted before it leaves.** File names, contents, and conversations are encrypted on your machine. Storage only ever sees encrypted data.
+- **Secrets stay home.** `.env` files and private keys are left out of snapshots. Before anything is sent, Tidepack scans for credentials and stops if it finds one.
+- **Nothing is overwritten.** One machine owns the work at a time. If two machines change it, Tidepack keeps both versions for you to choose.
+- **Crash-safe and checked.** A finished snapshot survives a crash. Every read is checked for corruption and tampering.
 
-```sh
-tidepack log                      # lists snapshots, newest first
-tidepack diff @-1 @               # shows what the last turn changed
-tidepack restore @-1              # saves the current folder, then goes back
-```
-
-A restore also brings back files that you never committed to Git. Because Tidepack saves the folder first, you can undo a restore too.
-
-To take a snapshot yourself, run `tidepack snap -m "before the refactor"`. Read more in [your first undo](docs/guides/first-undo.md) and [agent hooks](docs/guides/agent-hooks.md).
-
----
-
-## Give a second agent its own copy
-
-```sh
-tidepack fork experiment          # creates ../courier-experiment
-```
-
-The fork has its own snapshots, so two agents can work at the same time without touching each other's files. On btrfs, bcachefs, and XFS with `reflink=1`, the fork shares disk space with the original. On other filesystems, Tidepack copies the files. Read more in [parallel agents](docs/guides/parallel-agents.md).
-
----
-
-## How your work is protected
-
-- **One machine owns the work.** A handoff gives up ownership when it sends. If the old machine keeps working, its snapshots go to a separate line of work, such as `main@laptop-1`. Tidepack never overwrites or merges them for you.
-- **Pushes stop on secrets.** Tidepack scans files and conversations for credentials before it sends them. If it finds one, it sends nothing and exits with code 5.
-- **Storage sees only encrypted data.** Your machine encrypts file names, contents, and conversations before they leave it.
-- **Snapshots survive a crash.** Once `tidepack snap` returns, the snapshot survives a crash or a power cut. An interrupted push continues from what already arrived.
-- **Every read is checked.** Tidepack compares each object with its id. To check the whole store, run `tidepack verify --read-data`.
-- **Cleanup waits.** `tidepack gc` deletes only data that nothing uses, and by default it waits 24 hours first. Read more in [cleanup and retention](docs/guides/gc-and-retention.md).
-- **Keys can be replaced.** If a key leaks, `tidepack rekey` encrypts the kept history under a new master key. Read more in [rekey](docs/guides/rekey.md).
-
----
+→ [Security and threat model](docs/security.md). To report a vulnerability, follow [SECURITY.md](SECURITY.md).
 
 ## Limitations
 
-- Tidepack doesn't capture running processes, open ports, or databases.
-- Tidepack doesn't merge edits made on two machines at once. It keeps both versions, and you choose.
-- Every machine that you enroll can read the workspace's whole saved history. Choosing a conversation changes only what opens.
-- Storage can delete your data. Tidepack detects tampering and rollback, but it can't bring deleted data back. Keep a versioned bucket or a second remote.
-- `handoff`, `fork`, and `resume` refuse a linked Git worktree, because its Git data lives in another folder. [Use a standalone clone instead](docs/guides/handoff.md#checkouts-that-cannot-stand-alone).
-- If Tidepack doesn't recognize the format of a conversation, it copies the file unchanged and prints a warning.
+- Running processes, open ports, and databases aren't captured.
+- Edits made on two machines at once aren't merged. Tidepack keeps both, and you choose.
+- Every machine you add can read the project's whole saved history.
+- Storage can delete your data. Tidepack detects tampering and rollback, but it can't bring deleted data back, so keep a versioned bucket or a second remote.
+- A linked Git worktree can't be moved. [Use a standalone clone](docs/guides/handoff.md#checkouts-that-cannot-stand-alone).
 - There is no Windows build.
 
----
-
-## Use it in scripts
-
-Every command accepts `--json` and prints one JSON object on stdout. Logs go to stderr. For example, `tidepack ready devbox --json` reports the state of the work and what to do next. This output is shortened:
-
-```json
-{
-  "state": "changes_pending",
-  "blockers": [{ "reason": "local_changes" }, { "reason": "remote_behind" }],
-  "next_action": "review_local_changes"
-}
-```
-
-When a command fails, the object is `{"error": {…}}` with a fixed `kind` and `reason`. The exit codes are also fixed:
-
-| Code | Meaning |
-|---|---|
-| 0 | Success, including "nothing changed" |
-| 1 | Error. stderr says what failed (`error:`) and what to do (`hint:`) |
-| 2 | Usage error |
-| 3 | Conflict. The ref moved, or the remote is ahead |
-| 4 | Corruption or tampering, in the store or from a remote |
-| 5 | Blocked by the secret scan |
-| 6 | The store is busy. Another process held the lock for 30 seconds |
-
-The full contract is in [CLI exit codes and JSON output](docs/formats/cli-exit-codes.md).
-
----
-
-## Performance
-
-These numbers come from version 0.1.0 on a laptop with an i5-12450H, 15 GiB of memory, and an ext4 NVMe disk.
-
-| Workspace | First snapshot | Next snapshot (1 file changed) | Restore to an empty folder | Fork |
-|---|---|---|---|---|
-| Next.js with `node_modules` | 2.7 s | 235 ms | 1.3 s | 1.2 s |
-| Rust project with `target/` | 1.4 s | 75 ms | 252 ms | 103 ms |
-| Python with `.venv` | 0.9 s | 118 ms | 177 ms | 2.8 s |
-
-After one file changed, a second push sent 4 to 9 KiB. rsync sent 49 to 613 KiB for the same change.
-
-Tidepack is slow on large binaries. A snapshot after a 100 MB binary changed took 9.5 s. A first snapshot also takes longer than a plain rsync copy, and a fork takes longer than `git worktree`.
-
-The [full results](bench/results/2026-12-06-prawesh-asus-vivobook.md) include restic, store sizes, and the raw data.
-
----
-
-## How it works
+## Under the hood
 
 <p align="center">
-  <img src="docs/assets/architecture.png" width="820" alt="Tidepack architecture: workspace folder scanned by tidepack-scan, built by tidepack-engine, stored as sealed packs in tidepack-store, restored by tidepack-restore; tidepack-transport syncs with a remote store over SSH, file, or S3" />
+  <img src="docs/assets/architecture.png" width="820" alt="Tidepack architecture: workspace folder scanned by tidepack-scan, built by tidepack-engine, stored as sealed packs in tidepack-store, restored by tidepack-restore. tidepack-transport syncs with a remote store over SSH, file, or S3" />
 </p>
 
-1. Tidepack scans the folder and splits file contents into chunks.
-2. It compresses each chunk with zstd, encrypts it, and writes it to a pack file.
-3. After the pack files are safely on disk, one SQLite transaction records the snapshot. A crash leaves either the old state or the new one.
-4. A push sends only the data that the remote doesn't have.
+Tidepack splits files into chunks, compresses and encrypts them, and stores each chunk once. A push sends only the chunks the other side doesn't have: after one file changed, a second push sent 4 to 9 KiB, where rsync sent 49 to 613 KiB.
 
-A ref is a name, such as `main`, that points to the newest snapshot in a line of work. If two machines move the same ref, the second one's work goes to a separate ref.
-
-Read the [architecture](docs/architecture.md) for the full design and the [decision records](docs/adr/README.md) for the reasons behind it.
-
----
-
-## Security
-
-Tidepack treats every SSH host, disk, and bucket as untrusted storage. Encryption is always on.
-
-- **Encryption:** XChaCha20-Poly1305 seals all data. [age](https://age-encryption.org) wraps the master key for each machine or recovery key that you allow.
-- **Post-quantum keys:** new machine keys combine ML-KEM-768 with X25519.
-- **Object ids:** ids are keyed BLAKE3 hashes, so storage can't test whether you have a known file.
-- **Remote side:** `tidepack serve` never loads a key. You can [lock it to one command](docs/guides/storage-box.md) in `authorized_keys`.
-- **Restore:** a restore never writes outside the workspace or follows a symlink.
-
-The [threat model](docs/security.md) lists what storage can still see and the known limits. To report a vulnerability, follow [SECURITY.md](SECURITY.md).
-
----
+→ [Architecture](docs/architecture.md) · [Benchmarks](bench/results/2026-12-06-prawesh-asus-vivobook.md) · [Design decisions](docs/adr/README.md)
 
 ## Documentation
 
-| I want to… | Guide |
+| I want to | Read |
 |---|---|
-| Move work between machines | [Handoff](docs/guides/handoff.md), [Pairing](docs/guides/pairing.md), [Two machines, one workspace](docs/guides/two-machines.md) |
+| Install, check, or update Tidepack | [Install](docs/install.md) |
+| Learn every command, starting from zero | [User guide](docs/user-guide.md) |
+| Set up an agent that has no plugin | [Agent setup](docs/agent-setup.md) |
+| Undo a change | [Your first undo](docs/guides/first-undo.md), [Agent hooks](docs/guides/agent-hooks.md) |
+| Run agents side by side | [Parallel agents](docs/guides/parallel-agents.md) |
+| Move work between machines | [Move to another machine](docs/guides/handoff.md), [Pairing](docs/guides/pairing.md), [Two machines, one workspace](docs/guides/two-machines.md) |
 | Set up storage | [Remotes](docs/guides/remotes.md), [A locked-down storage box](docs/guides/storage-box.md) |
-| Work with agents | [Claude Code and Codex](docs/guides/claude-code-and-codex.md), [Agent hooks](docs/guides/agent-hooks.md), [Parallel agents](docs/guides/parallel-agents.md) |
-| Undo a change | [Your first undo](docs/guides/first-undo.md) |
 | Look after a store | [Check and repair](docs/guides/check-and-repair.md), [Cleanup and retention](docs/guides/gc-and-retention.md), [Rekey](docs/guides/rekey.md) |
+| Use Tidepack from scripts | [Exit codes and JSON output](docs/formats/cli-exit-codes.md) |
 | Read the specifications | [File formats and protocol](docs/formats/README.md) |
-
----
 
 ## Contributing
 
-Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, checks, and testing rules. [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md) hold the full rules for people and agents. The [architecture page](docs/architecture.md#components) lists what each crate does.
-
----
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, checks, and testing rules. [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md) hold the full rules for people and agents.
 
 ## License
 
