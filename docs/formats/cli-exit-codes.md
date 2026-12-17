@@ -57,7 +57,8 @@ Branch on the exit code or `kind` first, then on `reason`. A command that printe
 | `session_not_found` | The chosen conversation isn't in the snapshot | `tidepack ready --list-sessions` |
 | `session_ambiguous` | `--launch` matches several conversations | Choose with `--agent` and `--session` |
 | `ssh_failed` | `ssh` could not connect or log in | Try `ssh HOST` by hand |
-| `remote_tidepack_missing` | The host has no `tidepack` on its PATH | Install it, or set `--remote-bin` |
+| `remote_tidepack_missing` | The host has no `tidepack` on its PATH or in the usual install folders | Install it, or set `--remote-bin` |
+| `bucket_access` | The bucket refused this machine's AWS credentials, or they are missing | `aws sts get-caller-identity`; check the bucket name |
 | `noisy_login` | The host's shell prints text on login | Quiet its startup files |
 | `connection_lost` | The connection timed out or broke | Run it again; pushes continue where they stopped |
 | `protocol_mismatch` | The two sides run incompatible versions | Upgrade the older one |
@@ -136,7 +137,7 @@ Examples:
 | `remote.owner` | string | One of `self`, `other`, `unowned`, `unknown`. |
 | `remote.reason` | string or `null` | `null` unless `remote.state` is `unknown`: one of `unreachable`, `auth_failed`, `busy`, `protocol_mismatch`, `repo_mismatch`, `remote_head_not_local` (the remote head is not in this store, so its ancestry cannot be checked without fetching). |
 | `observed_at_ms` | integer | This machine's clock when the remote was read (also set for a local-only check). |
-| `blockers` | array of `{"reason"}` | At most one entry per reason: `not_portable`, `no_snapshot`, `local_changes`, `session_newer`, `session_partial_tail` (a candidate session file ends mid-line, so the last turn is not proven on disk; this alone keeps the state out of `remote_matches` even when the refs are equal), `session_settling` (a candidate session file was written within ten seconds and may still gain its last line; same effect), `remote_behind`, `remote_ahead`, `remote_diverged`, `remote_unknown`. `remote_behind` covers both `behind` and `absent`: a saved snapshot the remote does not have yet. |
+| `blockers` | array of `{"reason"}` | At most one entry per reason: `not_portable`, `no_snapshot`, `local_changes`, `session_newer`, `session_partial_tail` (a candidate session file ends mid-line, so the last turn is not proven on disk; this alone keeps the state out of `remote_matches` even when the refs are equal), `session_settling` (a candidate session file was written within ten seconds and may still gain its last line; same effect), `remote_behind`, `remote_ahead`, `remote_diverged`, `remote_unknown`, `owned_elsewhere` (another machine owns the ref on the remote, so a handoff from here is refused; `next_action` is `inspect_remote` when this machine has a newer snapshot). `remote_behind` covers both `behind` and `absent`: a saved snapshot the remote does not have yet. |
 | `next_action` | string | One of `snapshot`, `review_local_changes`, `handoff`, `resume`, `inspect_remote`, `name_a_remote`, `fix_git_layout`, `none`. `resume` means the remote's ref was handed off, nobody has claimed it, and it holds a snapshot this machine lacks: the work is waiting to be picked up. |
 | `resume_argv` | array or `null` | With `next_action` `resume`, the arguments after the binary name that pick the work up; otherwise `null`. |
 

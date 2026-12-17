@@ -159,6 +159,10 @@ fn sync_hint(error: &SyncError) -> Option<String> {
         SyncError::RemoteBinMissing { .. } => "install tidepack there, or point to it with \
              `tidepack remote add <name> <url> --remote-bin /path/to/tidepack`"
             .to_owned(),
+        SyncError::BucketAccess { .. } => "check this machine's AWS access with \
+             `aws sts get-caller-identity` (set it up with `aws configure` or `aws login`, \
+             or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY), and check the bucket name"
+            .to_owned(),
         SyncError::NoisyLogin { .. } => "make the shell there print nothing for \
              non-interactive logins (for example, return early in .bashrc when $- has no i)"
             .to_owned(),
@@ -215,7 +219,10 @@ fn sync_hint(error: &SyncError) -> Option<String> {
         }
         SyncError::Remote { code, .. } => match code {
             ErrorCode::RepoMismatch => {
-                "that remote holds a different workspace under this id; check the URL".to_owned()
+                "that remote holds a different workspace; check the URL. A bucket prefix holds \
+                 one workspace, so give each its own: `tidepack remote remove NAME`, then \
+                 `tidepack remote add NAME s3://bucket/<workspace>`"
+                    .to_owned()
             }
             ErrorCode::ReadOnly => "that remote is served read-only (a pull-only key)".to_owned(),
             ErrorCode::Busy => "another push to that remote is running; try again".to_owned(),
@@ -250,6 +257,7 @@ fn sync_reason(error: &SyncError) -> Option<&'static str> {
     Some(match error {
         SyncError::SshFailed { .. } => "ssh_failed",
         SyncError::RemoteBinMissing { .. } => "remote_tidepack_missing",
+        SyncError::BucketAccess { .. } => "bucket_access",
         SyncError::NoisyLogin { .. } => "noisy_login",
         SyncError::Timeout { .. } | SyncError::Disconnected { .. } => "connection_lost",
         SyncError::ProtocolMismatch { .. } => "protocol_mismatch",

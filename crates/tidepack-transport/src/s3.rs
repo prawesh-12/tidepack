@@ -74,10 +74,27 @@ fn store_failed(error: &object_store::Error) -> SyncError {
         object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. } => {
             remote(ErrorCode::Internal, "the object changed meanwhile")
         }
-        object_store::Error::PermissionDenied { .. } => {
-            remote(ErrorCode::Internal, "the bucket refused access")
+        object_store::Error::PermissionDenied { .. } => SyncError::BucketAccess {
+            reason: "the bucket refused access to this machine's AWS credentials",
+        },
+        object_store::Error::Unauthenticated { .. } => SyncError::BucketAccess {
+            reason: "the bucket did not accept this machine's AWS credentials",
+        },
+        // Missing credentials surface as a generic error from the
+        // credential chain; its text is only classified, never shown.
+        _ if {
+            let text = error.to_string().to_ascii_lowercase();
+            text.contains("credential") || text.contains("imds") || text.contains("token")
+        } =>
+        {
+            SyncError::BucketAccess {
+                reason: "no AWS credentials found on this machine",
+            }
         }
-        _ => remote(ErrorCode::Internal, "the bucket request failed"),
+        _ => remote(
+            ErrorCode::Internal,
+            "the bucket request failed; check the network and the bucket name",
+        ),
     }
 }
 
@@ -299,6 +316,23 @@ impl S3Remote {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket.clone())
             .with_conditional_put(S3ConditionalPut::ETagMatch);
+        if let Some(keys) = crate::aws_setup::cli_keys() {
+            builder = builder
+                .with_access_key_id(&keys.access_key_id)
+                .with_secret_access_key(&keys.secret_access_key);
+            if let Some(token) = &keys.session_token {
+                builder = builder.with_token(token);
+            }
+        }
+        match crate::aws_setup::bucket_region(bucket) {
+            crate::aws_setup::Region::Found(region) => builder = builder.with_region(region),
+            crate::aws_setup::Region::NoSuchBucket => {
+                return Err(SyncError::BucketAccess {
+                    reason: "S3 has no bucket with that name",
+                });
+            }
+            crate::aws_setup::Region::Unknown => {}
+        }
         if http_ok {
             builder = builder.with_allow_http(true);
         }
@@ -682,7 +716,7 @@ impl Remote for S3Remote {
         if found.is_some_and(|id| id != repo_id) {
             return Err(remote(
                 ErrorCode::RepoMismatch,
-                "the bucket holds a different repository under this prefix",
+                "this bucket prefix already holds another workspace",
             ));
         }
         let exists = found.is_some();

@@ -5,6 +5,7 @@
 //! work that needs a key (which objects a remote has, which it lacks,
 //! whether a ref it shows is genuine). See `docs/formats/wire-protocol.md`.
 
+mod aws_setup;
 pub mod client;
 pub mod error;
 pub mod frame;

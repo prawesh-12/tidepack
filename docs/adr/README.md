@@ -43,3 +43,5 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0029](0029-a-store-never-lowers-its-own-fence.md) | A store never lowers its own fence | Accepted |
 | [0030](0030-one-command-setup-and-updates.md) | One command sets up a workspace, and updates go through the installer | Accepted |
 | [0031](0031-undo-goes-back-and-restore-saves-after.md) | `undo` goes back one saved state, and `restore` saves the folder after it changes | Accepted |
+| [0032](0032-find-tidepack-on-the-remote.md) | Find `tidepack` on the remote when the ssh `PATH` misses it | Accepted |
+| [0033](0033-aws-credentials-and-region.md) | Take S3 credentials from the AWS CLI and the region from the bucket | Accepted |
