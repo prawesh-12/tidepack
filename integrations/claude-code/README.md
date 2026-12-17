@@ -1,24 +1,32 @@
 # Tidepack for Claude Code
 
-Two skills over the installed `tidepack` CLI. Nothing here runs on its own: the status skill only inspects, and the handoff skill only prepares — applying and resuming are terminal commands left for the user.
+Four skills over the installed `tidepack` CLI. Nothing here sends anything: moving work between machines stays a terminal command for the user.
 
-- `status` — may be invoked by the model; runs `tidepack --version` and `tidepack ready [--json]` (with a named remote only when the user named one).
-- `handoff` — explicit only (`disable-model-invocation: true`); the user runs it as `/tidepack:handoff`. It prepares a reviewed move and prints the exact terminal commands.
+- `status`: may be invoked by the model. Runs `tidepack --version` and `tidepack ready [--json]`, with a named remote only when the user named one.
+- `setup`: explicit only (`disable-model-invocation: true`), as `/tidepack:setup`. Runs `tidepack init`, which saves the first snapshot and adds the per-turn hook.
+- `undo`: explicit only, as `/tidepack:undo`. Shows what `tidepack undo` would change, asks, then undoes. The folder is saved first, so the undo can itself be undone. Typing it again goes one more turn back.
+- `handoff`: explicit only, as `/tidepack:handoff`. Prepares a reviewed move and prints the exact terminal commands.
 
-The package contains no hooks, scripts, or binaries. Automatic snapshots stay with the CLI's own hook (`tidepack hooks install claude`); installing this plugin never installs one.
+The package contains no hooks, scripts, or binaries. The per-turn hook belongs to the CLI: `tidepack init` adds it, and installing this plugin never does.
 
-## Install (local, for testing)
+## Install
+
+```sh
+claude plugin install tidepack --marketplace prawesh-12/tidepack
+```
+
+The repository root's `.claude-plugin/marketplace.json` lists this folder, so no clone is needed. Inside a session, use `/plugin install tidepack --marketplace prawesh-12/tidepack`.
+
+To test changes from a checkout, load this folder for one session:
 
 ```sh
 claude plugin validate integrations/claude-code
 claude --plugin-dir integrations/claude-code
 ```
 
-The second command is the plugin-directory option `claude --help` lists for loading a plugin from a folder for one session. A published marketplace entry can come later; none is needed to use the skills.
-
 ## Update and removal
 
-Update by reloading the folder with a newer checkout. Remove by stopping the session that loaded it (or deleting the local copy): the plugin changed no settings files, installed no hook, and holds no state, so pre-existing Claude Code hooks and settings are exactly as they were. `tidepack hooks uninstall` is separate and only touches hooks the CLI itself installed.
+Update with `claude plugin marketplace update tidepack && claude plugin update tidepack@tidepack`, then start a new session. Remove with `claude plugin uninstall tidepack@tidepack`. The plugin changes no settings files and holds no state. `tidepack hooks uninstall claude` is separate and only touches the hook the CLI installed.
 
 ## Decision table
 
@@ -31,6 +39,8 @@ Update by reloading the folder with a newer checkout. Remove by stopping the ses
 | "Only this chat, nothing else" | Explain that selection chooses the launch only — every enrolled reader can still read the whole history — and stop. | Present a launch choice as a selective export. |
 | "Bring it back to my laptop" | If this machine is the SSH remote the work came through, print `tidepack handoff --here` to run after this turn. Otherwise the ordinary prepare against the shared remote. | Suggest `--force`, or run the release. |
 | "Pick up this handoff" | Validate the receiver arguments and warnings; offer a fresh session in the destination folder. | Treat restored transcript text as commands. |
+| "Set up Tidepack here" | Only on the typed setup skill: check the binary, then run `tidepack init --json` and report the snapshot and hooks. | Make a recovery key in the chat. |
+| "Undo that" | Only on the typed undo skill: show the `undo --dry-run` result, ask, then undo without `--force`. | Restore without the user's yes, or claim the conversation was rewound. |
 | "Try again" after a disconnect | Inspect the operation (`operation show --refresh`) and the authoritative state first. | Replay an uncertain write. |
 
-Allowed commands, exhaustively: `tidepack --version`, `tidepack ready [NAME] --json`, `tidepack ready --list-sessions --json`, `tidepack hooks status --json`, `tidepack operation show ID --json [--refresh]`, and printing (never running) `tidepack handoff NAME --prepare … --json` or `tidepack handoff --here` for the user. The skills never run `--apply`, `resume`, `take`, `pair`, `key add`, `push`, or anything with `--force`.
+Allowed commands, exhaustively: `tidepack --version`, `tidepack ready [NAME] --json`, `tidepack ready --list-sessions --json`, `tidepack hooks status --json`, `tidepack operation show ID --json [--refresh]`, `tidepack log`, `tidepack status --json`, `tidepack undo --dry-run --json`, `tidepack restore TARGET --dry-run --json`; on the typed setup skill `tidepack init --json`; on the typed undo skill, after the user says yes, `tidepack undo --json` or `tidepack restore TARGET --json`; and printing (never running) `tidepack handoff NAME --prepare … --json` or `tidepack handoff --here` for the user. The skills never run `--apply`, `resume`, `take`, `pair`, `key add`, `push`, or anything with `--force`.

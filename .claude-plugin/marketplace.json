@@ -1,0 +1,12 @@
+{
+  "name": "tidepack",
+  "description": "Tidepack skills for Claude Code: set up, check what is saved, undo a turn, and move a task to another machine.",
+  "owner": { "name": "prawesh-12" },
+  "plugins": [
+    {
+      "name": "tidepack",
+      "source": "./integrations/claude-code",
+      "description": "Set up Tidepack, check what is saved, undo a turn, and move this task to another machine."
+    }
+  ]
+}
