@@ -347,7 +347,7 @@ fn init_creates_everything() {
     let env = TestEnv::new();
     let ws = env.workspace("shop-api");
     let stdout = ok(&env, &ws, &["init", "--name", "shop \"api\""]);
-    assert!(stdout.contains("next: tidepack snap"), "{stdout}");
+    assert!(stdout.contains("`tidepack snap`"), "{stdout}");
     assert!(stdout.contains("tidepack key add --recovery"), "{stdout}");
 
     let config: toml::Table =
@@ -362,22 +362,92 @@ fn init_creates_everything() {
         keys["keys"][0]["types"],
         serde_json::json!(["post_quantum"])
     );
-    // The checkout follows `main` from the start.
-    let snap = json(&env, &ws, &["snap"]);
+    // The first snapshot exists at once, on `main`, and holds the hook
+    // file init wrote, so the folder reads as unchanged.
     let log = json(&env, &ws, &["log"]);
-    assert_eq!(log["snapshots"][0]["id"], snap["snapshot"]);
+    assert_eq!(log["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(log["snapshots"][0]["message"], "initial snapshot");
+    assert_eq!(
+        json(&env, &ws, &["status"])["changes"],
+        serde_json::json!([])
+    );
+
+    // Hooks go only to agents that have run here (their home exists),
+    // and never with --no-hooks.
+    fs::create_dir_all(env.paths().claude_config_dir()).unwrap();
+    let hooked = env.workspace("hooked");
+    let report = json(&env, &hooked, &["init"]);
+    assert_eq!(
+        json(&env, &hooked, &["log"])["snapshots"][0]["id"],
+        report["snapshot"]
+    );
+    let hooks = report["hooks"].as_array().unwrap();
+    assert_eq!(hooks.len(), 1, "{report}");
+    assert_eq!(hooks[0]["agent"], "claude");
+    assert_eq!(hooks[0]["installed"], true);
+    let settings = fs::read_to_string(hooked.join(".claude/settings.local.json")).unwrap();
+    assert!(
+        settings.contains("snap --hook claude --quiet"),
+        "{settings}"
+    );
+    assert!(!hooked.join(".codex/hooks.json").exists());
+    assert_eq!(
+        json(&env, &hooked, &["status"])["changes"],
+        serde_json::json!([])
+    );
+
+    let plain = env.workspace("plain");
+    let report = json(&env, &plain, &["init", "--no-hooks"]);
+    assert_eq!(report["hooks"], serde_json::json!([]));
+    assert!(!plain.join(".claude").exists());
 }
 
+/// Running `init` again is safe: it never makes a second store or
+/// rewrites `.tidepack.toml`, only adds a hook that is missing, and it
+/// refuses the options that only apply to a new workspace.
 #[test]
-fn init_twice_refuses() {
+fn init_twice_is_safe() {
     let env = TestEnv::new();
     let ws = workspace(&env);
-    let before = fs::read(ws.join(".tidepack.toml")).unwrap();
-    let again = run(&env, &ws, &["init"]);
-    assert_eq!(again.status.code(), Some(1));
-    assert!(text(&again.stderr).contains("already a Tidepack workspace"));
-    assert_eq!(fs::read(ws.join(".tidepack.toml")).unwrap(), before);
+    let config = fs::read(ws.join(".tidepack.toml")).unwrap();
+    let first = json(&env, &ws, &["log"])["snapshots"][0]["id"].clone();
+
+    // Claude Code has run since: the second init adds its hook.
+    fs::create_dir_all(env.paths().claude_config_dir()).unwrap();
+    let again = json(&env, &ws, &["init"]);
+    assert_eq!(again["created"], false);
+    assert_eq!(again["first_snapshot_taken"], false);
+    assert_eq!(again["snapshot"], first);
+    assert_eq!(again["hooks"][0]["agent"], "claude");
+    assert_eq!(again["hooks"][0]["changed"], true);
+    let third = json(&env, &ws, &["init"]);
+    assert_eq!(third["hooks"][0]["changed"], false);
+
+    let refused = run(&env, &ws, &["init", "--name", "other"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("already a Tidepack workspace"));
+    assert_eq!(fs::read(ws.join(".tidepack.toml")).unwrap(), config);
     assert_eq!(fs::read_dir(env.paths().home()).unwrap().count(), 1);
+    assert_eq!(
+        json(&env, &ws, &["log"])["snapshots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A `.tidepack.toml` that came with a clone names a store this machine
+    // doesn't have: init says so instead of making a second store.
+    let elsewhere = env
+        .cmd()
+        .current_dir(&ws)
+        .env("TIDEPACK_HOME", env.root().join("other-machine"))
+        .args(["init", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(elsewhere.status.code(), Some(1));
+    assert!(text(&elsewhere.stdout).contains("\"reason\":\"no_store\""));
+    assert_eq!(fs::read(ws.join(".tidepack.toml")).unwrap(), config);
 }
 
 #[test]
@@ -393,17 +463,19 @@ fn init_no_encryption() {
 fn snap_then_log_json() {
     let env = TestEnv::new();
     let ws = workspace(&env);
+    fs::write(ws.join("src/lib.rs"), b"pub fn f() {}\n").unwrap();
     let snap = json(&env, &ws, &["snap", "-m", "first"]);
     assert_eq!(snap["created"], true);
     assert_eq!(snap["method"], "double_scan");
-    assert_eq!(snap["files"], 2);
+    assert_eq!(snap["files"], 3);
     assert_eq!(snap["snapshot"].as_str().unwrap().len(), 64);
     let log = json(&env, &ws, &["log"]);
     let rows = log["snapshots"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], snap["snapshot"]);
-    assert_eq!(rows[0]["parent"], Value::Null);
+    assert_eq!(rows[0]["parent"], rows[1]["id"]);
     assert_eq!(rows[0]["message"], "first");
+    assert_eq!(rows[1]["parent"], Value::Null);
     for command in [
         &["status"][..],
         &["show", "@"],
@@ -426,7 +498,8 @@ fn log_follows_first_parent() {
     let log = json(&env, &ws, &["log"]);
     let rows = log["snapshots"].as_array().unwrap();
     let listed: Vec<&Value> = rows.iter().map(|row| &row["id"]).collect();
-    assert_eq!(listed, [&ids[2], &ids[1], &ids[0]]);
+    assert_eq!(listed[..3], [&ids[2], &ids[1], &ids[0]]);
+    assert_eq!(listed.len(), 4, "the initial snapshot is the oldest");
     assert_eq!(rows[0]["parent"], ids[1]);
     assert_eq!(rows[1]["parent"], ids[0]);
     assert_eq!(
@@ -466,6 +539,54 @@ fn restore_is_undoable() {
 
     json(&env, &ws, &["restore", &saved[..12]]);
     assert_eq!(read_tree(&ws).unwrap(), before);
+}
+
+/// Each `undo` goes back to the nearest saved state with different files,
+/// and the newest snapshot matches the folder afterwards, so the next
+/// turn builds on the restored state.
+#[test]
+fn undo_goes_back_through_saved_states() {
+    let env = TestEnv::new();
+    let ws = workspace(&env);
+    let main = ws.join("src/main.rs");
+    let at = |want: &str| {
+        assert_eq!(text(&fs::read(&main).unwrap()), want);
+        let status = json(&env, &ws, &["status"]);
+        assert_eq!(status["changes"], serde_json::json!([]), "{status}");
+    };
+    // What a hook saves after a turn that changed no files, such as the
+    // turn in which an agent ran `undo`.
+    let talk_only = || json(&env, &ws, &["snap", "--allow-empty"]);
+    let refuses = || {
+        let output = run(&env, &ws, &["undo"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(text(&output.stderr).contains("nothing to undo"));
+    };
+    for turn in ["turn 1", "turn 2"] {
+        fs::write(&main, turn).unwrap();
+        json(&env, &ws, &["snap"]);
+        talk_only();
+    }
+
+    json(&env, &ws, &["undo"]);
+    at("turn 1");
+    talk_only();
+    json(&env, &ws, &["undo"]);
+    at("fn main() {}\n");
+    talk_only();
+    refuses();
+
+    // Unsaved edits go back to where the last undo left the folder.
+    fs::write(&main, "unsaved").unwrap();
+    json(&env, &ws, &["undo"]);
+    at("fn main() {}\n");
+    refuses();
+
+    // A new turn after an undo is undone back to the restored state.
+    fs::write(&main, "turn 3").unwrap();
+    json(&env, &ws, &["snap"]);
+    json(&env, &ws, &["undo"]);
+    at("fn main() {}\n");
 }
 
 #[test]
@@ -945,20 +1066,18 @@ fn ready_local_table() {
     );
     fs::remove_file(&session_file).unwrap();
 
-    // No baseline snapshot yet.
+    // Just after init: the first snapshot is saved and nothing changed,
+    // so the only thing left is choosing where to send it.
     let fresh = env.workspace("fresh");
     fs::write(fresh.join("a.txt"), b"a\n").unwrap();
-    ok(&env, &fresh, &["init"]);
-    let no_baseline = ready(&fresh);
-    assert_eq!(no_baseline["local"]["snapshot"], Value::Null);
-    assert_eq!(no_baseline["workspace"]["changed_files"], Value::Null);
-    assert_eq!(
-        no_baseline["session"]["files_newer_than_snapshot"],
-        Value::Null
-    );
-    assert_eq!(no_baseline["state"], "local_only");
-    assert_eq!(reasons(&no_baseline), vec!["no_snapshot".to_string()]);
-    assert_eq!(no_baseline["next_action"], "snapshot");
+    let initialized = json(&env, &fresh, &["init"]);
+    let after_init = ready(&fresh);
+    assert_eq!(after_init["local"]["snapshot"], initialized["snapshot"]);
+    assert_eq!(after_init["workspace"]["changed_files"], 0);
+    assert_eq!(after_init["session"]["files_newer_than_snapshot"], 0);
+    assert_eq!(after_init["state"], "local_only");
+    assert!(!reasons(&after_init).contains(&"no_snapshot".to_string()));
+    assert_eq!(after_init["next_action"], "name_a_remote");
 
     // Linked checkout layout.
     let linked = env.workspace("linked");
@@ -1093,7 +1212,6 @@ fn doctor_json_has_every_check() {
     // A fresh store has only this machine's key: no recovery key yet.
     assert_eq!(status("key_wrapping"), "warn");
     assert_eq!(status("ssh"), "warn");
-
     fs::set_permissions(
         env.paths().config_dir().join("identity.txt"),
         fs::Permissions::from_mode(0o644),
@@ -1765,7 +1883,7 @@ fn rekey_keeps_every_kept_snapshot() {
     let old_id = repo_id_of(&ws);
 
     let report = json(&env, &ws, &["rekey"]);
-    assert_eq!(report["snapshots_copied"], 2);
+    assert_eq!(report["snapshots_copied"], 3, "initial, first and second");
     assert_eq!(report["old_repository"], old_id.to_string());
     assert_ne!(report["new_repository"], old_id.to_string());
     assert_eq!(report["remotes_pushed"], serde_json::json!(["store"]));
@@ -1821,4 +1939,91 @@ fn rekey_old_key_cannot_open_new() {
         unlocked.is_err(),
         "the dropped recipient still opens the new store"
     );
+}
+
+/// `tidepack update` upgrades through the tool that installed this copy,
+/// found from where the binary sits, and never replaces a copy it can't
+/// trace to Homebrew or Cargo.
+#[test]
+fn update_uses_the_installer_that_installed_it() {
+    let env = TestEnv::new();
+    // The install folders sit beside the built binary, so each install is
+    // a hard link rather than a 300 MB copy into a RAM-backed /tmp.
+    let installs = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = installs.path().to_path_buf();
+    let fake_bin = root.join("fake-bin");
+    let calls = root.join("calls");
+    fs::create_dir_all(&fake_bin).unwrap();
+    for tool in ["brew", "cargo"] {
+        let script = fake_bin.join(tool);
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho \"{tool} $*\" >> '{}'\n", calls.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir_all(cargo_home.join("bin")).unwrap();
+    fs::write(
+        cargo_home.join(".crates2.json"),
+        br#"{"installs":{"tidepack-cli 0.3.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["tidepack"]}}}"#,
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // (row, where the binary is installed, the command update must run)
+    let rows = [
+        (
+            "homebrew",
+            root.join("brew/Cellar/tidepack-cli/0.3.0/bin"),
+            Some("brew upgrade prawesh-12/tap/tidepack-cli"),
+        ),
+        (
+            "cargo",
+            cargo_home.join("bin"),
+            Some("cargo install tidepack-cli --locked"),
+        ),
+        ("manual", root.join("opt/bin"), None),
+    ];
+    for (row, folder, expected) in rows {
+        fs::create_dir_all(&folder).unwrap();
+        let binary = folder.join("tidepack");
+        let built = tidepack_testkit::tidepack_binary();
+        if fs::hard_link(&built, &binary).is_err() {
+            fs::copy(&built, &binary).unwrap();
+        }
+        let _ = fs::remove_file(&calls);
+        let output = env
+            .command(&binary)
+            .current_dir(&root)
+            .env("PATH", &path)
+            .env("CARGO_HOME", &cargo_home)
+            .args(["update", "--json"])
+            .output()
+            .unwrap();
+        let stdout: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{row}: stdout {}", text(&output.stdout)));
+        let ran = fs::read_to_string(&calls).ok();
+        match expected {
+            Some(command) => {
+                assert!(output.status.success(), "{row}: {}", text(&output.stderr));
+                assert_eq!(stdout["method"], row);
+                assert_eq!(
+                    ran.as_deref(),
+                    Some(format!("{command}\n").as_str()),
+                    "{row}"
+                );
+            }
+            None => {
+                assert_eq!(output.status.code(), Some(1), "{row}");
+                assert_eq!(stdout["error"]["reason"], "not_updatable", "{row}");
+                assert_eq!(ran, None, "{row}: nothing may run");
+            }
+        }
+    }
 }

@@ -222,7 +222,10 @@ impl Opened {
             // forgotten snapshots, so `@-1` jumps over them.
             id = row.and_then(|row| row.log_parent).ok_or_else(|| {
                 Hinted::error(
-                    format!("'{text}' goes back {back} snapshots, but history ends after {walked}"),
+                    format!(
+                        "'{text}' goes back {back} {}, but history ends after {walked}",
+                        if back == 1 { "snapshot" } else { "snapshots" }
+                    ),
                     "see how far it goes with `tidepack log`",
                 )
             })?;

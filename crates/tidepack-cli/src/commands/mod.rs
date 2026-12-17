@@ -14,6 +14,7 @@ mod ready;
 mod shell_init;
 mod snapshots;
 mod sync;
+mod update;
 mod verify;
 
 use std::collections::BTreeMap;
@@ -42,6 +43,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Status => snapshots::status(&context),
         Command::Diff(args) => changes::diff(&context, args),
         Command::Restore(args) => changes::restore(&context, args),
+        Command::Undo(args) => changes::undo(&context, args),
         Command::Key(command) => key::run(&context, command),
         Command::Verify(args) => verify::run(&context, args),
         Command::Fork(args) => fork::run(&context, args),
@@ -61,6 +63,7 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Ready(args) => ready::run(&context, args),
         Command::Pair(args) => pair::run(&context, args),
         Command::Operation(args) => operation::run(&context, args),
+        Command::Update(args) => update::run(&context, args),
     }
 }
 

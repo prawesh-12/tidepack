@@ -73,6 +73,8 @@ Branch on the exit code or `kind` first, then on `reason`. A command that printe
 | `remote_untrusted` | The remote rolled back, was tampered with, or sent bad data | Stop and keep the evidence |
 | `store_corrupt` | The local store failed a check | `tidepack verify` |
 | `store_busy` | Another process holds the lock | Wait and retry |
+| `not_updatable` | `tidepack update` found no Homebrew or Cargo install for this binary | Update it the way it was installed |
+| `update_failed` | The installer that `tidepack update` ran failed or could not start | Read the installer's output on stderr |
 
 ## Command results
 
@@ -83,11 +85,13 @@ Examples:
 {"snapshot":"3fa9…","created":false}
 {"snapshots":[{"id":"…","parent":"…","created_at_ms":1764500000000,"machine":"laptop","method":"hook","message":"…"}]}
 {"a":"…","b":null,"changes":[{"path":"src/main.rs","path_b64":"c3JjL21haW4ucnM=","change":"modified"}]}
-{"restored":"…","saved":"…","files_written":3,"bytes_written":5120,"files_fixed":0,"symlinks_written":0,"folders_created":0,"paths_deleted":2}
+{"restored":"…","saved":"…","head":"…","files_written":3,"bytes_written":5120,"files_fixed":0,"symlinks_written":0,"folders_created":0,"paths_deleted":2}
 {"packs":3,"objects":120,"snapshots":5,"trees":40,"refs":2,"problems":[],"ok":true}
 ```
 
 `snap`'s `side_ref` names the side ref the snapshot went to because another machine owns the workspace's ref ([ownership](wire-protocol.md#ownership)), else `null`.
+
+`restore`'s `saved` is the snapshot taken before the folder changed. `head` is the snapshot taken after, which now matches the folder (see [restore](restore.md#after-a-restore)). `undo --json` prints the same object, and `undo --dry-run --json` prints restore's dry-run object.
 
 `verify`'s problem types are listed in [verify](verify.md).
 
@@ -153,6 +157,10 @@ No file names, URLs, owner machine names or session ids appear in this object. `
 `rekey --json` prints `{"old_repository", "new_repository", "snapshots_copied", "recipients_kept", "remotes_pushed", "failures"}`, and exits 1 when some remotes could not be updated (the checkout has still switched to the new repository; the warnings name the remotes to push by hand).
 
 `shell-init --json` prints `{"shell", "script"}`; without `--json` it prints just the script (shell code defining `tp` only when `tp` is still free), meant for `eval "$(tidepack shell-init)"`.
+
+`init [--name NAME] [--recipient RECIPIENT]… [--no-hooks] --json` prints `{"repository","name","path","created","snapshot","first_snapshot_taken","hooks"}`. In a new workspace `created` is `true` and `snapshot` is the full id of the first snapshot, `initial snapshot`, which init always takes. In a folder that is already a workspace, init creates no store and leaves `.tidepack.toml` alone: `created` is `false`, `snapshot` is the newest snapshot, and `first_snapshot_taken` says whether this run took the first one because there was none. `--name` or `--recipient` on an existing workspace exits 1, and so does a `.tidepack.toml` that names a store this machine doesn't have (reason `no_store`). `hooks` has one entry per agent whose home folder exists (none with `--no-hooks`): `{"agent":"claude"|"codex","file","installed","changed","error"}`. A hook that could not be written has `installed: false` and its cause in `error`; init still exits 0 ([ADR 0030](../adr/0030-one-command-setup-and-updates.md)).
+
+`update [--check] --json` prints `{"method":"homebrew"|"cargo"|"manual","binary","command","updated","version_before","version_after"}`. `command` is the installer command as a list, `null` for `manual`. With `--check` nothing runs, `updated` is `false` and `version_after` is `null`. Without `--check`, `manual` fails with reason `not_updatable`, and a failing or missing installer fails with `update_failed`. The installer's own output goes to stderr.
 
 A push that is fenced off (the ref was handed off since this machine last held it) exits 3; its error names the side ref the snapshot was kept under, if one was needed.
 

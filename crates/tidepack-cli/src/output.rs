@@ -145,6 +145,11 @@ pub fn path_json(bytes: &[u8]) -> Value {
     json!({ "path": path(bytes), "path_b64": BASE64.encode(bytes) })
 }
 
+/// `1 file`, `2 files`: a count with its noun in the right number.
+pub fn counted(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
 pub fn bytes(count: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = count as f64;

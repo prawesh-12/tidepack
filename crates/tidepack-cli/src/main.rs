@@ -13,7 +13,6 @@ mod state;
 
 use std::process::ExitCode;
 
-use clap::Parser;
 use tracing::Level;
 
 /// Whether a command line clap refused asked for JSON. The hook never
@@ -27,7 +26,10 @@ fn refused_wants_json() -> bool {
 }
 
 fn main() -> ExitCode {
-    let cli = match cli::Cli::try_parse() {
+    let parsed = cli::Cli::grouped()
+        .try_get_matches()
+        .and_then(|matches| <cli::Cli as clap::FromArgMatches>::from_arg_matches(&matches));
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(error) => {
             if error.use_stderr() && refused_wants_json() {

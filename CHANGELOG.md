@@ -11,6 +11,45 @@ version interoperate.
 
 ## [Unreleased]
 
+### Added
+
+- `tidepack update`: upgrade through the tool that installed Tidepack
+  (`brew upgrade` or `cargo install`). It never downloads a binary
+  itself, and a copy installed another way exits 1 with reason
+  `not_updatable` (ADR 0030).
+- Install the Claude Code and Codex plugins without cloning this
+  repository: `claude plugin install tidepack --marketplace prawesh-12/tidepack`,
+  or `codex plugin marketplace add prawesh-12/tidepack` then
+  `codex plugin add tidepack@tidepack`.
+- Plugin skills `setup` (`/tidepack:setup`, `$tidepack-setup`) and `undo`
+  (`/tidepack:undo`, `$tidepack-undo`). Both run only when typed.
+- `tidepack undo [--dry-run]`: go back one saved state, the last agent
+  turn or unsaved changes. Running it again goes further back (ADR 0031).
+- `tidepack` and `tidepack --help` group commands by task and show
+  examples and a link to the user guide.
+- `docs/user-guide.md`: every command on one page, starting with agents.
+  `docs/agent-setup.md`: setup instructions for agents without a plugin.
+
+### Changed
+
+- `tidepack init` adds the snapshot hook for Claude Code and Codex when
+  they have run on this machine, then takes the first snapshot, so the
+  agent's first turn can be undone. `--no-hooks` skips the hook. `--json`
+  gains `snapshot` and `hooks` (ADR 0030).
+- Running `tidepack init` again in a workspace adds missing hooks and the
+  first snapshot if there is none, instead of failing. `--name` and
+  `--recipient` still need a new workspace. `--json` gains `created` and
+  `first_snapshot_taken`.
+  When `.tidepack.toml` names a store that isn't on this machine, as
+  after a clone, `init` says how to fetch it or start fresh (reason
+  `no_store`).
+- `tidepack restore` also saves the folder after it changes it, as
+  `restored <id>`, so the newest snapshot matches the folder and the next
+  turn builds on it. `--json` gains `head` (ADR 0031).
+- `tidepack diff` with no snapshot compares the newest one with the folder.
+- `remote list` with no remotes, and `push` or `handoff` without one, say
+  how to add one with `tidepack pair`.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

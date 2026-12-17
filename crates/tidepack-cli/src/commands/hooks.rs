@@ -181,7 +181,7 @@ pub fn run(context: &Context, command: HooksCommand) -> Result<()> {
     }
 }
 
-fn find_on_path(program: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|folder| folder.join(program))
         .find(|path| {
@@ -249,6 +249,39 @@ fn install(context: &Context, args: &HookAgentArgs) -> Result<()> {
         "changed": changed,
     }));
     Ok(())
+}
+
+/// What `init` did about one agent's hook.
+pub(crate) struct InitHook {
+    pub agent: &'static str,
+    pub file: PathBuf,
+    /// `Err` holds why the hook could not be added; init still succeeds.
+    pub result: Result<bool, String>,
+}
+
+/// Add the workspace hook for every agent that has been used on this
+/// machine, judged by its home folder (`$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`)
+/// existing. An agent that never ran has nothing to hook into yet.
+pub(crate) fn install_for_used_agents(context: &Context) -> Vec<InitHook> {
+    let homes = [
+        (HookAgent::Claude, context.paths.claude_config_dir()),
+        (HookAgent::Codex, context.paths.codex_home()),
+    ];
+    homes
+        .into_iter()
+        .filter(|(_, home)| home.is_dir())
+        .filter_map(|(agent, _)| {
+            let target = target(context, agent, false, false).ok()?;
+            let result = hook_command(agent)
+                .and_then(|command| merge_install(&target.file, &command))
+                .map_err(|error| format!("{error:#}"));
+            Some(InitHook {
+                agent: agent.name(),
+                file: target.file,
+                result,
+            })
+        })
+        .collect()
 }
 
 fn uninstall(context: &Context, args: &HookAgentArgs) -> Result<()> {

@@ -65,6 +65,11 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
                     "remote_bin": section.remote_bin,
                 }));
             }
+            if list.is_empty() {
+                out.line(
+                    "no remotes yet. Add a machine with `tidepack pair <name> --ssh <host>`, or a bucket or folder with `tidepack remote add <name> <url>`",
+                );
+            }
             out.json(&json!({ "remotes": list }));
         }
         RemoteCommand::Remove { name } => {
@@ -122,7 +127,7 @@ pub(crate) fn pick_remote(
         (Some((name, section)), None) => Ok((name.clone(), section.clone())),
         (None, _) => Err(Hinted::error(
             "this workspace has no remotes",
-            "add one with `tidepack remote add <name> ssh://host`",
+            "add a machine with `tidepack pair <name> --ssh <host>`, or a bucket or folder with `tidepack remote add <name> <url>`",
         )
         .because("no_remote")),
         (Some(_), Some(_)) => Err(Hinted::error(

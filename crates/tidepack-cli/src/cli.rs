@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use tidepack_agents::{AgentKind, SessionChoice};
 
 #[derive(Debug, Parser)]
@@ -11,14 +11,112 @@ use tidepack_agents::{AgentKind, SessionChoice};
     version,
     about = "Snapshot, restore and hand off a coding agent's whole workspace",
     long_about = None,
-    after_help = "A <SNAP> is `@` (the newest snapshot), `@-N` (N snapshots before it), \
-                  a ref name such as `main`, or the first 6+ hex digits of a snapshot id."
+    arg_required_else_help = true,
+    after_help = "Examples:
+  tidepack init               set up this folder and save the first snapshot
+  tidepack undo               go back one turn; run it again to go further
+  tidepack fork try-b         make a second copy of the folder for a parallel agent
+  tidepack handoff laptop     move this workspace to a machine set up with `tidepack pair`
+
+A <SNAP> is `@` (the newest snapshot), `@-N` (N snapshots before it), \
+a ref name such as `main`, or the first 6+ hex digits of a snapshot id.
+
+`tidepack help <command>` shows a command's options.
+User guide: https://github.com/prawesh-12/tidepack/blob/main/docs/user-guide.md"
 )]
 pub struct Cli {
     #[command(flatten)]
     pub global: Global,
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// The top-level commands, grouped by what people come to do. A command
+/// not named here is listed under "More", so none can go missing.
+const GROUPS: &[(&str, &[&str])] = &[
+    ("Start", &["init", "status", "ready", "update"]),
+    (
+        "Undo a bad turn",
+        &["undo", "restore", "diff", "log", "show", "snap"],
+    ),
+    (
+        "Parallel agents and other machines",
+        &["fork", "pair", "handoff", "resume"],
+    ),
+    (
+        "Remotes",
+        &[
+            "remote",
+            "push",
+            "pull",
+            "take",
+            "refs",
+            "operation",
+            "serve",
+        ],
+    ),
+    (
+        "Keys and upkeep",
+        &[
+            "key",
+            "hooks",
+            "verify",
+            "doctor",
+            "gc",
+            "rekey",
+            "shell-init",
+        ],
+    ),
+];
+
+impl Cli {
+    /// The command line with its help page grouped by task. Parse with
+    /// this rather than `Cli::parse`, or `--help` shows one flat list.
+    pub fn grouped() -> clap::Command {
+        let command = Self::command();
+        let row = |sub: &clap::Command| {
+            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            (sub.get_name().to_owned(), about)
+        };
+        let mut sections: Vec<(&str, Vec<(String, String)>)> = GROUPS
+            .iter()
+            .map(|(title, names)| {
+                let rows = names
+                    .iter()
+                    .filter_map(|name| command.find_subcommand(name))
+                    .map(row)
+                    .collect();
+                (*title, rows)
+            })
+            .collect();
+        let more = command
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set())
+            .filter(|sub| {
+                !GROUPS
+                    .iter()
+                    .any(|(_, names)| names.contains(&sub.get_name()))
+            })
+            .map(row)
+            .collect();
+        sections.push(("More", more));
+        let width = sections
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().map(|(name, _)| name.len()))
+            .max()
+            .unwrap_or(0);
+        let mut groups = String::new();
+        for (title, rows) in sections.iter().filter(|(_, rows)| !rows.is_empty()) {
+            groups.push_str(&format!("{title}:\n"));
+            for (name, about) in rows {
+                groups.push_str(&format!("  {name:<width$}  {about}\n"));
+            }
+            groups.push('\n');
+        }
+        command.help_template(format!(
+            "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{groups}Options:\n{{options}}{{after-help}}"
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Args)]
@@ -45,7 +143,10 @@ pub struct Global {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Make this folder a Tidepack workspace, with a new encrypted store
+    /// Set up this folder: an encrypted store, agent hooks and the first snapshot
+    #[command(
+        after_help = "Run it at the project root. Running it again only adds what is missing.\n\nExamples:\n  tidepack init               set up and save the first snapshot\n  tidepack init --no-hooks    set up without touching agent settings"
+    )]
     Init(InitArgs),
     /// Snapshot the workspace now
     Snap(SnapArgs),
@@ -62,6 +163,11 @@ pub enum Command {
         after_help = "Preview a restore to the snapshot before the latest one:\n  tidepack restore --dry-run @-1"
     )]
     Restore(RestoreArgs),
+    /// Go back one saved state: the agent's last turn, or unsaved changes
+    #[command(
+        after_help = "Examples:\n  tidepack undo --dry-run   show what would change\n  tidepack undo             go back one saved state; run it again to go further\n\nThe folder is saved first, so `tidepack restore <id>` with the printed id undoes the undo."
+    )]
+    Undo(UndoArgs),
     /// Manage who can open this workspace's store
     #[command(subcommand)]
     Key(KeyCommand),
@@ -86,8 +192,7 @@ pub enum Command {
     Refs(RefsArgs),
     /// Snapshot, push, and give up ownership of the workspace
     Handoff(HandoffArgs),
-    /// Pull a handed-off workspace, claim it, restore it, and place its
-    /// agent sessions so the conversation can continue
+    /// Pull a handed-off workspace, claim it, restore it, and continue its agent session
     Resume(ResumeArgs),
     /// Install, remove, or inspect the automatic snapshot hooks
     #[command(subcommand)]
@@ -104,6 +209,15 @@ pub enum Command {
     Pair(PairArgs),
     /// Inspect one local handoff or resume operation record
     Operation(OperationArgs),
+    /// Update Tidepack to the newest release, through Homebrew or Cargo
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Say how this copy would be updated, and change nothing
+    #[arg(long)]
+    pub check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -449,6 +563,9 @@ pub struct InitArgs {
     /// Also grant access to a post-quantum age recipient (age1pq1…). Repeat for each recipient
     #[arg(long, value_name = "RECIPIENT")]
     pub recipient: Vec<String>,
+    /// Don't add the snapshot hook to Claude Code or Codex settings
+    #[arg(long)]
+    pub no_hooks: bool,
 }
 
 #[derive(Debug, Args)]
@@ -486,8 +603,8 @@ pub struct ShowArgs {
 
 #[derive(Debug, Args)]
 pub struct DiffArgs {
-    /// Starting snapshot (use @ for the latest)
-    pub a: String,
+    /// Starting snapshot (default: @, the newest)
+    pub a: Option<String>,
     /// Snapshot to compare against. Omit to compare with the current folder
     pub b: Option<String>,
     /// Only count changes of each kind
@@ -496,6 +613,13 @@ pub struct DiffArgs {
     /// Also report files whose only change is their mtime
     #[arg(long)]
     pub mtime: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UndoArgs {
+    /// Show what would change, and change nothing
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
