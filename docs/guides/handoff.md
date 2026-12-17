@@ -30,7 +30,7 @@ Check these first:
 
 - `ssh devbox` works from the laptop without a password prompt. Tidepack runs `ssh` in batch mode, so it never stops to ask.
 - You have connected once by hand and accepted the devbox's host key.
-- `tidepack` is on the devbox's `PATH` for non-interactive logins. If it isn't, add `--remote-bin /path/to/tidepack` to `pair`.
+- Tidepack is installed on the devbox. Tidepack finds it on the `PATH` or in the usual install folders (`~/.cargo/bin`, `~/.local/bin`, Homebrew, `/usr/local/bin`). If it is somewhere else, add `--remote-bin /path/to/tidepack` to `pair`.
 - The devbox's shell startup files print nothing for non-interactive shells. Extra text breaks the connection.
 
 **1. Pair the devbox, once per project.** On the laptop, in the project folder:
@@ -67,7 +67,7 @@ Sending and giving up ownership happen in one atomic update on the remote. There
 
 Give both machines access to the storage first:
 
-- **S3:** create the bucket, then set AWS credentials on both machines, such as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. See [remote credentials](remotes.md#credentials).
+- **S3:** create the bucket, then give both machines AWS access: `aws configure` or `aws login`, an EC2 instance role, or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. See [remote credentials](remotes.md#credentials).
 - **Shared drive:** mount it on both machines. If the paths differ, change the `--from` URL in the command that `handoff` prints.
 
 **1. Add the devbox's key by hand,** as in [before the first handoff](#before-the-first-handoff).
@@ -75,7 +75,7 @@ Give both machines access to the storage first:
 **2. Add the storage as a remote.** On the laptop:
 
 ```sh
-tidepack remote add bucket s3://my-bucket/workspaces    # or file:///mnt/shared
+tidepack remote add bucket s3://my-bucket/shop-api    # one folder per project; or file:///mnt/shared
 ```
 
 **3. Hand off, then resume.** On the laptop, run `tidepack handoff bucket`. On the devbox, run the command it printed. That command includes `--from` with the storage's URL.
@@ -115,7 +115,7 @@ A `resume` with only a workspace name works only where this machine already has 
 
 ```sh
 tidepack resume shop-api                  # find the store on this machine by name
-tidepack resume shop-api --from s3://my-bucket/workspaces
+tidepack resume shop-api --from s3://my-bucket/shop-api
 tidepack resume shop-api --to ~/code/shop-api-copy
 tidepack resume shop-api --launch         # resume, then start the agent
 ```
@@ -137,6 +137,7 @@ The folder is the first of these that applies:
 1. `--to`, if you gave it.
 2. This repository's existing checkout on this machine.
 3. The folder recorded in the snapshot, if it doesn't exist or is empty.
+4. A folder of the same name in the current folder, when the recorded one can't be created on this machine (for example, it is under another user's home). This is what `git clone` does.
 
 Anything else is an error that asks for `--to`. If the folder is an existing checkout, `resume` saves its current state first, as `restore` does.
 

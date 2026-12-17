@@ -135,8 +135,8 @@ tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main --launch
 Use this when the machines can't reach each other, but both can reach an S3-compatible bucket, such as AWS S3 or a MinIO server. No Tidepack server runs anywhere. The bucket only ever holds encrypted data.
 
 ```sh
-# on both machines: bucket credentials from the usual AWS settings
-export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_DEFAULT_REGION=…
+# on both machines: AWS access, the way you already set it up
+aws configure          # or `aws login`, `aws sso login`, an EC2 instance role, or AWS_ACCESS_KEY_ID…
 export AWS_ENDPOINT=https://minio.example.com      # MinIO or another S3-compatible server only
 
 # on the devbox, once: print its public key
@@ -144,7 +144,7 @@ tidepack key show
 
 # on the laptop, once per project: let the devbox open it, and add the bucket
 tidepack key add age1pq1…                                  # the key the devbox printed
-tidepack remote add bucket s3://my-bucket/workspaces
+tidepack remote add bucket s3://my-bucket/shop-api      # one folder per project
 
 # on the laptop, whenever you want to move
 tidepack handoff bucket
