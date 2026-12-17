@@ -173,6 +173,22 @@ fn all_targets(context: &Context) -> Vec<HookTarget> {
     out
 }
 
+/// The agents whose Tidepack hook is installed for the workspace here,
+/// at project or user scope, by name and in order. Unreadable settings
+/// count as not installed.
+pub fn installed_agents(context: &Context) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for target in all_targets(context) {
+        let name = target.agent.name();
+        if !names.contains(&name)
+            && matches!(read_settings(&target.file), Ok(Some(value)) if contains_ours(&value))
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 pub fn run(context: &Context, command: HooksCommand) -> Result<()> {
     match command {
         HooksCommand::Install(args) => install(context, &args),

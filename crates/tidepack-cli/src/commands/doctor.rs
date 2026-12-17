@@ -44,6 +44,26 @@ struct Check {
     hint: Option<String>,
 }
 
+/// Whether an agent hook saves snapshots in the workspace here.
+fn hooks_check(context: &Context, in_workspace: bool) -> Check {
+    if !in_workspace {
+        return check("hooks", Status::Ok, "no workspace here");
+    }
+    let agents = crate::commands::hooks::installed_agents(context);
+    if agents.is_empty() {
+        let mut item = check("hooks", Status::Warn, "not installed for this workspace");
+        item.hint = Some(
+            "run `tidepack init` again, or `tidepack hooks install claude` (or `codex`)".to_owned(),
+        );
+        return item;
+    }
+    check(
+        "hooks",
+        Status::Ok,
+        format!("installed for {}", agents.join(", ")),
+    )
+}
+
 fn check(name: &'static str, status: Status, detail: impl Into<String>) -> Check {
     Check {
         name,
@@ -102,7 +122,7 @@ pub fn run(context: &Context, args: DoctorArgs) -> Result<()> {
             context.paths.claude_config_dir(),
         ),
         agent("codex", "codex", "Codex", context.paths.codex_home()),
-        check("hooks", Status::Ok, "not installed for this workspace"),
+        hooks_check(context, workspace.is_some()),
         inotify(),
     ];
     if let Some(name) = &args.remote {
