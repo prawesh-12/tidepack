@@ -488,7 +488,11 @@ fn key_wrapping(context: &Context, workspace: Option<&Workspace>) -> Check {
     let backup = types
         .iter()
         .any(|kinds| kinds.iter().any(|kind| kind == "passphrase"));
-    let detail = format!("{} key file(s), {} classic X25519", files.len(), classic);
+    let detail = format!(
+        "{}, {} classic X25519",
+        crate::output::counted(files.len() as u64, "key file", "key files"),
+        classic
+    );
     if classic > 0 {
         check("key_wrapping", Status::Warn, detail)
             .hint("X25519 isn't post-quantum; add a post-quantum key and remove the classic one")

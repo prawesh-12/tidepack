@@ -651,8 +651,8 @@ fn prepare_handoff(context: &Context, args: &HandoffArgs) -> Result<()> {
                     .filter_map(|(path, _)| sizes.get(path).copied())
                     .sum();
                 format!(
-                    "({} files changed since {}'s copy, {} to send at most)",
-                    diffs.len(),
+                    "({} changed since {}'s copy, {} to send at most)",
+                    output::counted(diffs.len() as u64, "file", "files"),
                     session.remote_name,
                     output::bytes(bytes)
                 )
@@ -2090,24 +2090,25 @@ fn emit_handoff_success(context: &Context, success: &HandoffSuccess<'_>) {
     );
     let out = &context.out;
     out.line(success.first_line.clone());
+    // An ssh:// remote without a custom store is the machine that resumes;
+    // a folder, a bucket or SSH storage is only where the work waits.
     if pickup.needs_location {
-        out.line(format!(
-            "on {} run (replace RECEIVER_URL with a URL {} can reach the store at):",
-            success.remote_name, success.remote_name
-        ));
-    } else {
+        out.line(
+            "on the other machine run (replace RECEIVER_URL with a URL it can reach the store at):",
+        );
+    } else if matches!(success.url, RemoteUrl::Ssh { .. }) {
         out.line(format!("on {} run:", success.remote_name));
+    } else {
+        out.line("on the other machine run:");
     }
     out.line(format!("    {}", pickup.display));
     match success.url {
-        RemoteUrl::File { .. } => out.line(format!(
-            "(this assumes {} mounts the same path; if not, change only the --from URL)",
-            success.remote_name
-        )),
-        RemoteUrl::S3 { .. } => out.line(format!(
-            "({} needs its own credentials for this bucket)",
-            success.remote_name
-        )),
+        RemoteUrl::File { .. } => out.line(
+            "(this assumes the other machine mounts the same path; if not, change only the --from URL)",
+        ),
+        RemoteUrl::S3 { .. } => {
+            out.line("(the other machine needs its own credentials for this bucket)")
+        }
         RemoteUrl::Ssh { .. } => {}
     }
     if let Some(side) = &success.side_ref {
@@ -3182,7 +3183,7 @@ fn resume_inner_go(
     if let Some(from) = &args.from {
         let url = RemoteUrl::parse(from).map_err(|error| {
             Hinted::error(
-                format!("{from:?} is not a remote URL: {error}"),
+                error.to_string(),
                 "write ssh://[user@]host[:port][/path], file:///abs/path or s3://bucket/prefix",
             )
         })?;

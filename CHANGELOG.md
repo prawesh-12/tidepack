@@ -11,6 +11,22 @@ version interoperate.
 
 ## [Unreleased]
 
+### Fixed
+
+- `tidepack undo` no longer goes back to a snapshot whose files match the
+  folder and differ only in modification times. Such an undo wrote no
+  files.
+- `restore --dry-run` and `undo --dry-run` list the files whose contents
+  would go back (`M`, or `A` when re-created), not only deletions. The
+  JSON gains `writes`.
+- Adding or removing a remote no longer leaves `.tidepack.toml.lock` in
+  the workspace. The lock now lives under `$TIDEPACK_STATE_DIR`.
+- `handoff` to a folder or bucket says "on the other machine run:"
+  instead of naming the storage as if it were a machine.
+- Counts read "1 change" and "1 file", not "1 changes" and "1 files".
+- `tidepack update` on a copy from the install script prints the command
+  that updates it.
+
 ## [0.3.1] - 2026-12-17
 
 ### Added

@@ -16,6 +16,8 @@ use crate::exit::{Because as _, Hinted};
 
 const HOMEBREW_FORMULA: &str = "prawesh-12/tap/tidepack-cli";
 const CRATE: &str = "tidepack-cli";
+/// What a copy from the install script or a release archive runs instead.
+const INSTALL_SCRIPT: &str = "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/prawesh-12/tidepack/releases/latest/download/tidepack-cli-installer.sh | sh";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
@@ -120,8 +122,11 @@ pub fn run(context: &Context, args: UpdateArgs) -> Result<()> {
     let Some((program, program_args)) = method.command() else {
         if args.check {
             out.line(format!(
-                "tidepack {before} at {} was not installed with Homebrew or Cargo; update it the way you installed it",
+                "tidepack {before} at {} was not installed with Homebrew or Cargo",
                 exe.display()
+            ));
+            out.line(format!(
+                "if it came from the install script, update by running it again:\n    {INSTALL_SCRIPT}"
             ));
             out.json(&report(None, false, None));
             return Ok(());
@@ -132,7 +137,7 @@ pub fn run(context: &Context, args: UpdateArgs) -> Result<()> {
                 exe.display()
             ),
             format!(
-                "run the install script again, or install the new release the way you installed this one (https://github.com/prawesh-12/tidepack/blob/main/docs/install.md), or switch to `brew install {HOMEBREW_FORMULA}`"
+                "if it came from the install script, run it again: {INSTALL_SCRIPT}\nother ways to install: https://github.com/prawesh-12/tidepack/blob/main/docs/install.md"
             ),
         )
         .because("not_updatable"));

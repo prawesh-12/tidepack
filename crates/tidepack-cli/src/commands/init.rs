@@ -192,9 +192,9 @@ fn report(context: &Context, setup: &Setup<'_>) {
     let out = &context.out;
     if let Some((snapshot, stats)) = &setup.first {
         out.line(format!(
-            "saved the first snapshot {} ({} files, {} stored)",
+            "saved the first snapshot {} ({}, {} stored)",
             output::short(snapshot),
-            stats.files,
+            output::counted(stats.files, "file", "files"),
             output::bytes(stats.new_bytes_stored)
         ));
     }
