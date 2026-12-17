@@ -388,6 +388,7 @@ pub fn run(context: &Context, args: PairArgs) -> Result<()> {
         None => {
             config::add_remote(
                 &fresh.root.join(CONFIG_FILE),
+                context.paths.state_dir(),
                 &args.name,
                 &canonical_url,
                 args.remote_bin.as_deref(),

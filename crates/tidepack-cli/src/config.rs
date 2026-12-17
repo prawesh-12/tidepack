@@ -195,8 +195,14 @@ pub fn load(file: &Path) -> Result<WorkspaceConfig> {
 
 /// Add `[remotes.<name>]` to the config file, keeping everything else
 /// in it (comments, order) as it was.
-pub fn add_remote(file: &Path, name: &str, url: &str, remote_bin: Option<&str>) -> Result<()> {
-    edit(file, |document| {
+pub fn add_remote(
+    file: &Path,
+    state_dir: &Path,
+    name: &str,
+    url: &str,
+    remote_bin: Option<&str>,
+) -> Result<()> {
+    edit(file, state_dir, |document| {
         let remotes = document
             .entry("remotes")
             .or_insert_with(|| {
@@ -217,8 +223,8 @@ pub fn add_remote(file: &Path, name: &str, url: &str, remote_bin: Option<&str>) 
 }
 
 /// Remove `[remotes.<name>]` from the config file.
-pub fn remove_remote(file: &Path, name: &str) -> Result<()> {
-    edit(file, |document| {
+pub fn remove_remote(file: &Path, state_dir: &Path, name: &str) -> Result<()> {
+    edit(file, state_dir, |document| {
         if let Some(remotes) = document
             .get_mut("remotes")
             .and_then(toml_edit::Item::as_table_mut)
@@ -233,11 +239,12 @@ pub fn remove_remote(file: &Path, name: &str) -> Result<()> {
 /// rest of the file as it was.
 pub fn set_workspace_binding(
     file: &Path,
+    state_dir: &Path,
     id: RepoId,
     remotes: &BTreeMap<String, (String, String)>,
     recipients: &[String],
 ) -> Result<()> {
-    edit(file, |document| {
+    edit(file, state_dir, |document| {
         let workspace = document
             .entry("workspace")
             .or_insert_with(|| {
@@ -267,14 +274,22 @@ pub fn set_workspace_binding(
 
 /// Change the config file through `change`, check the result still loads,
 /// and replace the file atomically.
-fn edit(file: &Path, change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>) -> Result<()> {
-    // Serialize the read-modify-write across processes: the lock sits
-    // beside the config and is held only for this edit, so unrelated
-    // sections edited concurrently are re-read, never lost.
-    let mut lock_path = file.as_os_str().to_owned();
-    lock_path.push(".lock");
+fn edit(
+    file: &Path,
+    state_dir: &Path,
+    change: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
+) -> Result<()> {
+    // Serialize the read-modify-write across processes: the lock is held
+    // only for this edit, so unrelated sections edited concurrently are
+    // re-read, never lost. It lives in the state folder, named by the
+    // config's real path, so the workspace never gains a stray lock file.
+    let real = fs::canonicalize(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let locks = state_dir.join("config-locks");
+    fs::create_dir_all(&locks)?;
+    fs::set_permissions(&locks, fs::Permissions::from_mode(0o700))?;
+    let name = blake3::hash(real.as_os_str().as_encoded_bytes()).to_hex();
     let _lock = tidepack_store::StoreLock::acquire(
-        &std::path::PathBuf::from(lock_path),
+        &locks.join(format!("{name}.lock")),
         tidepack_store::lock::LOCK_TIMEOUT,
     )
     .context("cannot lock the workspace config")?;

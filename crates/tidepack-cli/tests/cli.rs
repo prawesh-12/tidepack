@@ -1353,6 +1353,10 @@ fn remote_add_list_remove() {
     assert_eq!(listed["remotes"], serde_json::json!([]));
     let after = fs::read_to_string(&config).unwrap();
     assert!(after.starts_with(&before), "{after}");
+    // Adding and removing remotes leaves nothing else in the workspace to
+    // snapshot or commit, such as a lock file beside the config.
+    let status = json(&env, &ws, &["status"]);
+    assert_eq!(status["changes"], serde_json::json!([]), "{status}");
 }
 
 // ---------------------------------------------------------------------

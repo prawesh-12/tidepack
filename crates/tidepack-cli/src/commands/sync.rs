@@ -51,7 +51,13 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
                     format!("remove it first with `tidepack remote remove {name}`"),
                 ));
             }
-            config::add_remote(&file, &name, &parsed.to_string(), remote_bin.as_deref())?;
+            config::add_remote(
+                &file,
+                context.paths.state_dir(),
+                &name,
+                &parsed.to_string(),
+                remote_bin.as_deref(),
+            )?;
             out.line(format!("added remote {name}: {parsed}"));
             out.json(&json!({ "name": name, "url": parsed.to_string() }));
         }
@@ -76,7 +82,7 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
             if !workspace.config.remotes.contains_key(&name) {
                 return Err(no_such_remote(&name));
             }
-            config::remove_remote(&file, &name)?;
+            config::remove_remote(&file, context.paths.state_dir(), &name)?;
             out.line(format!("removed remote {name}"));
             out.json(&json!({ "removed": name }));
         }

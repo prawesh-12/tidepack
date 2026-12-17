@@ -767,6 +767,7 @@ pub fn rekey_command(context: &Context, args: RekeyArgs) -> Result<()> {
     }
     config::set_workspace_binding(
         &workspace_file,
+        context.paths.state_dir(),
         new_id,
         &destinations,
         &configured_recipients,
