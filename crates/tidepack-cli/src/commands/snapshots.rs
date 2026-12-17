@@ -126,9 +126,9 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
         } => {
             report_capture_warnings(out, &warnings, side_ref.as_ref(), &stats.unstable);
             out.line(format!(
-                "snapshot {} ({} files read, {} new)",
+                "snapshot {} ({} read, {} new)",
                 output::short(&id),
-                stats.files_read,
+                output::counted(stats.files_read, "file", "files"),
                 output::bytes(stats.new_bytes_stored)
             ));
             json!({
@@ -373,8 +373,8 @@ pub fn status(context: &Context) -> Result<()> {
         out.line(format!("no changes since {}", output::short(&head)));
     } else {
         out.line(format!(
-            "{} changes since {}",
-            changes.len(),
+            "{} since {}",
+            output::counted(changes.len() as u64, "change", "changes"),
             output::short(&head)
         ));
     }
