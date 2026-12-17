@@ -1040,7 +1040,7 @@ fn ready_remote_table() {
     json(&desk, &desk_ws, &["push"]);
     let human = ok(&laptop, &ws, &["ready", "store"]);
     assert!(
-        human.contains("unknown (remote head not in this store)"),
+        human.contains("a snapshot this machine has not fetched"),
         "{human}"
     );
     assert!(
@@ -3248,7 +3248,10 @@ fn resume_reuses_existing_checkout() {
         );
         let saved3 = err3
             .lines()
-            .find_map(|line| line.split("saved previous checkout on ").nth(1))
+            .find_map(|line| {
+                let rest = line.split("unsaved changes were kept as ").nth(1)?;
+                rest.split(';').next()
+            })
             .unwrap_or_else(|| panic!("{row}: the dirty checkout was never saved: {err3}"));
         let recovered3 = desk3.root().join("pre-resume3");
         ok(

@@ -37,6 +37,9 @@ pub fn diff(context: &Context, args: DiffArgs) -> Result<()> {
         None => diff_with_folder(&opened.engine, a_root, &opened.checkout, options)?,
     };
     let listed = print_changes(&context.out, &changes, args.stat);
+    if changes.is_empty() {
+        context.out.line("no differences");
+    }
     context.out.json(&json!({
         "a": a.to_string(),
         "b": b.map(|id| id.to_string()),

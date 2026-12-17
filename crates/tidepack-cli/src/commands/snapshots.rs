@@ -270,11 +270,11 @@ pub fn log(context: &Context, args: LogArgs) -> Result<()> {
     let now = now_ms();
     for row in &rows {
         out.line(format!(
-            "{}  {:>8}  {}  {}  {}",
+            "{}  {:>8}  {}  {:<5}  {}",
             output::short(&row.id),
             output::age(row.created_at_ms, now),
             output::one_line(&row.machine_name),
-            output::method(row.method),
+            output::method_label(row.method),
             output::one_line(&row.message)
         ));
     }

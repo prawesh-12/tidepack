@@ -26,6 +26,33 @@ version interoperate.
 - Counts read "1 change" and "1 file", not "1 changes" and "1 files".
 - `tidepack update` on a copy from the install script prints the command
   that updates it.
+- `pair` and handoff over SSH find `tidepack` on the other machine when
+  it was installed by the install script or Cargo. Commands run over ssh
+  don't see `~/.cargo/bin` on `PATH`, so they used to fail. When it
+  really is missing, `pair` now says so instead of "ssh failed".
+- `s3://` remotes work with AWS set up the usual way. With no keys in the
+  environment, Tidepack takes them from the AWS CLI (`aws configure`,
+  `aws login`, `aws sso login`), and it finds the bucket's region
+  itself. Before, both cases failed with "the bucket request failed
+  (internal)".
+- Bucket errors say what went wrong (no credentials, access refused, no
+  such bucket) and how to check, under the new reason `bucket_access`.
+- Pushing a second workspace to a bucket folder that holds another one
+  explains that each workspace needs its own folder. The docs now show
+  `s3://my-bucket/<project>`.
+- `resume` on a machine where the recorded folder can't be created, such
+  as one under another user's home, restores into a folder of the same
+  name in the current folder, as `git clone` does. Before, it failed with
+  a bare "Permission denied".
+- `log` shows `snap` instead of `double_scan`, and handoff snapshots are
+  labelled "handoff to NAME".
+- `resume`, `handoff --here` and `ready` print plainer lines. `ready`
+  says when the remote has a snapshot this machine hasn't fetched.
+- `ready` says when another machine owns the work, and how to get it
+  back, instead of suggesting a handoff that would be refused.
+- `diff` prints "no differences" instead of nothing.
+- Claude Code 2.1.351 is a tested version, so `resume` no longer warns
+  about it.
 
 ## [0.3.1] - 2026-12-17
 

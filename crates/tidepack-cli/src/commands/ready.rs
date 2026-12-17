@@ -667,6 +667,9 @@ impl Readiness {
         {
             blockers.push("remote_behind");
         }
+        if self.owned_elsewhere() {
+            blockers.push("owned_elsewhere");
+        }
         match self.remote.as_ref().map(|remote| remote.state) {
             Some(RemoteState::Ahead) => blockers.push("remote_ahead"),
             Some(RemoteState::Diverged) => blockers.push("remote_diverged"),
@@ -708,6 +711,27 @@ impl Readiness {
             }
             Some(RemoteState::Ahead | RemoteState::Unknown) => "unknown",
         }
+    }
+
+    /// Another machine owns the ref on the remote: it resumed or took
+    /// the work, so a handoff from here is refused.
+    fn owned_elsewhere(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| remote.owner == Owner::Other)
+    }
+
+    /// The `next` line when another machine owns the work.
+    fn owned_elsewhere_line(&self) -> String {
+        let name = self
+            .remote
+            .as_ref()
+            .map_or("", |remote| remote.name.as_str());
+        format!(
+            "another machine owns this work now, so a handoff from here is refused; hand it back \
+             from there (`tidepack handoff {name}`), then `tidepack resume` here. If that machine \
+             is gone for good: `tidepack take {name} --force`"
+        )
     }
 
     /// Another machine handed this ref off with a snapshot this one
@@ -759,6 +783,9 @@ impl Readiness {
         }
         match self.remote.as_ref().map(|remote| remote.state) {
             None => "name_a_remote",
+            Some(RemoteState::Absent | RemoteState::Behind) if self.owned_elsewhere() => {
+                "inspect_remote"
+            }
             Some(RemoteState::Absent | RemoteState::Behind) => "handoff",
             Some(RemoteState::Matches) => "none",
             Some(RemoteState::Ahead | RemoteState::Diverged | RemoteState::Unknown) => {
@@ -831,6 +858,7 @@ impl Readiness {
             }
             "snapshot" => "take a snapshot first with `tidepack snap`".to_string(),
             "review_local_changes" => self.review_line(),
+            "inspect_remote" if self.owned_elsewhere() => self.owned_elsewhere_line(),
             "inspect_remote" => match self.remote.as_ref().map(|remote| remote.state) {
                 Some(RemoteState::Diverged) => {
                     "inspect both lines before handing off (`tidepack pull` keeps yours on a side ref)"
@@ -860,6 +888,9 @@ impl Readiness {
     }
 
     fn review_line(&self) -> String {
+        if self.owned_elsewhere() {
+            return self.owned_elsewhere_line();
+        }
         let changed = self.local.changed_files.unwrap_or(0);
         let session = self.local.session_newer.unwrap_or(0);
         if changed == 0 && session == 0 && (self.local.partial_tail || self.local.settling) {
@@ -876,11 +907,7 @@ impl Readiness {
                 if changed == 1 { "" } else { "s" }
             )
         } else {
-            format!(
-                "the {} newer session file{}",
-                session,
-                if session == 1 { "" } else { "s" }
-            )
+            "the conversation's newest lines".to_string()
         };
         match self.remote.as_ref().map(|remote| remote.state) {
             Some(RemoteState::Matches) => {
@@ -888,7 +915,11 @@ impl Readiness {
             }
             None => "take a snapshot or hand off; nothing has left this machine yet".to_string(),
             Some(RemoteState::Absent | RemoteState::Behind) => {
-                format!("review {what} first, then push or hand off")
+                let name = self
+                    .remote
+                    .as_ref()
+                    .map_or("", |remote| remote.name.as_str());
+                format!("`tidepack handoff {name}` saves {what} and sends everything")
             }
             Some(_) if self.waiting() => format!(
                 "review {what}; newer work is waiting there, and `tidepack resume` saves yours on a side ref before taking it"
@@ -974,9 +1005,10 @@ fn remote_line(remote: &RemoteFacts, observed_at_ms: u64) -> String {
             remote.owner.phrase()
         ),
         RemoteState::Behind => format!(
-            "{}: behind (has {}, an older snapshot), checked {checked}",
+            "{}: behind (has {}, an older snapshot; {}), checked {checked}",
             remote.name,
-            short.as_deref().unwrap_or_default()
+            short.as_deref().unwrap_or_default(),
+            remote.owner.phrase()
         ),
         RemoteState::Ahead => format!(
             "{}: ahead (has {}; inspect before handing off), checked {checked}",
@@ -986,6 +1018,11 @@ fn remote_line(remote: &RemoteFacts, observed_at_ms: u64) -> String {
         RemoteState::Diverged => format!(
             "{}: diverged (both have snapshots the other lacks), checked {checked}",
             remote.name
+        ),
+        RemoteState::Unknown if remote.reason == Some("remote_head_not_local") => format!(
+            "{}: has {}, a snapshot this machine has not fetched, checked {checked}",
+            remote.name,
+            short.as_deref().unwrap_or("a snapshot")
         ),
         RemoteState::Unknown => {
             let reason = remote.reason.unwrap_or("unreachable");
