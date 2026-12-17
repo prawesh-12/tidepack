@@ -328,6 +328,12 @@ fn story_handoff_and_back() {
     // it as one argv element, and the display line must quote it.
     let url = format!("file://{}", laptop.root().join("remote store").display());
     ok(&laptop, &ws, &["remote", "add", "store", &url]);
+    // A plain backup remote, listed before the handoff remote: resuming
+    // with no --from follows the handoff, not the first remote that
+    // holds the ref.
+    let backup = format!("file://{}", laptop.root().join("backup").display());
+    ok(&laptop, &ws, &["remote", "add", "backup", &backup]);
+    json(&laptop, &ws, &["push", "backup"]);
 
     // A second repository in the same remote root: pickup has to select
     // between them by the full id the handoff emitted.

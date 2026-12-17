@@ -41,6 +41,58 @@ pub(crate) fn sessions_tree(
     )
 }
 
+/// After a command edited `.tidepack.toml` (a remote added or
+/// removed), save that edit as its own snapshot when it is the only
+/// change since the last one, so `push` and `ready` don't report the
+/// command's own edit as unsaved work. Any other change is left for the
+/// next turn or `snap`. Best effort: a store that can't be opened, or a
+/// workspace with no snapshot yet, saves nothing.
+pub(crate) fn save_settings_edit(context: &Context, message: &str) -> Option<ObjectId> {
+    let opened = context.open().ok()?;
+    let store = opened.engine.store();
+    let head = store
+        .db()
+        .read_ref(&opened.checkout.ref_name, store.crypto())
+        .ok()??
+        .snapshot;
+    let root = store.get_snapshot(&head).ok()?.root;
+    let changes = diff_with_folder(
+        &opened.engine,
+        root,
+        &opened.checkout,
+        DiffOptions::default(),
+    )
+    .ok()?;
+    let only_settings = matches!(
+        changes.as_slice(),
+        [(path, _)] if path.as_slice() == crate::config::CONFIG_FILE.as_bytes()
+    );
+    if !only_settings {
+        return None;
+    }
+    let sessions = sessions_tree(
+        context,
+        &opened,
+        None,
+        tidepack_store::WriteOptions::default().lock_timeout,
+    )
+    .ok()?;
+    let options = SnapOptions {
+        message: message.to_owned(),
+        method: SnapMethod::Manual,
+        sessions,
+        allow_empty: false,
+    };
+    match opened
+        .engine
+        .snap(&opened.checkout, options, &StageLines(false))
+        .ok()?
+    {
+        SnapOutcome::Created { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
 /// Capture the enabled agents' sessions for `workspace` in `store`.
 pub(crate) fn capture_sessions_tree(
     context: &Context,

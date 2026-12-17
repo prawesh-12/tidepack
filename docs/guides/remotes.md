@@ -22,7 +22,7 @@ pushed main to devbox: 3 snapshots, 48.2 MiB sent in 4 packs (1931 objects)
 
 The scp form `devbox:/srv/x` isn't accepted. Write `ssh://devbox/srv/x`.
 
-Manage remotes with `tidepack remote list` and `tidepack remote remove NAME`. Removing a remote deletes nothing on it.
+Manage remotes with `tidepack remote list` and `tidepack remote remove NAME`. Removing a remote deletes nothing on it. Remotes are listed in `.tidepack.toml`. When adding or removing one (or `pair`) is the only change since the last snapshot, Tidepack saves that edit as a snapshot of its own, so the next `push` sends it. If other files changed too, it is saved with them on the next turn or `snap`.
 
 ## SSH remotes
 

@@ -717,7 +717,7 @@ fn prepare_handoff(context: &Context, args: &HandoffArgs) -> Result<()> {
     }
     out.line(remote_line);
     out.line(format!(
-        "  expires    {} (15 minutes)",
+        "  expires    {} UTC (15 minutes)",
         &output::utc(record.expires_at_ms)[11..16]
     ));
     out.line("review, then run in a terminal:");
@@ -2742,7 +2742,11 @@ fn open_or_create_store(
 
 /// With no `--from`: a source remote is any remote this workspace's
 /// config names (or this store has synced with) that currently holds the
-/// ref. `None` means this local store itself is the source of truth.
+/// ref. Of several, the one with the highest fence wins: every handoff
+/// and claim raises the fence where it happens, so a plain backup push
+/// never outranks the remote the last handoff went through. Ties keep
+/// config order. `None` means this local store itself is the source of
+/// truth.
 fn discover_source_url(
     context: &Context,
     store: &Store,
@@ -2772,28 +2776,31 @@ fn discover_source_url(
         }
     }
     let hidden = HiddenRef(hidden_ref_name(&store.crypto().keys, ref_name));
+    let mut best: Option<(u64, (RemoteUrl, Option<String>))> = None;
     for (url, remote_bin) in candidates {
         let Ok(remote) = connect_remote(&url, Some(store.crypto().clone()), remote_bin.clone())
         else {
             continue;
         };
-        let holds = runtime.block_on(async {
+        let fence = runtime.block_on(async {
             let found = async {
                 let info = remote.hello(repo_id).await?;
                 if !info.exists {
-                    return Ok::<bool, tidepack_transport::SyncError>(false);
+                    return Ok::<_, tidepack_transport::SyncError>(None);
                 }
-                Ok(remote.read_ref(&hidden).await?.is_some())
+                Ok(remote.read_ref(&hidden).await?.map(|held| held.fence))
             }
             .await;
             let _ = remote.close().await;
-            found.unwrap_or(false)
+            found.ok().flatten()
         });
-        if holds {
-            return Some((url, remote_bin));
+        if let Some(fence) = fence
+            && best.as_ref().is_none_or(|(top, _)| fence > *top)
+        {
+            best = Some((fence, (url, remote_bin)));
         }
     }
-    None
+    best.map(|(_, source)| source)
 }
 
 /// Claim a ref whose truth lives in this store (the ssh-remote case):
