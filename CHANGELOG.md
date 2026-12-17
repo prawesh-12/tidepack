@@ -50,6 +50,12 @@ version interoperate.
 - `remote list` with no remotes, and `push` or `handoff` without one, say
   how to add one with `tidepack pair`.
 
+### Fixed
+
+- `tidepack doctor` reported the agent hook as "not installed" even when
+  it was. It now names the agents whose hook is installed, and warns with
+  a hint when a workspace has none.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

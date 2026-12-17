@@ -1212,6 +1212,27 @@ fn doctor_json_has_every_check() {
     // A fresh store has only this machine's key: no recovery key yet.
     assert_eq!(status("key_wrapping"), "warn");
     assert_eq!(status("ssh"), "warn");
+    assert_eq!(status("hooks"), "warn", "{report}");
+
+    // Once a hook is installed, doctor reports it instead of a fixed "not installed".
+    ok(&env, &ws, &["hooks", "install", "claude"]);
+    let hooked = env
+        .cmd()
+        .current_dir(&ws)
+        .env("PATH", &empty)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let hooked: Value = serde_json::from_slice(&hooked.stdout).unwrap();
+    let hooks = hooked["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "hooks")
+        .unwrap();
+    assert_eq!(hooks["status"], "ok", "{hooked}");
+    assert_eq!(hooks["detail"], "installed for claude", "{hooked}");
+
     fs::set_permissions(
         env.paths().config_dir().join("identity.txt"),
         fs::Permissions::from_mode(0o644),
