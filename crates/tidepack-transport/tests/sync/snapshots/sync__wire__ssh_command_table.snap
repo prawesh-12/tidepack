@@ -3,22 +3,22 @@ source: crates/tidepack-transport/tests/sync/wire.rs
 expression: "lines.join(\"\\n\")"
 ---
 ssh://devbox
-  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "tidepack serve --stdio"]
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "sh -c 'p=$(command -v tidepack) || for p in \"$HOME/.cargo/bin/tidepack\" \"$HOME/.local/bin/tidepack\" /home/linuxbrew/.linuxbrew/bin/tidepack /opt/homebrew/bin/tidepack /usr/local/bin/tidepack; do [ -x \"$p\" ] && break; p=; done; [ -n \"$p\" ] || { echo \"tidepack: command not found\" >&2; exit 127; }; exec \"$p\" \"$@\"' tidepack serve --stdio"]
   normal form: ssh://devbox
 ssh://me@devbox:2222
-  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-p", "2222", "me@devbox", "--", "tidepack serve --stdio"]
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-p", "2222", "me@devbox", "--", "sh -c 'p=$(command -v tidepack) || for p in \"$HOME/.cargo/bin/tidepack\" \"$HOME/.local/bin/tidepack\" /home/linuxbrew/.linuxbrew/bin/tidepack /opt/homebrew/bin/tidepack /usr/local/bin/tidepack; do [ -x \"$p\" ] && break; p=; done; [ -n \"$p\" ] || { echo \"tidepack: command not found\" >&2; exit 127; }; exec \"$p\" \"$@\"' tidepack serve --stdio"]
   normal form: ssh://me@devbox:2222
 ssh://devbox/srv/tidepack
   ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "/opt/tidepack/bin/tidepack serve --stdio --root '/srv/tidepack'"]
   normal form: ssh://devbox/srv/tidepack
 ssh://devbox/~/stores/tp
-  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "tidepack serve --stdio --root '~/stores/tp'"]
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "sh -c 'p=$(command -v tidepack) || for p in \"$HOME/.cargo/bin/tidepack\" \"$HOME/.local/bin/tidepack\" /home/linuxbrew/.linuxbrew/bin/tidepack /opt/homebrew/bin/tidepack /usr/local/bin/tidepack; do [ -x \"$p\" ] && break; p=; done; [ -n \"$p\" ] || { echo \"tidepack: command not found\" >&2; exit 127; }; exec \"$p\" \"$@\"' tidepack serve --stdio --root '~/stores/tp'"]
   normal form: ssh://devbox/~/stores/tp
 ssh://[::1]:2200/data
-  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-p", "2200", "::1", "--", "tidepack serve --stdio --root '/data'"]
+  ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-p", "2200", "::1", "--", "sh -c 'p=$(command -v tidepack) || for p in \"$HOME/.cargo/bin/tidepack\" \"$HOME/.local/bin/tidepack\" /home/linuxbrew/.linuxbrew/bin/tidepack /opt/homebrew/bin/tidepack /usr/local/bin/tidepack; do [ -x \"$p\" ] && break; p=; done; [ -n \"$p\" ] || { echo \"tidepack: command not found\" >&2; exit 127; }; exec \"$p\" \"$@\"' tidepack serve --stdio --root '/data'"]
   normal form: ssh://[::1]:2200/data
 ssh://devbox
-  ["sh", "-c", "ssh -i ~/.ssh/storage_key \"$@\"", "sh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "tidepack serve --stdio"]
+  ["sh", "-c", "ssh -i ~/.ssh/storage_key \"$@\"", "sh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "devbox", "--", "sh -c 'p=$(command -v tidepack) || for p in \"$HOME/.cargo/bin/tidepack\" \"$HOME/.local/bin/tidepack\" /home/linuxbrew/.linuxbrew/bin/tidepack /opt/homebrew/bin/tidepack /usr/local/bin/tidepack; do [ -x \"$p\" ] && break; p=; done; [ -n \"$p\" ] || { echo \"tidepack: command not found\" >&2; exit 127; }; exec \"$p\" \"$@\"' tidepack serve --stdio"]
   normal form: ssh://devbox
 devbox:/srv/x
   "devbox:/srv/x" looks like scp syntax, which is ambiguous; write it as ssh://devbox/srv/x

@@ -17,7 +17,7 @@ use crate::exit::{Because as _, Hinted};
 const HOMEBREW_FORMULA: &str = "prawesh-12/tap/tidepack-cli";
 const CRATE: &str = "tidepack-cli";
 /// What a copy from the install script or a release archive runs instead.
-const INSTALL_SCRIPT: &str = "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/prawesh-12/tidepack/releases/latest/download/tidepack-cli-installer.sh | sh";
+pub(crate) const INSTALL_SCRIPT: &str = "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/prawesh-12/tidepack/releases/latest/download/tidepack-cli-installer.sh | sh";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
