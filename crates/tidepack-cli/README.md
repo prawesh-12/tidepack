@@ -1,10 +1,8 @@
 # Tidepack
 
-Snapshot your coding agent's workspace. Undo its edits. Carry on from another machine you control.
+**Take your agent with you.**
 
-Tidepack snapshots your workspace files, the build folders you choose, and your Claude Code or Codex sessions. Restore a snapshot to undo what an agent did, fork the workspace so a second agent gets its own copy, or hand the whole thing off to another machine over SSH, a mounted disk, or an S3 bucket.
-
-[Watch the demo (90 seconds)](https://www.youtube.com/watch?v=8hbaqNB7o7I)
+Snapshot a coding agent's files and its conversation. Undo a bad turn, fork it for a second agent, or hand it to another machine and carry on there. Works with Claude Code and Codex, over SSH, an S3 bucket, or a mounted disk, and everything stored is encrypted.
 
 ## Install
 
@@ -18,11 +16,18 @@ brew install prawesh-12/tap/tidepack-cli
 
 ```sh
 tidepack init
-tidepack snap -m "before the refactor"
-# … the agent works …
-tidepack restore @    # put the files back (the current state is saved first)
-tidepack handoff devbox   # send it all to another machine and pick it up there
+tidepack pair devbox --ssh devbox   # once: lets the devbox open this workspace
+tidepack handoff devbox             # sends it all, and prints the command to run there
 ```
+
+It also undoes what an agent did:
+
+```sh
+tidepack hooks install claude       # a snapshot after every turn (or: codex)
+tidepack restore @-1                # go back; the current folder is saved first
+```
+
+Agents can drive it too. Every command takes `--json`, and `tidepack ready --json` says what is saved and what to do next. Only a person at a terminal can approve a prepared handoff.
 
 Status: pre-alpha. Linux (x86_64, arm64) and macOS (arm64) only.
 

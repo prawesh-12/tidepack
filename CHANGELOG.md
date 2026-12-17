@@ -11,7 +11,7 @@ version interoperate.
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-14
+## [0.3.0] - 2026-12-17
 
 ### Added
 

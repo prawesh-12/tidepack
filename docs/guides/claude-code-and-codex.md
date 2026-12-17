@@ -18,7 +18,7 @@ Everything an agent needs to decide its next move is in `--json` output. The ful
 
 ## Install
 
-Claude Code (2.1.346 checked):
+Claude Code (2.1.346 and 2.1.347 checked):
 
 ```sh
 claude plugin validate integrations/claude-code
@@ -71,7 +71,7 @@ codex: last turn 21:02 saved snapshot 3fa9e1c0b2d4 (140 ms)
 
 | Host | Version checked | Package check | Live skill turn |
 |---|---|---|---|
-| Claude Code | 2.1.346 | `claude plugin validate` passes (author/icon warnings only); both skills listed as provided | Pending: this environment's OAuth session had expired, so no headless turn was run |
+| Claude Code | 2.1.346 (package), 2.1.347 (live) | `claude plugin validate` passes (author/icon warnings only); both skills listed as provided | Run in a workspace on Linux, two machines over SSH. Asked "can i close my laptop?", the model loaded `status` by itself and answered no while work was unsaved. `/tidepack:handoff devbox` printed the prepare command and did not run it. The same conversation then continued on the second machine |
 | Codex | 0.177.4 | Merge into the personal marketplace (see Install; the marketplace's own name is used for add/remove, `local` or custom) verified in disposable homes: `codex plugin add tidepack@<name>` installs, `plugin list` shows installed/enabled 0.3.0, replace-folder + re-add updates, `codex plugin remove` removes, and unrelated pre-existing entries survive; model-visible prompt lists the status skill and hides the explicit handoff skill | Pending: a disposable `CODEX_HOME` has no credentials (none were copied), so no live turn was run |
 
-Live-turn rows (status invocation inside/outside a workspace, handoff preparation from a running chat, Codex `/hooks` trust review) stay pending until a maintainer runs them with authenticated profiles; the CLI-level checks above are the recorded clean-profile results.
+Still pending until someone runs them with an authenticated profile: the Claude status skill outside a workspace, every live Codex turn, and the Codex `/hooks` trust review. The package checks above are from clean profiles.

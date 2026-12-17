@@ -47,10 +47,10 @@ For version 0.3.0, on 2026-12-16. "Final code" is commit `e848211`.
 | Slow | 390 passed with the long cases on, plus the 6 big or concurrent tests | Final code |
 | Docker | Both passed: OpenSSH, and MinIO including a 600 KB/s line | Final code |
 | Licences and security advisories | Passed | Final code |
-| Ordinary and crash, macOS | Passed | `c33f6ee`, an earlier commit |
+| Ordinary and crash, macOS | Passed | `26bd451`, same program code as the final code |
 | Compatibility with v0.2.0 | Passed | Final code |
 | Fuzzing | 102 million inputs over six targets, two minutes each, no crash | `d02e258` |
-| Power loss | Passed on 2026-12-12 | `fd06e23` (v0.2.0); not yet run on 0.3.0 |
+| Power loss | 400 simulated power cuts in two runs, the second with later cuts. All 174 snapshots confirmed during the rounds survived | `26bd451`, same program code as the final code |
 
 A code review of encryption, pairing, handoff, restore and remote input at `d02e258` found no way in. An AI agent did it, so it doesn't replace the outside review planned before 1.0 ([security](security.md)).
 
