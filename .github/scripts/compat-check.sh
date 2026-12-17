@@ -96,7 +96,12 @@ mkdir -p "$WORK/shim"
 cat > "$WORK/shim/ssh" <<'SHIM'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "${*: -3:1}" == compat-peer && "${*: -2:1}" == -- && "${!#}" == 'tidepack serve --stdio' ]]
+[[ "${*: -3:1}" == compat-peer && "${*: -2:1}" == -- ]]
+# Releases before 0.3.2 send `tidepack serve --stdio`; later ones wrap it
+# in the `sh -c '<find>' tidepack` lookup (ADR 0032). Accept either.
+remote_command=${!#}
+[[ $remote_command == 'tidepack serve --stdio' ||
+   ( $remote_command == "sh -c '"* && $remote_command == *"' tidepack serve --stdio" ) ]]
 exec "$COMPAT_SERVE" serve --stdio --root "$COMPAT_REMOTE"
 SHIM
 chmod +x "$WORK/shim/ssh"
