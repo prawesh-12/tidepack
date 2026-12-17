@@ -35,7 +35,7 @@
 3. [Set up a project](#set-up-a-project)
 4. [Undo what an agent did](#undo-what-an-agent-did)
 5. [Give a second agent its own copy](#give-a-second-agent-its-own-copy)
-6. [Move to another machine](#move-to-another-machine)
+6. [Move to another machine](#move-to-another-machine): [over SSH](#over-ssh), [through S3 or MinIO](#through-s3-or-minio)
 7. [Ask your agent](#ask-your-agent)
 8. [Command cheat sheet](#command-cheat-sheet)
 9. [Safety and security](#safety-and-security)
@@ -48,7 +48,7 @@
 
 - **Undo a bad turn.** Every agent turn is saved, including files the agent changed with shell commands. One command puts the folder back.
 - **Run a second agent on its own copy.** Two agents work at once without touching each other's files.
-- **Move the task to another machine.** Your files, uncommitted changes, and the agent's conversation go to the other machine, and the agent carries on there.
+- **Move the task to another machine.** Your files, uncommitted changes, and the agent's conversation go to the other machine over SSH, an S3 bucket such as AWS S3 or MinIO, or a shared drive. The agent carries on there.
 
 It works with Claude Code and Codex, and with other agents through a setup prompt.
 
@@ -113,7 +113,11 @@ Open the second agent in the new folder. Each copy has its own snapshots.
 
 ## Move to another machine
 
-Here `devbox` is the other machine, by the name you use with `ssh`. Install Tidepack on both machines, and check that `ssh devbox` works from your laptop without a password prompt. Then:
+Here `devbox` is the other machine. Install Tidepack on both machines. Then pick the route that fits how they connect.
+
+### Over SSH
+
+Use this when `ssh devbox` works from your laptop without a password prompt.
 
 ```sh
 # on the laptop, once per project
@@ -126,7 +130,31 @@ tidepack handoff devbox
 tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main --launch
 ```
 
-You can close the laptop as soon as `handoff` finishes. The guide also covers moving through an S3 bucket or a shared drive, and bringing the work back.
+### Through S3 or MinIO
+
+Use this when the machines can't reach each other, but both can reach an S3-compatible bucket, such as AWS S3 or a MinIO server. No Tidepack server runs anywhere. The bucket only ever holds encrypted data.
+
+```sh
+# on both machines: bucket credentials from the usual AWS settings
+export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_DEFAULT_REGION=…
+export AWS_ENDPOINT=https://minio.example.com      # MinIO or another S3-compatible server only
+
+# on the devbox, once: print its public key
+tidepack key show
+
+# on the laptop, once per project: let the devbox open it, and add the bucket
+tidepack key add age1pq1…                                  # the key the devbox printed
+tidepack remote add bucket s3://my-bucket/workspaces
+
+# on the laptop, whenever you want to move
+tidepack handoff bucket
+
+# on the devbox, run the command that handoff printed (it includes --from s3://…)
+```
+
+For a local MinIO over plain HTTP, set `AWS_ENDPOINT=http://127.0.0.1:9000` and `TIDEPACK_ALLOW_HTTP=1`. Plain HTTP to any other address is refused. A shared drive works the same way: use `file:///mnt/shared` instead of the `s3://` URL. Tested with AWS S3 and MinIO.
+
+You can close the laptop as soon as `handoff` finishes. The guide covers bringing the work back, checking before you move, and what moves and what stays.
 
 → [Move to another machine](docs/guides/handoff.md)
 
