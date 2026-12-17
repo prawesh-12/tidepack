@@ -1,0 +1,12 @@
+{
+  "name": "tidepack",
+  "interface": { "displayName": "Tidepack" },
+  "plugins": [
+    {
+      "name": "tidepack",
+      "source": { "source": "local", "path": "./integrations/codex" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

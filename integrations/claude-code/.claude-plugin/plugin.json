@@ -1,1 +1,1 @@
-{ "name": "tidepack", "version": "0.3.0", "description": "Check what is saved and move this task to another machine with the tidepack CLI." }
+{ "name": "tidepack", "version": "0.3.0", "description": "Set up Tidepack, check what is saved, undo a turn, and move this task to another machine.", "author": { "name": "prawesh-12" } }

@@ -1,3 +1,3 @@
 { "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "tidepack", "version": "0.3.0",
-  "description": "Check what is saved and move this task to another machine with the tidepack CLI." }
+  "description": "Set up Tidepack, check what is saved, undo a turn, and move this task to another machine." }
