@@ -18,7 +18,7 @@ pushed main to devbox: 3 snapshots, 48.2 MiB sent in 4 packs (1931 objects)
 | `ssh://devbox` | The devbox's own Tidepack store (its `~/.local/share/tidepack`), so the devbox can use the workspace directly |
 | `ssh://me@devbox:2222/srv/tidepack` | A chosen folder on the devbox. `/~/stores` means `stores` in your home folder there. |
 | `file:///mnt/backup/tidepack` | A folder on this machine, such as a mounted backup disk |
-| `s3://my-bucket/workspaces` | An S3-compatible bucket and prefix, such as AWS S3, Cloudflare R2, or MinIO |
+| `s3://my-bucket/shop-api` | An S3-compatible bucket and a folder in it, one per project, such as AWS S3, Cloudflare R2, or MinIO |
 
 The scp form `devbox:/srv/x` isn't accepted. Write `ssh://devbox/srv/x`.
 
@@ -26,7 +26,7 @@ Manage remotes with `tidepack remote list` and `tidepack remote remove NAME`. Re
 
 ## SSH remotes
 
-An `ssh://` remote needs nothing beyond SSH. Like Git, `push` runs `tidepack serve --stdio` on the other machine, so Tidepack must be installed there. If it isn't on that machine's `PATH`, say where it is:
+An `ssh://` remote needs nothing beyond SSH. Like Git, `push` runs `tidepack serve --stdio` on the other machine, so Tidepack must be installed there. Tidepack finds it on that machine's `PATH` or in the usual install folders (`~/.cargo/bin`, `~/.local/bin`, Homebrew, `/usr/local/bin`). If it is somewhere else, say where:
 
 ```sh
 tidepack remote add devbox ssh://devbox --remote-bin /home/me/.cargo/bin/tidepack
@@ -48,9 +48,11 @@ To lock down a machine used only for storage, see [storage box](storage-box.md).
 ## Bucket remotes (`s3://`)
 
 ```sh
-tidepack remote add store s3://my-bucket/workspaces
+tidepack remote add store s3://my-bucket/shop-api
 tidepack push store
 ```
+
+A bucket folder (the prefix) holds one project. Give each project its own, such as `s3://my-bucket/shop-api` and `s3://my-bucket/web-app`. Pushing a second project to a folder that holds another one is refused.
 
 No Tidepack runs anywhere for a bucket remote. Your machine talks to the storage service's S3 API directly, over HTTPS.
 
@@ -58,24 +60,42 @@ No Tidepack runs anywhere for a bucket remote. Your machine talks to the storage
 
 ### Credentials
 
-Tidepack reads credentials from the environment and from AWS's usual config files: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, and the rest of the AWS credential chain. It never reads credentials from `.tidepack.toml`, because snapshots capture that file.
+Tidepack looks for credentials in this order:
+
+1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) in the environment, or a web identity or container credential variable.
+2. The AWS CLI, if it is installed: whatever `aws configure`, `aws login` or `aws sso login` set up, for the profile in `AWS_PROFILE` or the default one. Tidepack runs `aws configure export-credentials` and reads the keys from its output.
+3. The EC2 instance role, on an EC2 machine.
+
+The region comes from `AWS_REGION` or `AWS_DEFAULT_REGION` when set. Otherwise Tidepack asks S3 where the bucket is. Check what a machine will use with `aws sts get-caller-identity`.
+
+Tidepack never reads credentials from `.tidepack.toml`, because snapshots capture that file.
 
 For a local server such as MinIO over plain HTTP, set `AWS_ENDPOINT=http://127.0.0.1:9000` and `TIDEPACK_ALLOW_HTTP=1`. Plain HTTP to any other address is refused. `https://` endpoints need no extra setting.
 
 ### Access policy
 
-Give each machine only the prefix it needs. A policy limited to the prefix is enough:
+Give each machine only the project folders it needs. For `s3://my-bucket/shop-api`:
 
 ```json
 {
   "Version": "2012-10-17",
-  "Statement": [{
-    "Effect": "Allow",
-    "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
-    "Resource": ["arn:aws:s3:::my-bucket/workspaces", "arn:aws:s3:::my-bucket/workspaces/*"]
-  }]
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::my-bucket",
+      "Condition": { "StringLike": { "s3:prefix": ["shop-api", "shop-api/*"] } }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::my-bucket/shop-api/*"
+    }
+  ]
 }
 ```
+
+Listing is a bucket action, so it names the bucket and limits the folder with a condition. Tidepack was tested with exactly this policy on an EC2 instance role: everything works inside `shop-api`, and any other folder is refused.
 
 A machine that should only push can be denied `s3:DeleteObject`.
 

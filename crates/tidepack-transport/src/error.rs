@@ -21,6 +21,10 @@ pub enum SyncError {
     /// `ssh` failed before the remote said anything (exit status 255).
     #[error("could not connect to {host} over ssh{detail}")]
     SshFailed { host: String, detail: String },
+    /// The bucket refused the request: missing or rejected AWS
+    /// credentials, no access, or no such bucket.
+    #[error("{reason}")]
+    BucketAccess { reason: &'static str },
     /// The remote shell could not find the tidepack binary.
     #[error("tidepack is not installed on {host}")]
     RemoteBinMissing { host: String },
