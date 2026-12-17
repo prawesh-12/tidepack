@@ -525,6 +525,23 @@ fn restore_is_undoable() {
     fs::write(ws.join("notes.md"), b"unsaved\n").unwrap();
     let before = read_tree(&ws).unwrap();
 
+    // The preview names every file whose contents go back, not only the
+    // deletions, and changes nothing.
+    let preview = json(&env, &ws, &["restore", "@-1", "--dry-run"]);
+    let paths = |field: &str| -> Vec<String> {
+        let mut paths: Vec<String> = preview[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap().to_owned())
+            .collect();
+        paths.sort();
+        paths
+    };
+    assert_eq!(paths("writes"), ["src/main.rs"], "{preview}");
+    assert_eq!(paths("deletions"), ["notes.md", "src/lib.rs"], "{preview}");
+    assert_eq!(read_tree(&ws).unwrap(), before);
+
     let restored = json(&env, &ws, &["restore", "@-1"]);
     assert_eq!(fs::read(ws.join("src/main.rs")).unwrap(), b"fn main() {}\n");
     assert!(!ws.join("notes.md").exists());
@@ -562,11 +579,20 @@ fn undo_goes_back_through_saved_states() {
         assert_eq!(output.status.code(), Some(1));
         assert!(text(&output.stderr).contains("nothing to undo"));
     };
+    // What a hook saves after a turn that only touched a file: its root
+    // differs, its contents don't.
+    let times_only = || {
+        let file = fs::File::options().write(true).open(&main).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        json(&env, &ws, &["snap", "--allow-empty"]);
+    };
     for turn in ["turn 1", "turn 2"] {
         fs::write(&main, turn).unwrap();
         json(&env, &ws, &["snap"]);
         talk_only();
     }
+    times_only();
 
     json(&env, &ws, &["undo"]);
     at("turn 1");

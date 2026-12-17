@@ -91,7 +91,7 @@ Examples:
 
 `snap`'s `side_ref` names the side ref the snapshot went to because another machine owns the workspace's ref ([ownership](wire-protocol.md#ownership)), else `null`.
 
-`restore`'s `saved` is the snapshot taken before the folder changed. `head` is the snapshot taken after, which now matches the folder (see [restore](restore.md#after-a-restore)). `undo --json` prints the same object, and `undo --dry-run --json` prints restore's dry-run object.
+`restore`'s `saved` is the snapshot taken before the folder changed. `head` is the snapshot taken after, which now matches the folder (see [restore](restore.md#after-a-restore)). `restore --dry-run --json` prints `{"target", "dry_run": true, "files_to_write", "bytes_to_write", "writes", "deletions", "out_of_scope_losses"}` and changes nothing. `writes` lists the files whose contents would go back: changed since the target, or missing and re-created. `deletions` lists the paths only the folder has. Each path is `{"path", "path_b64"}`. `undo --json` prints the same object as `restore`, and `undo --dry-run --json` prints restore's dry-run object.
 
 `verify`'s problem types are listed in [verify](verify.md).
 

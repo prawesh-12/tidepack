@@ -60,6 +60,7 @@ tidepack undo --dry-run
 ```text
 going back to 35f0728c006b (2m ago, "initial snapshot")
 restoring 35f0728c006b would write 31 files (27.8 KB) and delete 1 path
+M  src/main.rs
 D  src/cache.rs
 ```
 
