@@ -6,7 +6,7 @@ use serde_json::json;
 use tidepack_core::ObjectId;
 use tidepack_engine::{SnapMethod, SnapOptions, SnapOutcome};
 use tidepack_restore::{
-    DiffOptions, RestoreOptions, apply_restore, diff_trees, diff_with_folder, plan_restore,
+    Change, DiffOptions, RestoreOptions, apply_restore, diff_trees, diff_with_folder, plan_restore,
 };
 
 use crate::cli::{DiffArgs, RestoreArgs, UndoArgs};
@@ -69,6 +69,25 @@ fn restore_to(context: &Context, args: &RestoreArgs) -> Result<Option<ObjectId>>
             output::bytes(plan.bytes_to_write()),
             output::counted(plan.deletions().len() as u64, "path", "paths")
         ));
+        // Files whose contents go back: changed since the target (`M`), or
+        // gone from the folder and brought back (`A`). Files the folder only
+        // has are the plan's deletions.
+        let writes: Vec<(Vec<u8>, char)> = diff_with_folder(
+            &opened.engine,
+            root,
+            &opened.checkout,
+            DiffOptions::default(),
+        )?
+        .into_iter()
+        .filter_map(|(path, change)| match change {
+            Change::Added => None,
+            Change::Deleted => Some((path, 'A')),
+            _ => Some((path, 'M')),
+        })
+        .collect();
+        for (path, letter) in &writes {
+            out.line(format!("{letter}  {}", output::path(path)));
+        }
         for path in plan.deletions() {
             out.line(format!("D  {}", output::path(path)));
         }
@@ -83,6 +102,7 @@ fn restore_to(context: &Context, args: &RestoreArgs) -> Result<Option<ObjectId>>
             "dry_run": true,
             "files_to_write": plan.files_to_write(),
             "bytes_to_write": plan.bytes_to_write(),
+            "writes": writes.iter().map(|(path, _)| output::path_json(path)).collect::<Vec<_>>(),
             "deletions": plan.deletions().iter().map(|path| output::path_json(path)).collect::<Vec<_>>(),
             "out_of_scope_losses": plan.out_of_scope_losses().iter().map(|path| output::path_json(path)).collect::<Vec<_>>(),
         }));
@@ -223,6 +243,11 @@ pub fn undo(context: &Context, args: UndoArgs) -> Result<()> {
         Ok(store.db().snapshot_row(id)?.and_then(|row| row.log_parent))
     };
     let head_root = root_of(&head)?;
+    // Same files as far as a person can tell: the same root, or roots that
+    // differ only in what `diff` ignores, such as modification times.
+    let same_files = |a: ObjectId, b: ObjectId| -> Result<bool> {
+        Ok(a == b || diff_trees(&**store, a, b, DiffOptions::default())?.is_empty())
+    };
 
     // Where the folder logically is. Walk back over snapshots with the
     // head's files; if one is the head an earlier undo left, the folder
@@ -240,7 +265,7 @@ pub fn undo(context: &Context, args: UndoArgs) -> Result<()> {
             break;
         }
         match parent_of(&id)? {
-            Some(parent) if root_of(&parent)? == head_root => id = parent,
+            Some(parent) if same_files(root_of(&parent)?, head_root)? => id = parent,
             _ => break,
         }
     }
@@ -258,7 +283,7 @@ pub fn undo(context: &Context, args: UndoArgs) -> Result<()> {
         let mut found = None;
         for _ in 0..UNDO_SEARCH {
             let Some(parent) = parent_of(&id)? else { break };
-            if root_of(&parent)? != at_root {
+            if !same_files(root_of(&parent)?, at_root)? {
                 found = Some(parent);
                 break;
             }

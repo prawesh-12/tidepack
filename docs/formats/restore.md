@@ -62,9 +62,9 @@ A plain `restore` (and `undo`, which uses it) saves the folder twice:
 | Folder | Target |
 |---|---|
 | Differs from the newest snapshot | The newest snapshot |
-| Matches the newest snapshot | The nearest log ancestor of where the folder logically is whose root tree differs from that position's root tree |
+| Matches the newest snapshot | The nearest log ancestor of where the folder logically is whose files differ from that position's files |
 
-Where the folder logically is: the newest snapshot, unless an earlier undo's `restored` snapshot is the newest or sits behind it with only same-tree snapshots in between (such as hook snapshots of turns that changed no files). Then it is the snapshot that undo went to, read from the local [undo record](local-state.md#undo-records). Same-tree snapshots are skipped so that every undo changes files. The walk is bounded at 1000 snapshots.
+Where the folder logically is: the newest snapshot, unless an earlier undo's `restored` snapshot is the newest or sits behind it with only same-files snapshots in between (such as hook snapshots of turns that changed no files). Then it is the snapshot that undo went to, read from the local [undo record](local-state.md#undo-records). Two snapshots have the same files when their root trees are equal, or when `tidepack diff` between them reports nothing, so a snapshot that differs only in modification times counts as the same. Same-files snapshots are skipped so that every undo changes files. The walk is bounded at 1000 snapshots.
 
 With no such ancestor, `undo` exits 1 and changes nothing. A lost undo record is safe: the next undo goes back from the newest snapshot, which is the state the last undo saved.
 
