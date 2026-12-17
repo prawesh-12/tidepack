@@ -446,7 +446,10 @@ fn prepare_handoff(context: &Context, args: &HandoffArgs) -> Result<()> {
     let outcome = opened.engine.snap(
         &opened.checkout,
         SnapOptions {
-            message: args.message.clone().unwrap_or_default(),
+            message: args.message.clone().unwrap_or_else(|| match &args.remote {
+                Some(remote) => format!("handoff to {remote}"),
+                None => "handoff".to_owned(),
+            }),
             method: SnapMethod::Manual,
             sessions,
             allow_empty: false,
@@ -1749,7 +1752,10 @@ fn snapshot_for_handoff(
     let outcome = opened.engine.snap(
         &opened.checkout,
         SnapOptions {
-            message: args.message.clone().unwrap_or_default(),
+            message: args.message.clone().unwrap_or_else(|| match &args.remote {
+                Some(remote) => format!("handoff to {remote}"),
+                None => "handoff".to_owned(),
+            }),
             method: SnapMethod::Manual,
             sessions,
             allow_empty: false,
@@ -1950,9 +1956,9 @@ fn release_here(context: &Context, args: &HandoffArgs) -> Result<()> {
         workspace_display_name(&opened),
         output::short(&head)
     ));
-    out.line("on the machine that has this one as its ssh remote, run:");
+    out.line("on the machine that sent it here over ssh, run:");
     out.line(format!("    {}", pickup.display));
-    out.line("(a machine that never held this workspace also needs --from ssh://THIS_HOST)");
+    out.line("(any other machine also needs --from ssh://<this machine>)");
     out.json(&json!({
         "remote": null,
         "url": null,
@@ -2305,20 +2311,21 @@ struct ResumeOutcome {
     warnings: Vec<String>,
     json: Value,
     launch_argv: Option<Vec<String>>,
-    operation_id: Option<String>,
 }
 
 pub fn resume_command(context: &Context, args: ResumeArgs) -> Result<()> {
     let outcome = resume_inner(context, &args)?;
     let out = &context.out;
+    // The folder's own name: the snapshot's may be another machine's
+    // folder name.
+    let name = outcome.folder.file_name().map_or_else(
+        || outcome.name.clone(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     out.line(format!(
-        "resumed '{}' at {}{} (snapshot {})",
-        outcome.name,
+        "resumed '{}' at {} (snapshot {})",
+        name,
         outcome.folder.display(),
-        match &outcome.operation_id {
-            Some(op_id) => format!(" (operation {op_id})"),
-            None => String::new(),
-        },
         output::short(&outcome.snapshot)
     ));
     for command in &outcome.commands {
@@ -2876,13 +2883,28 @@ fn claim_local(
     }
 }
 
+/// Whether a folder can take a resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderState {
+    /// Missing (and creatable) or empty.
+    Free,
+    /// Holds files.
+    Busy,
+    /// Missing, and this user cannot create it, as with a path under
+    /// another user's home.
+    Unwritable,
+}
+
 /// Where a resume restores into: `--to`, else this repo's existing
-/// checkout, else the snapshot's recorded folder when it is usable.
+/// checkout, else the snapshot's recorded folder when it is free. When
+/// that folder cannot be created on this machine, a folder of the same
+/// name in the current folder, as `git clone` would.
 fn choose_folder(
     to: Option<PathBuf>,
     checkout: Option<PathBuf>,
     snapshot_ws: &Path,
-    usable: &dyn Fn(&Path) -> bool,
+    here: &Path,
+    state: &dyn Fn(&Path) -> FolderState,
 ) -> Result<PathBuf> {
     if let Some(to) = to {
         return Ok(to);
@@ -2890,22 +2912,57 @@ fn choose_folder(
     if let Some(checkout) = checkout {
         return Ok(checkout);
     }
-    if usable(snapshot_ws) {
-        return Ok(snapshot_ws.to_path_buf());
+    match state(snapshot_ws) {
+        FolderState::Free => Ok(snapshot_ws.to_path_buf()),
+        FolderState::Busy => Err(Hinted::error(
+            format!(
+                "no folder to resume into: {} exists and is not empty",
+                snapshot_ws.display()
+            ),
+            "choose one with --to <dir>",
+        )),
+        FolderState::Unwritable => {
+            let nearby = snapshot_ws.file_name().map(|name| here.join(name));
+            match nearby {
+                Some(nearby) if state(&nearby) == FolderState::Free => Ok(nearby),
+                _ => Err(Hinted::error(
+                    format!(
+                        "no folder to resume into: {} can't be created on this machine",
+                        snapshot_ws.display()
+                    ),
+                    "choose one with --to <dir>",
+                )),
+            }
+        }
     }
-    Err(Hinted::error(
-        format!(
-            "no folder to resume into: {} exists and is not empty",
-            snapshot_ws.display()
-        ),
-        "choose one with --to <dir>",
-    ))
 }
 
-fn folder_usable(path: &Path) -> bool {
+fn folder_state(path: &Path) -> FolderState {
     match fs::read_dir(path) {
-        Ok(mut entries) => entries.next().is_none(),
-        Err(_) => !path.exists(),
+        Ok(mut entries) => {
+            if entries.next().is_none() {
+                FolderState::Free
+            } else {
+                FolderState::Busy
+            }
+        }
+        Err(_) if path.exists() => FolderState::Busy,
+        Err(_) => {
+            // The nearest folder that exists decides whether we can
+            // create the rest.
+            let writable = path
+                .ancestors()
+                .skip(1)
+                .find(|ancestor| ancestor.is_dir())
+                .is_some_and(|ancestor| {
+                    rustix::fs::access(ancestor, rustix::fs::Access::WRITE_OK).is_ok()
+                });
+            if writable {
+                FolderState::Free
+            } else {
+                FolderState::Unwritable
+            }
+        }
     }
 }
 
@@ -3222,6 +3279,7 @@ fn resume_inner_go(
         .as_ref()
         .map(|to| context.target_folder(to))
         .transpose()?;
+    let here = context.start_dir()?;
     // The local authority's tuple, read once. A remote pull below replaces
     // it with the authority's own tuple from the same authenticated read
     // that selected the snapshot; neither is ever refreshed from a later
@@ -3282,7 +3340,9 @@ fn resume_inner_go(
             if let Some(name) = &saved_ref {
                 context
                     .out
-                    .warn(format!("saved previous checkout on {name}"));
+                    .warn(format!(
+                        "this folder's unsaved changes were kept as {name}; compare with `tidepack diff {name}`"
+                    ));
             }
             destination = Some(DestinationBaseline {
                 folder: folder.clone(),
@@ -3375,7 +3435,8 @@ fn resume_inner_go(
             to_abs.clone(),
             existing_checkout.clone(),
             &snapshot_ws,
-            &folder_usable,
+            &here,
+            &folder_state,
         )?;
         resume_folder = Some(folder.clone());
         if let Some(discovered) = &discovered
@@ -3838,7 +3899,8 @@ fn resume_inner_go(
             to_abs,
             existing_checkout.clone(),
             &snapshot_ws,
-            &folder_usable,
+            &here,
+            &folder_state,
         )?,
     };
     let is_checkout = existing_checkout.as_ref() == Some(&folder)
@@ -4010,7 +4072,6 @@ fn resume_inner_go(
         warnings,
         json,
         launch_argv,
-        operation_id: receive_record.clone(),
     })
 }
 
@@ -4318,7 +4379,12 @@ mod tests {
 
     #[test]
     fn resume_folder_choice_table() {
-        let usable = |path: &Path| path == Path::new("/home/alice/ws");
+        let state = |path: &Path| match path.to_str().unwrap() {
+            "/home/alice/ws" | "/home/me/ws" => FolderState::Free,
+            "/home/bob/ws" | "/home/me/busy" => FolderState::Unwritable,
+            _ => FolderState::Busy,
+        };
+        let here = Path::new("/home/me");
         type FolderRow<'a> = (
             Option<PathBuf>,
             Option<PathBuf>,
@@ -4344,16 +4410,26 @@ mod tests {
                 Path::new("/home/alice/ws"),
                 Ok(PathBuf::from("/home/alice/ws")),
             ),
+            // Another user's home: the same name in the current folder.
+            (
+                None,
+                None,
+                Path::new("/home/bob/ws"),
+                Ok(PathBuf::from("/home/me/ws")),
+            ),
+            // The recorded folder holds files: the user must choose.
+            (None, None, Path::new("/home/alice/busy"), Err(())),
+            // Neither the recorded folder nor ./busy is free.
+            (None, None, Path::new("/srv/busy"), Err(())),
         ];
         for (to, checkout, snapshot_ws, expected) in rows {
             assert_eq!(
-                choose_folder(to, checkout, snapshot_ws, &usable).map_err(|_| ()),
-                expected
+                choose_folder(to, checkout, snapshot_ws, here, &state).map_err(|_| ()),
+                expected,
+                "{}",
+                snapshot_ws.display()
             );
         }
-        // The recorded folder exists and is not usable, with no checkout:
-        // the user must choose.
-        assert!(choose_folder(None, None, Path::new("/home/alice/busy"), &usable).is_err());
     }
 
     #[test]

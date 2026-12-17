@@ -107,6 +107,17 @@ pub fn method(method: CaptureMethod) -> &'static str {
     }
 }
 
+/// How a snapshot was taken, for the human `log` column: an agent turn's
+/// hook, or a scan (`snap`, `init`, `handoff`, the save before a restore).
+/// `--json` keeps the exact [`method`] names.
+pub fn method_label(method: CaptureMethod) -> &'static str {
+    match method {
+        CaptureMethod::Hook => "hook",
+        CaptureMethod::DoubleScan | CaptureMethod::FsSnapshot => "snap",
+        CaptureMethod::Fuzzy => "fuzzy",
+    }
+}
+
 pub fn change_name(change: Change) -> &'static str {
     match change {
         Change::Added => "added",
