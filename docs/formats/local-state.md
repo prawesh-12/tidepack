@@ -99,3 +99,7 @@ Path: `$TIDEPACK_STATE_DIR/undo/<repo_id>/undo.json`, envelope `kind = "undo"`. 
 | `head` | The newest snapshot that restore left (its `restored` snapshot), 64 lower-case hex. |
 
 `undo` uses an entry only while `head` is the newest snapshot, or every snapshot after it has the same files. A snapshot with different files makes the entry stale. The newest entry for a checkout replaces its previous one, and the oldest entries are dropped past 16. Unlike the other records, a missing, unreadable or mismatched undo record is never an error: `undo` treats it as absent and replaces it on its next write. It only decides how far back the next undo goes (see [restore](restore.md#undo)), and every restore saves the folder first, so losing it loses no work.
+
+## Config edit locks
+
+Path: `$TIDEPACK_STATE_DIR/config-locks/<hash>.lock`, where `<hash>` is the 64-character BLAKE3 hex of the workspace config file's canonical path bytes. It is not an object id. Commands that edit `.tidepack.toml` (`remote add`, `remote remove`, `pair`, `rekey`) hold this empty file's lock for the read, change and atomic replace, so two edits never lose each other's change. It lives here rather than beside the config so the workspace never holds a stray lock file to snapshot or commit. The folder is created with mode `0700`. The files are never removed, because removing a lock file while another process waits on it would let two edits run at once.
