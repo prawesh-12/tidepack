@@ -4,12 +4,15 @@ Tidepack is a command-line tool that snapshots a coding agent's whole workspace 
 
 | Page | What it covers | Status |
 |---|---|---|
+| [Install](install.md) | Every way to install, check, and update Tidepack | Current |
+| [User guide](user-guide.md) | How to use every command, starting with setup in Claude Code and Codex | Current |
+| [Agent setup](agent-setup.md) | Setup instructions written for a coding agent to follow, for agents with no Tidepack plugin | Current |
 | [Architecture](architecture.md) | How Tidepack is put together: components, data model, store layout, the write path, sync, ownership, garbage collection | Current design |
 | [Security](security.md) | Threat model: what Tidepack protects, from whom, what storage can see, known limits | Current design |
-| [Decisions (ADRs)](adr/README.md) | Why each important design choice was made, what else was considered, and what it costs | 28 accepted |
+| [Decisions (ADRs)](adr/README.md) | Why each important design choice was made, what else was considered, and what it costs | 31 accepted |
 | [Formats](formats/README.md) | Exact byte formats, database schema, wire protocol, bucket layout | Written as each part ships |
 | [Testing](testing.md) | The test suites, how to run them, the latest results, and what is still untested | Results for 0.3.0 |
-| [Guides](guides/README.md) | Install, first undo, first handoff, two machines, security | Written as each feature ships |
+| [Guides](guides/README.md) | One task each: first undo, agents, moving between machines, storage, upkeep | Written as each feature ships |
 
 ## How these docs are kept
 - **Public and accurate.** Everything here describes Tidepack as built or as decided. Planning notes and task lists aren't kept in this repository.
