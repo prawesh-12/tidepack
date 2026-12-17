@@ -618,6 +618,15 @@ pub(crate) fn lookup_recipient(argv: &[OsString], host: &str) -> Result<String> 
             return Err(timed_out(host));
         }
     };
+    if status.code() == Some(127) {
+        return Err(Hinted::error(
+            format!("tidepack is not installed on {host}; nothing was enrolled"),
+            format!(
+                "install it there with:\n    {}\nor point to it with `--remote-bin /path/to/tidepack`",
+                crate::commands::update::INSTALL_SCRIPT
+            ),
+        ));
+    }
     if !status.success() {
         return Err(Hinted::error(
             format!("ssh to {host} failed before giving a public key; nothing was enrolled"),

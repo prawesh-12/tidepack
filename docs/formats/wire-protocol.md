@@ -171,11 +171,24 @@ scp syntax (`host:path`) is refused as ambiguous; the error shows the `ssh://` s
 ### Starting `serve` over SSH
 
 ```text
-<ssh> -o BatchMode=yes -o ServerAliveInterval=15 [-p port] [user@]host -- <remote_bin> serve --stdio [--root '<path>']
+<ssh> -o BatchMode=yes -o ServerAliveInterval=15 [-p port] [user@]host -- <run> serve --stdio [--root '<path>']
 ```
 
 - `<ssh>` is `$TIDEPACK_SSH_COMMAND` if set, run as `sh -c '<value> "$@"' sh <args…>` (as git runs `GIT_SSH_COMMAND`), else `ssh`.
-- `<remote_bin>` is the remote's `remote_bin` from `.tidepack.toml`, else `tidepack`. It may only use `a-z A-Z 0-9 / . _ - + ~` and may not start with `-`: it ends up in a remote shell command, and the config file may have come with someone else's project.
+- `<run>` is the remote's `remote_bin` from `.tidepack.toml` when one is set. It may only use `a-z A-Z 0-9 / . _ - + ~` and may not start with `-`: it ends up in a remote shell command, and the config file may have come with someone else's project.
+- With no `remote_bin`, `<run>` finds the binary on the remote ([ADR 0032](../adr/0032-find-tidepack-on-the-remote.md)). Commands that `ssh` runs get a shorter `PATH` than a login, which misses the folders installers use:
+
+  ```text
+  sh -c '<find>' tidepack
+  ```
+
+  `<find>` is this fixed POSIX `sh` text, with no single quote in it. It takes `tidepack` from `PATH`, else the first executable of `$HOME/.cargo/bin/tidepack` (the install script and Cargo), `$HOME/.local/bin/tidepack` (a release archive), `/home/linuxbrew/.linuxbrew/bin/tidepack`, `/opt/homebrew/bin/tidepack` and `/usr/local/bin/tidepack`, and runs it with the arguments that follow. With none found it prints `tidepack: command not found` on stderr and exits 127.
+
+  ```sh
+  p=$(command -v tidepack) || for p in "$HOME/.cargo/bin/tidepack" "$HOME/.local/bin/tidepack" /home/linuxbrew/.linuxbrew/bin/tidepack /opt/homebrew/bin/tidepack /usr/local/bin/tidepack; do [ -x "$p" ] && break; p=; done; [ -n "$p" ] || { echo "tidepack: command not found" >&2; exit 127; }; exec "$p" "$@"
+  ```
+
+- `pair`'s public-key lookup runs `<run> key show --json` the same way (`key show --existing-only --json` when re-checking a paired host), with `StrictHostKeyChecking=yes` added. An `authorized_keys` forced command replaces whatever is asked for, so a [locked-down storage box](../guides/storage-box.md) is unaffected.
 - `<path>` is single-quoted, each `'` written `'\''`, because ssh joins its arguments into one shell string on the remote.
 - Host-key checking is never turned off. An unknown host fails under `BatchMode`; the fix is to `ssh host` once by hand and check the fingerprint.
 

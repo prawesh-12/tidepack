@@ -224,12 +224,33 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// The `sh` text that finds `tidepack` on a remote whose ssh `PATH` misses
+/// it (ADR 0032). It holds no single quote, so it single-quotes as is.
+pub const FIND_TIDEPACK: &str = concat!(
+    r#"p=$(command -v tidepack) || for p in "$HOME/.cargo/bin/tidepack" "$HOME/.local/bin/tidepack" "#,
+    r#"/home/linuxbrew/.linuxbrew/bin/tidepack /opt/homebrew/bin/tidepack /usr/local/bin/tidepack; "#,
+    r#"do [ -x "$p" ] && break; p=; done; "#,
+    r#"[ -n "$p" ] || { echo "tidepack: command not found" >&2; exit 127; }; exec "$p" "$@""#,
+);
+
+/// The start of the remote command, before its arguments: the configured
+/// `remote_bin`, or the [`FIND_TIDEPACK`] lookup when none is set.
+fn remote_run(remote_bin: Option<&str>) -> Result<String> {
+    match remote_bin {
+        Some(bin) => {
+            check_remote_bin(bin)?;
+            Ok(bin.to_string())
+        }
+        None => Ok(format!("sh -c '{FIND_TIDEPACK}' tidepack")),
+    }
+}
+
 /// How to start `serve`.
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
     /// `TIDEPACK_SSH_COMMAND`, if set: run through `sh -c '<value> "$@"'`.
     pub ssh_command: Option<String>,
-    /// The tidepack binary on the remote (default `tidepack`).
+    /// The tidepack binary on the remote; `None` finds it (ADR 0032).
     pub remote_bin: Option<String>,
     /// This tidepack binary, for `file://` (its `serve` runs as a child).
     pub local_bin: Option<PathBuf>,
@@ -250,9 +271,8 @@ pub fn ssh_argv(url: &RemoteUrl, options: &ConnectOptions) -> Result<Vec<OsStrin
     else {
         return Err(SyncError::BadUrl(format!("{url} is not an ssh:// URL")));
     };
-    let remote_bin = options.remote_bin.as_deref().unwrap_or("tidepack");
-    check_remote_bin(remote_bin)?;
-    let mut remote_command = format!("{remote_bin} serve --stdio");
+    let mut remote_command = remote_run(options.remote_bin.as_deref())?;
+    remote_command.push_str(" serve --stdio");
     if let Some(root) = root {
         remote_command.push_str(" --root ");
         remote_command.push_str(&shell_quote(root));
@@ -307,18 +327,18 @@ fn key_show_argv_inner(
             "recipient lookup needs the host's default store, not a custom root".to_string(),
         ));
     }
-    let remote_bin = remote_bin.unwrap_or("tidepack");
-    check_remote_bin(remote_bin)?;
+    let mut remote_command = remote_run(remote_bin)?;
+    remote_command.push_str(if existing_only {
+        " key show --existing-only --json"
+    } else {
+        " key show --json"
+    });
     // Enrollment grants historical decryption access, so the lookup
     // connection must verify the host key strictly — unlike storage,
     // whose SSH configuration stays compatible with existing setups.
     let mut ssh_args = ssh_base_args(user, host, *port, true);
     ssh_args.push("--".into());
-    if existing_only {
-        ssh_args.push(format!("{remote_bin} key show --existing-only --json").into());
-    } else {
-        ssh_args.push(format!("{remote_bin} key show --json").into());
-    }
+    ssh_args.push(remote_command.into());
     Ok(wrap_ssh_command(ssh_command, ssh_args))
 }
 

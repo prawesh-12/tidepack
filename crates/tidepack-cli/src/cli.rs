@@ -247,7 +247,7 @@ pub struct PairArgs {
     /// The compute host: [user@]host[:port], not a URL
     #[arg(long = "ssh", value_name = "HOST", value_parser = pair_ssh_arg)]
     pub ssh: String,
-    /// The tidepack binary on the host (default: tidepack on its PATH)
+    /// The tidepack binary on the host (default: found on its PATH or in the usual install folders)
     #[arg(long = "remote-bin", value_name = "PATH")]
     pub remote_bin: Option<String>,
     /// Enroll only if the host offers exactly this public recipient

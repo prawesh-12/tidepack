@@ -18,7 +18,8 @@ use tidepack_transport::proto::{
     encode_ids,
 };
 use tidepack_transport::url::{
-    ConnectOptions, RemoteUrl, key_show_argv, key_show_argv_existing, shell_quote, ssh_argv,
+    ConnectOptions, FIND_TIDEPACK, RemoteUrl, key_show_argv, key_show_argv_existing, shell_quote,
+    ssh_argv,
 };
 use tidepack_transport::{PushOptions, Remote, ServeOptions, SyncError, push, serve};
 use tokio::io::AsyncReadExt;
@@ -611,6 +612,7 @@ fn ssh_command_table() {
 #[test]
 fn key_show_argv_table() {
     type Row<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Vec<&'a str>);
+    let find_key_show = format!("sh -c '{FIND_TIDEPACK}' tidepack key show --json");
     let rows: Vec<Row> = vec![
         (
             "ssh://devbox",
@@ -626,7 +628,7 @@ fn key_show_argv_table() {
                 "StrictHostKeyChecking=yes",
                 "devbox",
                 "--",
-                "tidepack key show --json",
+                &find_key_show,
             ],
         ),
         (
@@ -671,7 +673,7 @@ fn key_show_argv_table() {
             .collect();
     assert_eq!(
         existing.last().map(String::as_str),
-        Some("tidepack key show --existing-only --json")
+        Some(format!("sh -c '{FIND_TIDEPACK}' tidepack key show --existing-only --json").as_str())
     );
     for (url, remote_bin) in [
         ("ssh://devbox/srv/store", None),
@@ -705,6 +707,66 @@ fn ssh_quotes_paths_with_spaces_and_quotes() {
             .unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), path);
     }
+}
+
+/// The remote command, run the way sshd runs it (`sh -c '<command>'`)
+/// under the short `PATH` non-interactive ssh gets: it finds a
+/// script-installed `tidepack` in `~/.cargo/bin`, prefers one on `PATH`,
+/// passes the arguments through intact, and exits 127 when none exists.
+#[test]
+fn remote_command_finds_tidepack_off_path() {
+    let env = tidepack_testkit::TestEnv::new();
+    let home = env.root.path().join("home");
+    let cargo_bin = home.join(".cargo/bin");
+    let on_path = env.root.path().join("on-path");
+    fs::create_dir_all(&cargo_bin).unwrap();
+    fs::create_dir_all(&on_path).unwrap();
+    for (dir, name) in [(&cargo_bin, "cargo"), (&on_path, "path")] {
+        let fake = dir.join("tidepack");
+        fs::write(&fake, format!("#!/bin/sh\nprintf '{name}:%s|' \"$@\"\n")).unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let url = RemoteUrl::parse("ssh://devbox/srv/my store").unwrap();
+    let argv = ssh_argv(&url, &ConnectOptions::default()).unwrap();
+    let remote_command = argv.last().unwrap();
+    let run = |path: String| {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(remote_command)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
+
+    let found = run("/usr/bin:/bin".to_owned());
+    assert_eq!(
+        String::from_utf8_lossy(&found.stdout),
+        "cargo:serve|cargo:--stdio|cargo:--root|cargo:/srv/my store|"
+    );
+    let preferred = run(format!("{}:/usr/bin:/bin", on_path.display()));
+    assert!(
+        String::from_utf8_lossy(&preferred.stdout).starts_with("path:serve|"),
+        "{preferred:?}"
+    );
+    fs::remove_file(cargo_bin.join("tidepack")).unwrap();
+    // The machine-wide places are real paths; a machine with tidepack
+    // installed there has nothing missing to test.
+    let system_wide = [
+        "/home/linuxbrew/.linuxbrew/bin/tidepack",
+        "/opt/homebrew/bin/tidepack",
+        "/usr/local/bin/tidepack",
+    ];
+    if system_wide.iter().any(|path| Path::new(path).exists()) {
+        return;
+    }
+    let missing = run("/usr/bin:/bin".to_owned());
+    assert_eq!(missing.status.code(), Some(127));
+    assert_eq!(
+        String::from_utf8_lossy(&missing.stderr),
+        "tidepack: command not found\n"
+    );
 }
 
 /// Each way an ssh connection fails before `serve` answers gets its own
