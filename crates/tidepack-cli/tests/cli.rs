@@ -1924,17 +1924,20 @@ fn doctor_warns_on_stale_remote_gc() {
 fn rekey_keeps_every_kept_snapshot() {
     let env = TestEnv::new();
     let ws = workspace(&env);
+    let url = format!("file://{}", env.root().join("remote").display());
+    ok(&env, &ws, &["remote", "add", "store", &url]);
     fs::write(ws.join("src/main.rs"), b"fn main() { v1(); }\n").unwrap();
     ok(&env, &ws, &["snap", "-m", "first"]);
     fs::write(ws.join("src/main.rs"), b"fn main() { v2(); }\n").unwrap();
     ok(&env, &ws, &["snap", "-m", "second"]);
-    let url = format!("file://{}", env.root().join("remote").display());
-    ok(&env, &ws, &["remote", "add", "store", &url]);
     ok(&env, &ws, &["push"]);
     let old_id = repo_id_of(&ws);
 
     let report = json(&env, &ws, &["rekey"]);
-    assert_eq!(report["snapshots_copied"], 3, "initial, first and second");
+    assert_eq!(
+        report["snapshots_copied"], 4,
+        "initial, the remote settings, first and second"
+    );
     assert_eq!(report["old_repository"], old_id.to_string());
     assert_ne!(report["new_repository"], old_id.to_string());
     assert_eq!(report["remotes_pushed"], serde_json::json!(["store"]));

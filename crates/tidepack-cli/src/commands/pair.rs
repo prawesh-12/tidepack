@@ -367,6 +367,7 @@ pub fn run(context: &Context, args: PairArgs) -> Result<()> {
 
     // Re-read the config before replacing anything in it.
     let fresh = config::discover(&context.start_dir()?)?;
+    let mut added_remote = false;
     match fresh.config.remotes.get(&args.name) {
         Some(section) => {
             let existing = RemoteUrl::parse(&section.url).map_err(|error| {
@@ -386,6 +387,7 @@ pub fn run(context: &Context, args: PairArgs) -> Result<()> {
             }
         }
         None => {
+            added_remote = true;
             config::add_remote(
                 &fresh.root.join(CONFIG_FILE),
                 context.paths.state_dir(),
@@ -414,6 +416,10 @@ pub fn run(context: &Context, args: PairArgs) -> Result<()> {
             "paired '{}': finished setup with key {key_id} and remote {canonical_url}",
             args.name
         ));
+    }
+    if added_remote {
+        let saved = super::snapshots::save_settings_edit(context, &format!("pair {}", args.name));
+        super::sync::report_settings_snapshot(out, saved);
     }
     out.line(format!("next: tidepack ready {}", args.name));
     out.json(&json!({

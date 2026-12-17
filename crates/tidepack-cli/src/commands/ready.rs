@@ -45,6 +45,17 @@ enum Owner {
     Unknown,
 }
 
+impl RemoteFacts {
+    /// "owned by laptop" when the ref names its owner, else the
+    /// owner's generic phrase.
+    fn owner_phrase(&self) -> String {
+        match (&self.owner, &self.owner_name) {
+            (Owner::Other, Some(name)) => format!("owned by {name}"),
+            (owner, _) => owner.phrase().to_owned(),
+        }
+    }
+}
+
 impl Owner {
     fn as_str(self) -> &'static str {
         match self {
@@ -72,6 +83,9 @@ struct RemoteFacts {
     version: Option<u64>,
     fence: Option<u64>,
     owner: Owner,
+    /// The owning machine's name as the ref records it, when another
+    /// machine owns it.
+    owner_name: Option<String>,
     reason: Option<&'static str>,
     detail: Option<String>,
     record_changed: bool,
@@ -285,7 +299,7 @@ fn list_sessions(context: &Context, opened: &Opened, cursor: Option<&str>) -> Re
     let out = &context.out;
     for row in &page {
         let when = match row.last_write_ms {
-            Some(ms) => output::utc(ms)[11..16].to_string(),
+            Some(ms) => format!("{} UTC", &output::utc(ms)[11..16]),
             None => "unknown".to_string(),
         };
         out.line(format!(
@@ -479,6 +493,7 @@ fn classify_remote(
         version,
         fence,
         owner,
+        owner_name: None,
         reason,
         detail,
         record_changed,
@@ -531,7 +546,7 @@ fn classify_remote(
                 }
             };
             let (remote_state, reason, detail) = classified;
-            Ok(base(
+            let mut facts = base(
                 remote_state,
                 fields.0,
                 fields.1,
@@ -540,7 +555,11 @@ fn classify_remote(
                 reason,
                 detail,
                 record_changed,
-            ))
+            );
+            if owner == Owner::Other {
+                facts.owner_name.clone_from(&state.owner_name);
+            }
+            Ok(facts)
         }
     }
 }
@@ -727,8 +746,13 @@ impl Readiness {
             .remote
             .as_ref()
             .map_or("", |remote| remote.name.as_str());
+        let owner = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.owner_name.as_deref())
+            .unwrap_or("another machine");
         format!(
-            "another machine owns this work now, so a handoff from here is refused; hand it back \
+            "{owner} owns this work now, so a handoff from here is refused; hand it back \
              from there (`tidepack handoff {name}`), then `tidepack resume` here. If that machine \
              is gone for good: `tidepack take {name} --force`"
         )
@@ -883,6 +907,7 @@ impl Readiness {
                 "run `tidepack ready` again; the snapshot changed while it was being checked"
                     .to_string()
             }
+            _ if self.owned_elsewhere() => self.owned_elsewhere_line(),
             _ => "nothing to do; the remote has this snapshot".to_string(),
         }
     }
@@ -988,7 +1013,7 @@ fn remote_state_str(state: RemoteState) -> &'static str {
 
 fn remote_line(remote: &RemoteFacts, observed_at_ms: u64) -> String {
     // output::utc is "YYYY-MM-DD HH:MM:SS UTC"; the clock time is chars 11..19.
-    let checked = &output::utc(observed_at_ms)[11..19];
+    let checked = format!("{} UTC", &output::utc(observed_at_ms)[11..19]);
     let suffix = if remote.record_changed {
         " (updated this machine's record of the remote ref)"
     } else {
@@ -1002,13 +1027,13 @@ fn remote_line(remote: &RemoteFacts, observed_at_ms: u64) -> String {
             remote.name,
             short.as_deref().unwrap_or_default(),
             remote.fence.unwrap_or_default(),
-            remote.owner.phrase()
+            remote.owner_phrase()
         ),
         RemoteState::Behind => format!(
             "{}: behind (has {}, an older snapshot; {}), checked {checked}",
             remote.name,
             short.as_deref().unwrap_or_default(),
-            remote.owner.phrase()
+            remote.owner_phrase()
         ),
         RemoteState::Ahead => format!(
             "{}: ahead (has {}; inspect before handing off), checked {checked}",

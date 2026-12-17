@@ -283,8 +283,15 @@ fn killed_transport_push_resumes() {
         &["remote", "add", "devbox", "ssh://devbox"],
         None,
     );
+    // Both remotes before any push, so both get the same head.
+    ok(
+        &laptop,
+        &ws,
+        &["remote", "add", "fresh", "ssh://fresh"],
+        None,
+    );
     let cut = fake_ssh(&devbox, "ssh-cut", Some(3 << 20));
-    let output = run(&laptop, &ws, &["push"], Some(&cut));
+    let output = run(&laptop, &ws, &["push", "devbox"], Some(&cut));
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -298,15 +305,9 @@ fn killed_transport_push_resumes() {
     assert!(landed > 0, "nothing landed before the cut");
 
     let ssh = fake_ssh(&devbox, "ssh", None);
-    let resumed = json(&laptop, &ws, &["push"], Some(&ssh));
+    let resumed = json(&laptop, &ws, &["push", "devbox"], Some(&ssh));
     // The same push to an empty remote, for comparison.
     let fresh_ssh = fake_ssh(&fresh, "ssh", None);
-    ok(
-        &laptop,
-        &ws,
-        &["remote", "add", "fresh", "ssh://fresh"],
-        None,
-    );
     let full = json(&laptop, &ws, &["push", "fresh"], Some(&fresh_ssh));
     let sent = resumed["bytes_sent"].as_u64().unwrap();
     let full_bytes = full["bytes_sent"].as_u64().unwrap();

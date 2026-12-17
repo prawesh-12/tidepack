@@ -11,6 +11,23 @@ version interoperate.
 
 ## [Unreleased]
 
+### Fixed
+
+- `resume` with no `--from`, in a workspace with more than one remote
+  (such as a backup remote next to the devbox), took the first remote
+  that held the work and could refuse with "local ref 'main' is not at
+  the selected snapshot". It now picks the remote the latest handoff
+  went through.
+- `ready` no longer says "nothing to do" when the remote matches but
+  another machine owns the work; it says how to get it back.
+- `gc`, `rekey` and `doctor` say "1 pack" and "2 packs", not "pack(s)".
+- `remote add`, `remote remove` and `pair` save their edit to
+  `.tidepack.toml` as a snapshot when it is the only change, so `push`
+  sends it and `ready` no longer shows "1 local change" right after a
+  push.
+- `ready` and `handoff --prepare` mark clock times as UTC, and `ready`
+  names the machine that owns the work instead of "another machine".
+
 ## [0.3.2] - 2026-12-17
 
 ### Fixed

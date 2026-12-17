@@ -145,8 +145,8 @@ pub fn gc_command(context: &Context, args: GcArgs) -> Result<()> {
             }) {
                 Ok(report) => {
                     out.line(format!(
-                        "remote {name}: {} pack(s) deleted, {} kept, {} freed",
-                        report.deleted.len(),
+                        "remote {name}: {} deleted, {} kept, {} freed",
+                        output::counted(report.deleted.len() as u64, "pack", "packs"),
                         report.kept.len(),
                         output::bytes(report.bytes_freed)
                     ));
@@ -161,8 +161,11 @@ pub fn gc_command(context: &Context, args: GcArgs) -> Result<()> {
         out.json(&json!({ "remotes": reports, "failures": failures }));
         if failures > 0 {
             return Err(Hinted::error(
-                format!("{failures} remote(s) could not be cleaned"),
-                "fix the named remote(s) and run `tidepack gc --all-remotes` again",
+                format!(
+                    "{} could not be cleaned",
+                    output::counted(failures as u64, "remote", "remotes")
+                ),
+                "fix the named remotes and run `tidepack gc --all-remotes` again",
             ));
         }
         return Ok(());
@@ -267,8 +270,8 @@ fn remote_json(name: &str, report: &RemoteGcReport) -> Value {
 
 fn print_remote_report(out: &output::Out, name: &str, report: &RemoteGcReport) {
     out.line(format!(
-        "remote {name}: {} pack(s) marked, {} deleted ({} freed), {} kept",
-        report.marked.len(),
+        "remote {name}: {} marked, {} deleted ({} freed), {} kept",
+        output::counted(report.marked.len() as u64, "pack", "packs"),
         report.deleted.len(),
         output::bytes(report.bytes_freed),
         report.kept.len()
@@ -383,8 +386,8 @@ fn delete_repo(
         out.line(format!("deleted repository {old_id} from {name}"));
     } else {
         out.line(format!(
-            "repository {old_id} on {name}: {} pack(s) deleted, {} kept",
-            report.deleted.len(),
+            "repository {old_id} on {name}: {} deleted, {} kept",
+            output::counted(report.deleted.len() as u64, "pack", "packs"),
             report.kept.len()
         ));
         for (pack, why) in &report.kept {
@@ -787,10 +790,10 @@ pub fn rekey_command(context: &Context, args: RekeyArgs) -> Result<()> {
     }
 
     out.line(format!(
-        "rekeyed '{old_id}' -> '{new_id}': {} snapshot(s) rewritten, {} recipient(s) kept; \
+        "rekeyed '{old_id}' -> '{new_id}': {} rewritten, {} kept; \
          the old store stays in place until you delete it after the grace period",
-        copied.len(),
-        kept.len()
+        output::counted(copied.len() as u64, "snapshot", "snapshots"),
+        output::counted(kept.len() as u64, "recipient", "recipients")
     ));
     out.json(&json!({
         "old_repository": old_id.to_string(),

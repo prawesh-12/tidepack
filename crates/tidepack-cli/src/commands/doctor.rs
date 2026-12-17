@@ -160,7 +160,10 @@ pub fn run(context: &Context, args: DoctorArgs) -> Result<()> {
         .count();
     if failed > 0 {
         return Err(Hinted::error(
-            format!("{failed} check(s) failed"),
+            format!(
+                "{} failed",
+                crate::output::counted(failed as u64, "check", "checks")
+            ),
             "each failing line has a hint",
         ));
     }

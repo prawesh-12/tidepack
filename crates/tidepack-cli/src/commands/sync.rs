@@ -59,7 +59,14 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
                 remote_bin.as_deref(),
             )?;
             out.line(format!("added remote {name}: {parsed}"));
-            out.json(&json!({ "name": name, "url": parsed.to_string() }));
+            let saved =
+                super::snapshots::save_settings_edit(context, &format!("add remote {name}"));
+            report_settings_snapshot(out, saved);
+            out.json(&json!({
+                "name": name,
+                "url": parsed.to_string(),
+                "snapshot": saved.map(|id| id.to_string()),
+            }));
         }
         RemoteCommand::List => {
             let mut list = Vec::new();
@@ -84,10 +91,23 @@ pub fn remote(context: &Context, command: RemoteCommand) -> Result<()> {
             }
             config::remove_remote(&file, context.paths.state_dir(), &name)?;
             out.line(format!("removed remote {name}"));
-            out.json(&json!({ "removed": name }));
+            let saved =
+                super::snapshots::save_settings_edit(context, &format!("remove remote {name}"));
+            report_settings_snapshot(out, saved);
+            out.json(&json!({ "removed": name, "snapshot": saved.map(|id| id.to_string()) }));
         }
     }
     Ok(())
+}
+
+/// Say which snapshot saved a settings edit, when one did.
+pub(crate) fn report_settings_snapshot(out: &output::Out, saved: Option<ObjectId>) {
+    if let Some(id) = saved {
+        out.line(format!(
+            "saved the change to {CONFIG_FILE} as snapshot {}",
+            output::short(&id)
+        ));
+    }
 }
 
 pub(crate) fn check_remote_name(name: &str) -> Result<()> {

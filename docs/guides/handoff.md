@@ -126,7 +126,7 @@ tidepack resume shop-api --launch         # resume, then start the agent
   - A full repository id must match a repository under that remote exactly, even when only one is there. A copied command can never pick a different workspace that shares the same root.
   - A workspace name or an id prefix that matches only one repository also works where this machine can open the store. Several matches are listed with their ids.
 - **Without `--from`,** it searches this machine's stores by workspace name or repository id prefix.
-  - If the workspace you run it in, or any remote this store has synced with, holds the ref, that remote is the source of truth.
+  - If the workspace you run it in, or any remote this store has synced with, holds the ref, that remote is the source of truth. When several do, such as a backup remote next to the one you hand off through, the one the latest handoff went through wins.
   - Otherwise this machine's own store is the source. That is the case when the machine you resume on *is* the SSH remote.
   - Several matches are listed with their ids. Name one to choose.
 
