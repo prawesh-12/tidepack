@@ -41,3 +41,5 @@ An ADR (architecture decision record) is a short page that records one design de
 | [0027](0027-failed-json-commands-print-an-error-object.md) | A failed `--json` command prints one error object | Accepted |
 | [0028](0028-release-in-this-machines-own-store.md) | A machine that is the remote can release in its own store | Accepted |
 | [0029](0029-a-store-never-lowers-its-own-fence.md) | A store never lowers its own fence | Accepted |
+| [0030](0030-one-command-setup-and-updates.md) | One command sets up a workspace, and updates go through the installer | Accepted |
+| [0031](0031-undo-goes-back-and-restore-saves-after.md) | `undo` goes back one saved state, and `restore` saves the folder after it changes | Accepted |

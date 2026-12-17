@@ -966,6 +966,91 @@ pub fn record_hook_observation(
     )
 }
 
+/// One checkout's undo position: the snapshot `undo` last restored the
+/// folder to, and the head that restore left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoEntry {
+    pub path_b64: String,
+    pub at: String,
+    pub head: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoFile {
+    pub v: u32,
+    pub kind: String,
+    pub repo_id: String,
+    pub machine_id: String,
+    pub entries: Vec<UndoEntry>,
+}
+
+const UNDO_NAME: &str = "undo.json";
+
+fn read_undo_file(paths: &Paths, repo_id: &RepoId, machine_id: &str) -> Result<Option<UndoFile>> {
+    let Some(file) = read_record::<UndoFile>(paths, "undo", repo_id, UNDO_NAME)? else {
+        return Ok(None);
+    };
+    check_envelope(
+        &record_display_path(paths, "undo", repo_id, UNDO_NAME),
+        file.v,
+        &file.kind,
+        &file.repo_id,
+        &file.machine_id,
+        &EnvelopeExpect {
+            kind: "undo",
+            repo_id,
+            machine_id,
+            hint: "remove that file; it only records how far `tidepack undo` has gone",
+        },
+    )?;
+    Ok(Some(file))
+}
+
+/// The undo position recorded for one checkout. Best effort: a missing
+/// or unreadable record is `None`, and `undo` then goes back from the
+/// head instead.
+pub fn read_undo_point(
+    paths: &Paths,
+    repo_id: &RepoId,
+    machine_id: &str,
+    path_b64: &str,
+) -> Option<UndoEntry> {
+    read_undo_file(paths, repo_id, machine_id)
+        .ok()
+        .flatten()?
+        .entries
+        .into_iter()
+        .find(|entry| entry.path_b64 == path_b64)
+}
+
+/// Record one checkout's undo position: replace its entry, keep at most
+/// the newest 16, write without fsync. A record that does not read back
+/// cleanly is replaced, since it holds nothing but this position.
+pub fn record_undo_point(
+    paths: &Paths,
+    repo_id: &RepoId,
+    machine_id: &str,
+    entry: UndoEntry,
+) -> Result<()> {
+    let mut file = read_undo_file(paths, repo_id, machine_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| UndoFile {
+            v: 1,
+            kind: "undo".to_string(),
+            repo_id: repo_id.to_string(),
+            machine_id: machine_id.to_string(),
+            entries: Vec::new(),
+        });
+    file.entries.retain(|old| old.path_b64 != entry.path_b64);
+    file.entries.push(entry);
+    while file.entries.len() > 16 {
+        file.entries.remove(0);
+    }
+    write_record(paths, "undo", repo_id, UNDO_NAME, &file, false)
+}
+
 /// Directory flags for every private-state traversal: no following
 /// symlinks at any component below the state root.
 const STATE_DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY

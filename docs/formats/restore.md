@@ -48,6 +48,26 @@ A restore killed mid-write can leave temp files behind. The scanner always skips
 
 Owner, setuid, setgid and sticky bits are never restored. Hard links come back as separate files.
 
+## After a restore
+
+A plain `restore` (and `undo`, which uses it) saves the folder twice:
+
+1. **Before** any change, as `auto: before restore to <short id>`. If the folder already matches the newest snapshot, nothing new is saved and that snapshot is reported. This is the `saved` id, and `tidepack restore <saved>` undoes the restore.
+2. **After** the restore, as `restored <short id>`, so the newest snapshot always matches the folder. The next snapshot, a hook's included, then has the restored state as its parent. If this save fails, the restore still stands and a warning says to run `tidepack snap`.
+
+## Undo
+
+`tidepack undo` restores one of these:
+
+| Folder | Target |
+|---|---|
+| Differs from the newest snapshot | The newest snapshot |
+| Matches the newest snapshot | The nearest log ancestor of where the folder logically is whose root tree differs from that position's root tree |
+
+Where the folder logically is: the newest snapshot, unless an earlier undo's `restored` snapshot is the newest or sits behind it with only same-tree snapshots in between (such as hook snapshots of turns that changed no files). Then it is the snapshot that undo went to, read from the local [undo record](local-state.md#undo-records). Same-tree snapshots are skipped so that every undo changes files. The walk is bounded at 1000 snapshots.
+
+With no such ancestor, `undo` exits 1 and changes nothing. A lost undo record is safe: the next undo goes back from the newest snapshot, which is the state the last undo saved.
+
 ## Guarded restore (`resume` into an existing destination)
 
 `tidepack resume` replaces a folder a second machine's snapshot is about to claim, so its restore is guarded in a way a plain `restore` is not. The guard binds to a **baseline**: the snapshot saved from the destination just before the pull (`NoChanges` head or the new snapshot's id, on the destination's own ref or its side ref), the destination's checkout row, its raw path, the folder's directory identity (device and inode), and the scan rules. A brand-new or empty target binds as *absent* or *empty* instead: no in-scope path may exist.

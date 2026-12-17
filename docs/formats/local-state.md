@@ -1,6 +1,6 @@
 # Local workflow state
 
-Small private records that live only on this machine: pairing bindings, reviewed-transfer records, and hook-observation records. They are plain JSON, never sealed and never sent anywhere ([ADR 0023](../adr/0023-local-workflow-state-is-plain-json.md)): this machine is trusted, these files hold only data already stored unencrypted here, and they sit outside every workspace so no snapshot or push can carry them. A record is this machine's memory of what happened — historical evidence, never authority over a remote.
+Small private records that live only on this machine: pairing bindings, reviewed-transfer records, hook-observation records and undo positions. They are plain JSON, never sealed and never sent anywhere ([ADR 0023](../adr/0023-local-workflow-state-is-plain-json.md)): this machine is trusted, these files hold only data already stored unencrypted here, and they sit outside every workspace so no snapshot or push can carry them. A record is this machine's memory of what happened — historical evidence, never authority over a remote.
 
 ## Common envelope
 
@@ -9,13 +9,13 @@ Every file is one JSON object with these fields, and no others:
 | Field | Meaning |
 |---|---|
 | `v` | Format version. Currently `1`; operation (send) records may be `2` when they carry `policy_digest`, or `3` when they also carry `pairing_fingerprint`. Receive records are `2`. |
-| `kind` | Record type: `pairing`, `operation`, or `hook_health`. |
+| `kind` | Record type: `pairing`, `operation`, `hook_health`, or `undo`. |
 | `repo_id` | The repository the record belongs to (32 lower-case hex). |
 | `machine_id` | The machine that wrote it, from `machine.toml`. |
 
 The reader rejects an unknown `v`, a wrong `kind`, or a `repo_id` or `machine_id` that differs from the file's path or this machine, with an `error:` and `hint:` naming the file (exit 1). It never acts on a partly parsed file, and a symlink in place of the file is refused without touching its target.
 
-Directories are mode `0700` and files `0600`, traversed descriptor-relatively with no symlink following at any component below the state root; pre-existing loose modes inside the root are tightened on open, ancestors above it are never touched. Pairing and operation records are durable: temp file in the same directory, drained, file-synced, renamed over the target, directory synced (each newly created directory is synced into its parent as it appears). Hook-health records are the one exception: temp file plus rename without fsync, explicitly best-effort — a crash may lose the last observation, never more. A record holds compact metadata only: no transcript text, prompts, private keys, passphrases, diagnostics, or — for pairing — anything beyond the public recipient described below.
+Directories are mode `0700` and files `0600`, traversed descriptor-relatively with no symlink following at any component below the state root; pre-existing loose modes inside the root are tightened on open, ancestors above it are never touched. Pairing and operation records are durable: temp file in the same directory, drained, file-synced, renamed over the target, directory synced (each newly created directory is synced into its parent as it appears). Hook-health and undo records are the exceptions: temp file plus rename without fsync, explicitly best-effort — a crash may lose the last observation, never more. A record holds compact metadata only: no transcript text, prompts, private keys, passphrases, diagnostics, or — for pairing — anything beyond the public recipient described below.
 
 ## Pairing records
 
@@ -87,3 +87,15 @@ Path: `$TIDEPACK_STATE_DIR/hook-health/<repo_id>/<agent>.json` (`<agent>` is `cl
 | `snapshot` | The snapshot created, 64 lower-case hex, or `null`. |
 
 The newest entry for a checkout replaces its previous one; the oldest entries are dropped past 16. Writes are temp file plus rename without fsync: two hooks racing may lose one observation, which is acceptable — failure to record degrades to unknown and never changes the hook's exit status or silence. No raw stdin, cwd text, prompts, or response text is stored. An absent or unreadable record is unknown evidence, never proof a hook did or did not run.
+
+## Undo records
+
+Path: `$TIDEPACK_STATE_DIR/undo/<repo_id>/undo.json`, envelope `kind = "undo"`. One bounded file per repository holds up to 16 entries, one per checkout, each `{"path_b64", "at", "head"}`:
+
+| Field | Meaning |
+|---|---|
+| `path_b64` | The checkout folder, base64 of its raw bytes. |
+| `at` | The snapshot the last `undo` restored this checkout to, 64 lower-case hex. |
+| `head` | The newest snapshot that restore left (its `restored` snapshot), 64 lower-case hex. |
+
+`undo` uses an entry only while `head` is the newest snapshot, or every snapshot after it has the same files. A snapshot with different files makes the entry stale. The newest entry for a checkout replaces its previous one, and the oldest entries are dropped past 16. Unlike the other records, a missing, unreadable or mismatched undo record is never an error: `undo` treats it as absent and replaces it on its next write. It only decides how far back the next undo goes (see [restore](restore.md#undo)), and every restore saves the folder first, so losing it loses no work.

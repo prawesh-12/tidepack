@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::{Value, json};
 use tidepack_core::{Entry, ObjectId};
-use tidepack_engine::{SnapMethod, SnapOptions, SnapOutcome};
+use tidepack_engine::{SideRef, SnapMethod, SnapOptions, SnapOutcome};
 use tidepack_restore::{DiffOptions, diff_with_folder};
 use tidepack_scan::{ExcludeReason, ScanWarning, scan};
 use tidepack_store::SnapshotRow;
@@ -124,40 +124,7 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
             side_ref,
             warnings,
         } => {
-            for warning in &warnings {
-                out.warn(match warning {
-                    ScanWarning::Unreadable { path, error } => format!(
-                        "could not read {}; left out of this snapshot ({error})",
-                        output::path(path)
-                    ),
-                    ScanWarning::Special { path, kind } => {
-                        format!("skipped {kind} {}; not captured", output::path(path))
-                    }
-                    ScanWarning::MountPoint { path } => format!(
-                        "did not walk into {} (another filesystem); left out of this snapshot",
-                        output::path(path)
-                    ),
-                });
-            }
-            if let Some(side) = &side_ref {
-                out.warn(match &side.owner_name {
-                    Some(owner) => format!(
-                        "this workspace was handed off to {}; saved as {}",
-                        output::path(owner.as_bytes()),
-                        side.name.as_str()
-                    ),
-                    None => format!(
-                        "this workspace was handed off; saved as {}",
-                        side.name.as_str()
-                    ),
-                });
-            }
-            for path in &stats.unstable {
-                out.warn(format!(
-                    "{} kept changing while read; left out of this snapshot",
-                    output::path(path)
-                ));
-            }
+            report_capture_warnings(out, &warnings, side_ref.as_ref(), &stats.unstable);
             out.line(format!(
                 "snapshot {} ({} files read, {} new)",
                 output::short(&id),
@@ -196,6 +163,50 @@ pub fn snap(context: &Context, args: SnapArgs) -> Result<()> {
     }
     out.json(&report);
     Ok(())
+}
+
+/// Tell the user what a new snapshot left out or where it went instead
+/// of its ref: shared by `snap` and the first snapshot `init` takes.
+pub(crate) fn report_capture_warnings(
+    out: &output::Out,
+    warnings: &[ScanWarning],
+    side_ref: Option<&SideRef>,
+    unstable: &[Vec<u8>],
+) {
+    for warning in warnings {
+        out.warn(match warning {
+            ScanWarning::Unreadable { path, error } => format!(
+                "could not read {}; left out of this snapshot ({error})",
+                output::path(path)
+            ),
+            ScanWarning::Special { path, kind } => {
+                format!("skipped {kind} {}; not captured", output::path(path))
+            }
+            ScanWarning::MountPoint { path } => format!(
+                "did not walk into {} (another filesystem); left out of this snapshot",
+                output::path(path)
+            ),
+        });
+    }
+    if let Some(side) = side_ref {
+        out.warn(match &side.owner_name {
+            Some(owner) => format!(
+                "this workspace was handed off to {}; saved as {}",
+                output::path(owner.as_bytes()),
+                side.name.as_str()
+            ),
+            None => format!(
+                "this workspace was handed off; saved as {}",
+                side.name.as_str()
+            ),
+        });
+    }
+    for path in unstable {
+        out.warn(format!(
+            "{} kept changing while read; left out of this snapshot",
+            output::path(path)
+        ));
+    }
 }
 
 fn row_json(row: &SnapshotRow) -> Value {
