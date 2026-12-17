@@ -668,9 +668,10 @@ fn fixture_home(agent: &str, version: &str) -> PathBuf {
         .join(version)
 }
 
-#[test]
-fn fixture_roundtrip_claude_2_1_337() {
-    let home = fixture_home("claude", "2.1.337");
+/// Export a recorded Claude Code session, import it at a new path, and
+/// check every `cwd` moved to the new path and nothing else changed.
+fn claude_fixture_roundtrip(version: &str, session_file: &str) {
+    let home = fixture_home("claude", version);
     let source = ClaudeAdapter::new(home.clone());
     let ws = Path::new("/home/alice/ws");
     let groups = source.discover(ws).unwrap();
@@ -692,33 +693,38 @@ fn fixture_roundtrip_claude_2_1_337() {
         .join(tidepack_agents::claude::encode_workspace_path(Path::new(
             "/home/bob/shop",
         )));
-    let imported =
-        fs::read_to_string(folder.join("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl")).unwrap();
-    let original = fs::read_to_string(
-        home.join("projects/-home-alice-ws/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl"),
-    )
-    .unwrap();
-    let mut pairs: Vec<(Value, Value)> = imported
-        .lines()
-        .zip(original.lines())
-        .map(|(a, b)| {
-            (
-                serde_json::from_str(a).unwrap(),
-                serde_json::from_str(b).unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(pairs[0].0["cwd"], "/home/bob/shop");
-    assert_eq!(pairs[1].0["cwd"], "/home/bob/shop/sub/dir");
-    for (got, want) in &mut pairs {
+    let imported = fs::read_to_string(folder.join(session_file)).unwrap();
+    let original =
+        fs::read_to_string(home.join("projects/-home-alice-ws").join(session_file)).unwrap();
+    assert_eq!(imported.lines().count(), original.lines().count());
+    let mut moved = 0;
+    for (got, want) in imported.lines().zip(original.lines()) {
+        let mut got: Value = serde_json::from_str(got).unwrap();
+        let mut want: Value = serde_json::from_str(want).unwrap();
+        if let Some(cwd) = want["cwd"].as_str() {
+            let expected = cwd.replacen("/home/alice/ws", "/home/bob/shop", 1);
+            assert_eq!(got["cwd"], expected.as_str());
+            moved += 1;
+        }
         got.as_object_mut().unwrap().remove("cwd");
         want.as_object_mut().unwrap().remove("cwd");
         assert_eq!(got, want, "only cwd may change");
     }
+    assert!(moved >= 2, "the fixture records working folders");
     assert_eq!(
         fs::read(folder.join("memory/MEMORY.md")).unwrap(),
         fs::read(home.join("projects/-home-alice-ws/memory/MEMORY.md")).unwrap()
     );
+}
+
+#[test]
+fn fixture_roundtrip_claude_2_1_337() {
+    claude_fixture_roundtrip("2.1.337", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl");
+}
+
+#[test]
+fn fixture_roundtrip_claude_2_1_351() {
+    claude_fixture_roundtrip("2.1.351", "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff.jsonl");
 }
 
 #[test]

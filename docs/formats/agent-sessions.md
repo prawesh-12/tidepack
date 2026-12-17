@@ -82,7 +82,7 @@ Destination conflicts are classified before claiming (create, identical, strict-
 
 ## Unknown formats and versions
 
-Agent formats are internal to each agent and change between versions; fixtures in `crates/tidepack-agents/tests/fixtures/agents/` pin the recorded shapes (Claude Code 2.1.337 and Codex 0.174.0).
+Agent formats are internal to each agent and change between versions; fixtures in `crates/tidepack-agents/tests/fixtures/agents/` pin the recorded shapes (Claude Code 2.1.337 and 2.1.351, Codex 0.174.0).
 
 - Agent not installed on the importing machine: files are imported anyway (the user may install it later), with a warning.
 - Version not in the fixtures but the known-format check passes: paths are rewritten, with an "untested version" warning.

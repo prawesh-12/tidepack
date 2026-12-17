@@ -96,7 +96,7 @@ impl AgentKind {
     /// Session versions whose format has a fixture in this repository.
     pub fn known_versions(&self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &["2.1.332", "2.1.337"],
+            Self::Claude => &["2.1.332", "2.1.337", "2.1.351"],
             Self::Codex => &["0.172.0", "0.174.0"],
         }
     }
