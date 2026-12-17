@@ -1,51 +1,81 @@
 # Automatic snapshots from agent hooks
 
-Snapshot at the end of every agent turn, so every state you might want back exists. Take a baseline snapshot first (`tidepack snap` before the agent starts): `@-1` names the parent of the newest snapshot, so after one captured turn `tidepack restore @-1` returns to that baseline. Without a baseline, the first hook snapshot has no parent to restore to; and if the hook skipped a turn (see `hook.log`), `@-1` spans more than one turn. That includes edits the agent made through its shell, which the agent's own rewind cannot see.
+A hook makes Claude Code or Codex run `tidepack snap` at the end of every agent turn. Every state you might want back is then saved, including files the agent changed through shell commands.
+
+## Install the hook
+
+`tidepack init` adds the hook for each agent that has run on this machine, that is, each agent whose home folder exists (`$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`). It also saves the first snapshot, so the agent's first turn can be undone.
+
+For a workspace made with `init --no-hooks`, by Tidepack 0.3.0 or earlier, or before you first used an agent, run `tidepack init` again. It adds only what is missing. To name one agent:
 
 ```sh
 tidepack hooks install claude
 tidepack hooks install codex
+```
+
+Then let the agent load it:
+
+- **Claude Code:** restart running sessions, so they read the new settings.
+- **Codex:** open Codex, run `/hooks`, and trust the Tidepack hook. Codex skips hooks you haven't trusted.
+
+## Check that it works
+
+End one agent turn, then run:
+
+```sh
 tidepack hooks status
 ```
 
-## What gets installed
+It prints one line per agent and settings file (installed, not installed, or unreadable) and the last thing the hook did in this workspace: saved a snapshot, found no changes, found another snapshot being saved at the same moment, or skipped the turn because the store was busy or an error happened. The same data is in the `recent_events` field of `--json`.
 
-Claude Code (Stop event, defaulting to your personal project settings):
+Installed settings alone don't prove that turns are saved. If no event is recorded, the hook may never have run. An event marked `historical` comes from a hook that is no longer installed. The record format is in [local state](../formats/local-state.md#hook-health-records).
+
+A workspace made by Tidepack 0.3.0 or earlier has no first snapshot. Run `tidepack snap` before the agent starts, or the first turn has nothing to go back to. If the hook skipped a turn, `tidepack undo` goes back over more than one turn. `hook.log` records skipped turns.
+
+## Where the hook goes
+
+| Command | File |
+|---|---|
+| `hooks install claude` | `.claude/settings.local.json` in the workspace. Personal, not shared with your team. |
+| `hooks install claude --shared` | `.claude/settings.json` in the workspace |
+| `hooks install claude --user` | `settings.json` in Claude Code's home (`$CLAUDE_CONFIG_DIR` or `~/.claude`) |
+| `hooks install codex` | `.codex/hooks.json` in the workspace |
+| `hooks install codex --user` | `$CODEX_HOME/hooks.json` (or `~/.codex/hooks.json`) |
+
+For Claude Code, the entry looks like this:
 
 ```json
 {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"tidepack snap --hook claude --quiet","timeout":60}]}]}}
 ```
 
-| Target | File |
-|---|---|
-| `hooks install claude` | `.claude/settings.local.json` in the workspace (personal, not shared) |
-| `hooks install claude --shared` | `.claude/settings.json` in the workspace |
-| `hooks install claude --user` | `<Claude home>/settings.json` (`$CLAUDE_CONFIG_DIR` or `~/.claude`) |
-| `hooks install codex` | `.codex/hooks.json` in the workspace |
-| `hooks install codex --user` | `$CODEX_HOME/hooks.json` (or `~/.codex/hooks.json`) |
+If `tidepack` is not on the agent's `PATH`, the full path of the binary you ran is written instead.
 
-If `tidepack` is not on the agent's `PATH`, the absolute path of the binary you ran `hooks install` with is written instead. Why only `Stop`: it fires when the agent has finished acting, so the folder is consistent; `PostToolUse` fires mid-change many times a turn, and `SessionEnd` has too small a time budget for a big workspace. The hook is not async: the next turn must not start editing while the snapshot is still reading.
+### Why the `Stop` event
 
-After installing for Codex, open Codex and run `/hooks` to review and trust the Tidepack hook; Codex skips untrusted hooks. After installing for Claude Code, restart running Claude sessions so they read the new settings.
+- `Stop` fires when the agent has finished acting, so the folder is in a consistent state.
+- `PostToolUse` fires many times per turn, in the middle of a change.
+- `SessionEnd` gives too little time to save a large workspace.
 
-## Merging is careful
+The hook is not async. The next turn must not start editing while the snapshot is still reading files.
 
-`hooks install` parses the existing settings file and adds Tidepack's handler to `hooks.Stop`, leaving every other hook and setting as it was (key order included). Re-running it changes nothing. A file that is not valid JSON is refused and left untouched. Before the first change, the original bytes are saved once to `<file>.tidepack-bak`. Writes go through a temp file plus rename.
+### Your settings are kept
 
-`hooks uninstall` removes only handlers whose command is Tidepack's, cleaning up containers Tidepack created and leaving the rest as parsed. `hooks status` prints one line per agent and target file: installed, not installed, or file unreadable.
+- `hooks install` adds Tidepack's entry to `hooks.Stop` and leaves every other hook and setting as it was, key order included. Running it again changes nothing.
+- A settings file that isn't valid JSON is refused and left untouched.
+- Before the first change, the original file is saved once to `<file>.tidepack-bak`. Writes go through a temporary file and a rename.
+- `hooks uninstall` removes only Tidepack's entries, and the containers Tidepack created for them.
 
-## Hook health
+## What the hook does
 
-Configuration is not evidence. Alongside the target lines, `hooks status` reports the latest recorded outcome per agent for the current workspace — a captured snapshot, a no-change turn, a ref that kept moving, or a skip (`busy`/`error`) — in human lines and in the `recent_events` JSON field (see [CLI exit codes](../formats/cli-exit-codes.md) and [local state](../formats/local-state.md#hook-health-records)). An event is `historical` when no target for that agent is currently installed. No recorded event means unknown: the hook may never have run, was uninstalled, or its record is absent — `hooks status` never upgrades configuration alone into "turns are captured".
+`tidepack snap --hook <agent>` reads the JSON the agent sends on stdin, which names the working folder and the session. It finds the workspace from that folder and saves a snapshot with the session in it. The snapshot message names both, such as `turn end (claude, session 3b5f9abc)`.
 
-## The hook itself
-
-`tidepack snap --hook <agent>` reads the JSON the agent sends on stdin (working folder, session id), finds the workspace from its `cwd`, and snapshots with the session captured and named in the snapshot message (`turn end (claude, session 3b5f9abc)`). Guarantees:
-
-- It always exits 0 and prints nothing on stdout. Exit code 2, which would block the agent from stopping, is never produced.
-- Outside a Tidepack workspace it exits 0 silently, so a `--user` install is harmless everywhere else.
+- It always exits 0 and prints nothing on stdout. It never exits 2, which would stop the agent from finishing its turn.
+- Outside a Tidepack workspace it does nothing and exits 0, so a `--user` install is harmless in other projects.
 - It waits at most 10 seconds for a busy store, then skips the turn.
-- Errors and timings go to `$TIDEPACK_STATE_DIR/hook.log` (one line each, rotated at 1 MiB keeping one old file). With `--quiet` (as installed), the only stderr output ever is one line on failure: `tidepack: snapshot skipped (see <log path>)`.
-- If this machine no longer owns the ref (after a handoff), the snapshot goes to the side ref, noted in the log.
+- Errors and timings go to `$TIDEPACK_STATE_DIR/hook.log`, one line each. The log rotates at 1 MiB and keeps one old file.
+- With `--quiet`, as installed, the only output is one line on stderr when a turn is skipped: `tidepack: snapshot skipped (see <log path>)`.
+- If this machine no longer owns the work, after a handoff, the snapshot goes to a separate ref, and the log says so.
 
-The per-turn budget is under 300 ms for small changes with a warm stat cache. A rebuild that rewrites a 100 MB binary is the expensive case: on the reference laptop it took 9.5 s, almost all of it chunking, compressing and sealing the new binary (see [benchmark results](../../bench/results/2026-12-06-prawesh-asus-vivobook.md)). Leave such folders out of `[include].ignored` if you don't want them in every turn's snapshot.
+## Cost per turn
+
+A turn with small changes takes under 300 ms once the file-status cache is warm. A rebuild that rewrites a 100 MB binary is the expensive case. On the reference laptop it took 9.5 s, almost all of it spent splitting, compressing, and encrypting the new binary. See the [benchmark results](../../bench/results/2026-12-06-prawesh-asus-vivobook.md). Leave such folders out of `[include] ignored` if you don't need them in every snapshot.

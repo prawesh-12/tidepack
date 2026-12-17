@@ -5,7 +5,7 @@ Tidepack checks every object against its id whenever it reads one, so damage is 
 ## Check
 
 ```sh
-tidepack verify              # index, footers, refs, every tree: quick
+tidepack verify              # quick: the index, refs, and every tree
 tidepack verify --read-data  # also re-reads and checks every byte
 ```
 
@@ -18,7 +18,7 @@ It exits 0 when everything is fine and 4 when something is damaged, so it fits i
 
 Two kinds of line are harmless and don't change the exit code:
 
-- `orphan_pack`: a snapshot was interrupted (killed, crashed, power cut) before it was recorded. The pack holds nothing any snapshot uses; `gc` removes it.
+- `orphan_pack`: a snapshot was interrupted (killed, crashed, power cut) before it was recorded. The pack holds nothing any snapshot uses, and `gc` removes it.
 - `stale_tmp`: a file left in the store's `tmp/` folder by an interrupted write.
 
 ## When something is damaged
@@ -28,9 +28,9 @@ Copy the whole store folder first: `~/.local/share/tidepack/<id>/`, or `$TIDEPAC
 | Report says | Likely cause | What to do |
 |---|---|---|
 | `index_mismatch` | `meta.db` was damaged, restored from an old backup, or edited | `tidepack verify --rebuild-index` |
-| `missing_object` | a pack was deleted, or the index is out of date | `--rebuild-index`; if it's still missing, the pack is gone and must come from another copy of the store |
-| `corrupt_pack`, `corrupt_object` | the disk or something else changed bytes in a pack | fetch the data again from another copy of the store; the other snapshots stay usable |
-| `tampered_ref` | a ref's record was changed or rolled back | don't trust that ref; restore the store from a copy you trust |
+| `missing_object` | a pack was deleted, or the index is out of date | `--rebuild-index`. If it's still missing, the pack is gone and must come from another copy of the store |
+| `corrupt_pack`, `corrupt_object` | the disk or something else changed bytes in a pack | Fetch the data again from another copy of the store. The other snapshots stay usable |
+| `tampered_ref` | a ref's record was changed or rolled back | Don't trust that ref. Restore the store from a copy you trust |
 
 ## Rebuilding the index
 
@@ -48,4 +48,4 @@ checked 3 packs, 120 objects, 5 snapshots, 40 trees, 2 refs
 ok
 ```
 
-The old database is renamed, never deleted. If it still opens, refs, checkouts and remote refs are copied from it. If it doesn't, the newest line of snapshots becomes `main` and any other line becomes `recovered/<id>`: look at them with `tidepack log --all-refs`. The first `snap` afterwards reads every file once, because the stat cache starts empty.
+The old database is renamed, never deleted. If it still opens, refs, checkouts and remote refs are copied from it. If it doesn't, the newest line of snapshots becomes `main`, and any other line becomes `recovered/<id>`. Look at them with `tidepack log --all-refs`. The first `snap` afterwards reads every file once, because the file-status cache starts empty.

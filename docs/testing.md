@@ -65,13 +65,24 @@ A code review of encryption, pairing, handoff, restore and remote input at `d02e
 7. Continue the chat again, and run `tidepack verify`.
 8. Do it once more through an `s3://` remote, with a file of at least 200 MB, and cut the network partway.
 
+## Plugin checks
+
+| Host | Version checked | Package check | Live skill turn |
+|---|---|---|---|
+| Claude Code | 2.1.346 (package), 2.1.347 (live) | `claude plugin validate` passes (author/icon warnings only); the two skills of that release listed as provided | Run in a workspace on Linux, two machines over SSH. Asked "can i close my laptop?", the model loaded `status` by itself and answered no while work was unsaved. `/tidepack:handoff devbox` printed the prepare command and did not run it. The same conversation then continued on the second machine |
+| Claude Code | 2.1.351 | `claude plugin validate .` passes (warnings only). `claude plugin install tidepack --marketplace <checkout>` installs `tidepack@tidepack` with the skills handoff, setup, status, undo, in a disposable `CLAUDE_CONFIG_DIR` | Not run for setup and undo |
+| Codex | 0.178.0 | `codex plugin marketplace add <checkout>` reads `.agents/plugins/marketplace.json`; `codex plugin add tidepack@tidepack` installs 0.3.0; `codex debug prompt-input` lists only the status skill, so setup, undo and handoff stay explicit-only. Disposable `CODEX_HOME` | Not run: no credentials in the disposable home |
+| Codex | 0.177.4 | Merge into the personal marketplace (see Install; the marketplace's own name is used for add/remove, `local` or custom) verified in disposable homes: `codex plugin add tidepack@<name>` installs, `plugin list` shows installed/enabled 0.3.0, replace-folder + re-add updates, `codex plugin remove` removes, and unrelated pre-existing entries survive; model-visible prompt lists the status skill and hides the explicit handoff skill | Pending: a disposable `CODEX_HOME` has no credentials (none were copied), so no live turn was run |
+
+Still pending until someone runs them with an authenticated profile: the Claude status skill outside a workspace, every live Codex turn, and the Codex `/hooks` trust review. The package checks above are from clean profiles.
+
 ## Not tested yet
 
 - **Codex, live.** Its session files are covered by tests with recorded sessions, but no logged-in Codex chat has moved between machines.
 - **A live chat through S3.** The real chat moved over SSH only. S3 carried a recorded one.
 - **macOS as one of the two machines.** The test suites run there; the real journey hasn't.
 - **Cloudflare R2.** S3 was tested with Amazon and MinIO.
-- **The plugin skills in a live chat**, for both agents ([status](guides/claude-code-and-codex.md#version-support-matrix)).
+- **The plugin skills in a live chat**, for both agents ([status](#plugin-checks)).
 - **The full release workflow with its pinned tools.** It runs for the first time on the next release tag.
 - **An outside review of the cryptography.**
 

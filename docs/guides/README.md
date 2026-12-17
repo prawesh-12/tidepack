@@ -1,20 +1,30 @@
 # Guides
 
-Task-focused pages for people using Tidepack. Each one is written when the feature it describes ships.
+Each guide walks through one task. New here? [Install Tidepack](../install.md), then start with [your first undo](first-undo.md). The [user guide](../user-guide.md) covers every command on one page.
 
-| Guide | For | Status |
-|---|---|---|
-| `install.md` | Installing on Linux and macOS | Not written yet |
-| `first-undo.md` | Snapshot, restore, and undoing one agent turn | [Written](first-undo.md) |
-| `check-and-repair.md` | Checking a store for damage and rebuilding its index | [Written](check-and-repair.md) |
-| `parallel-agents.md` | Forking a workspace for a second agent; `tidepack doctor` | [Written](parallel-agents.md) |
-| `agent-hooks.md` | Automatic snapshots from Claude Code and Codex | [Written](agent-hooks.md) |
-| `handoff.md` | Moving a workspace and its agent session to another machine | [Written](handoff.md) |
-| `pairing.md` | Enrolling an SSH compute host as a reader without copying its key | [Written](pairing.md) |
-| `claude-code-and-codex.md` | Installing Tidepack's Claude Code and Codex skills, hook trust, and hook health | [Written](claude-code-and-codex.md) |
-| `remotes.md` | `file://` and `ssh://` remotes, push and pull (`s3://` comes with S3 support) | [Written](remotes.md) |
-| `two-machines.md` | Ownership, side refs and what to do after a conflict | [Written](two-machines.md) |
-| `security.md` | Keys, recovery keys, hardware keys, verifying a download, default excludes and the secret scan | Not written yet |
-| `storage-box.md` | Locking down an SSH storage box (`authorized_keys` forced command, `--read-only`); S3 bucket hardening comes with S3 support | [Written](storage-box.md) |
-| `rekey.md` | Revoking access and upgrading legacy object IDs | [Written](rekey.md) |
-| `gc-and-retention.md` | How old snapshots are forgotten and space is freed | [Written](gc-and-retention.md) |
+## Start
+
+| Guide | What you do |
+|---|---|
+| [Your first undo](first-undo.md) | Save a snapshot, see what changed, and go back |
+| [Claude Code and Codex](claude-code-and-codex.md) | Install the plugins and see what each skill may run |
+| [Agent hooks](agent-hooks.md) | Save a snapshot after every agent turn, and check that it works |
+| [Parallel agents](parallel-agents.md) | Give a second agent its own copy of the folder |
+
+## Move work between machines
+
+| Guide | What you do |
+|---|---|
+| [Move to another machine](handoff.md) | Move the folder and the conversation to another machine, and back |
+| [Pairing](pairing.md) | Let an SSH machine open this workspace without copying keys by hand |
+| [Remotes](remotes.md) | Back up to a folder, an SSH machine, or an S3 bucket |
+| [Two machines, one workspace](two-machines.md) | Understand ownership, and sort out work saved on both machines |
+
+## Look after your data
+
+| Guide | What you do |
+|---|---|
+| [Check and repair](check-and-repair.md) | Find damage in a store and rebuild its index |
+| [Cleanup and retention](gc-and-retention.md) | Forget old snapshots and free space |
+| [Rekey](rekey.md) | Shut out a key that leaked, or upgrade an old store |
+| [A locked-down storage box](storage-box.md) | Limit an SSH key so it can only store Tidepack data |

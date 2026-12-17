@@ -1,6 +1,6 @@
-# Remotes: pushing and pulling over SSH, between folders, and to a bucket
+# Remotes: push and pull over SSH, to a folder, or to a bucket
 
-Send a workspace's snapshots to another machine or a backup disk, and fetch them back. A remote only ever holds encrypted data: it can't read your files, their names or your ref names ([security](../security.md)).
+A remote is another place that holds a copy of the workspace's snapshots: another machine, a backup disk, or an S3 bucket. A remote only ever holds encrypted data. It can't read your files, their names, or your ref names. See [security](../security.md).
 
 ```sh
 tidepack remote add devbox ssh://devbox
@@ -15,18 +15,35 @@ pushed main to devbox: 3 snapshots, 48.2 MiB sent in 4 packs (1931 objects)
 
 | URL | Where the data goes |
 |---|---|
-| `ssh://devbox` | devbox's own Tidepack store (its `~/.local/share/tidepack`), so devbox can use the workspace directly |
-| `ssh://me@devbox:2222/srv/tidepack` | a chosen folder on devbox; `/~/stores` is under your home there |
-| `file:///mnt/backup/tidepack` | a folder on this machine, such as a mounted backup disk |
-| `s3://my-bucket/workspaces` | an S3-compatible bucket and prefix (AWS S3, Cloudflare R2, MinIO, …) |
+| `ssh://devbox` | The devbox's own Tidepack store (its `~/.local/share/tidepack`), so the devbox can use the workspace directly |
+| `ssh://me@devbox:2222/srv/tidepack` | A chosen folder on the devbox. `/~/stores` means `stores` in your home folder there. |
+| `file:///mnt/backup/tidepack` | A folder on this machine, such as a mounted backup disk |
+| `s3://my-bucket/workspaces` | An S3-compatible bucket and prefix, such as AWS S3, Cloudflare R2, or MinIO |
 
-`ssh://` needs nothing set up beyond SSH: `push` runs `tidepack serve --stdio` on the other machine, as git does, so tidepack must be installed there. If it isn't on that machine's `PATH`, say where it is:
+The scp form `devbox:/srv/x` isn't accepted. Write `ssh://devbox/srv/x`.
+
+Manage remotes with `tidepack remote list` and `tidepack remote remove NAME`. Removing a remote deletes nothing on it.
+
+## SSH remotes
+
+An `ssh://` remote needs nothing beyond SSH. Like Git, `push` runs `tidepack serve --stdio` on the other machine, so Tidepack must be installed there. If it isn't on that machine's `PATH`, say where it is:
 
 ```sh
 tidepack remote add devbox ssh://devbox --remote-bin /home/me/.cargo/bin/tidepack
 ```
 
-scp-style `devbox:/srv/x` isn't accepted; write `ssh://devbox/srv/x`.
+### SSH settings
+
+- Tidepack runs `ssh` with `BatchMode=yes`, so it never stops to ask anything.
+- Your `~/.ssh/config` applies as usual: host aliases, keys, ports, and jump hosts.
+- Host-key checking is never turned off. The first time you use a host, run `ssh devbox` once by hand and check the fingerprint.
+- To use another SSH command, set `TIDEPACK_SSH_COMMAND`, as with Git's `GIT_SSH_COMMAND`:
+
+  ```sh
+  TIDEPACK_SSH_COMMAND="ssh -i ~/.ssh/storage_key" tidepack push nas
+  ```
+
+To lock down a machine used only for storage, see [storage box](storage-box.md).
 
 ## Bucket remotes (`s3://`)
 
@@ -35,9 +52,17 @@ tidepack remote add store s3://my-bucket/workspaces
 tidepack push store
 ```
 
-No Tidepack runs anywhere for a bucket remote: your machine talks to the storage service's S3 API directly, over HTTPS, and ref updates are conditional writes (`If-Match`/`If-None-Match`), so two machines pushing at once can't overwrite each other. Exactly one wins. The other gets a conflict. The bucket must support those headers: AWS S3 and Cloudflare R2 do; a server that ignores them is unsafe for Tidepack remotes, and the test suite's conformance check says so plainly.
+No Tidepack runs anywhere for a bucket remote. Your machine talks to the storage service's S3 API directly, over HTTPS.
 
-Credentials come from the environment or AWS's usual config files and credential chain (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, …). Tidepack never reads credentials from `.tidepack.toml`, which snapshots capture. For a local server such as MinIO over plain HTTP, set `AWS_ENDPOINT=http://127.0.0.1:9000` and `TIDEPACK_ALLOW_HTTP=1`; a non-loopback HTTP endpoint is refused. `https://` endpoints need no opt-in.
+**Two machines can't overwrite each other.** Ref updates are conditional writes (`If-Match` and `If-None-Match`). When two machines push at once, exactly one wins, and the other gets a conflict. The bucket must support those headers. AWS S3 and Cloudflare R2 do. A server that ignores them is unsafe for Tidepack remotes, and the test suite's conformance check says so.
+
+### Credentials
+
+Tidepack reads credentials from the environment and from AWS's usual config files: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, and the rest of the AWS credential chain. It never reads credentials from `.tidepack.toml`, because snapshots capture that file.
+
+For a local server such as MinIO over plain HTTP, set `AWS_ENDPOINT=http://127.0.0.1:9000` and `TIDEPACK_ALLOW_HTTP=1`. Plain HTTP to any other address is refused. `https://` endpoints need no extra setting.
+
+### Access policy
 
 Give each machine only the prefix it needs. A policy limited to the prefix is enough:
 
@@ -52,70 +77,50 @@ Give each machine only the prefix it needs. A policy limited to the prefix is en
 }
 ```
 
-A machine that should only push can be denied `s3:DeleteObject`. Harden the bucket with **versioning** and **Object Lock** (governance mode, retention at least the 24 h gc grace period) so stolen credentials can't erase history permanently; `tidepack doctor --remote store` prints the two `aws s3api` commands that check those settings. The [S3 bucket layout](../formats/s3-layout.md) describes both the original index-object layout and the coordinated layout for new repositories.
+A machine that should only push can be denied `s3:DeleteObject`.
 
-### Moving a layout 1 bucket remote
+### Harden the bucket
 
-Existing prefixes continue to support push, pull, ownership changes, resume
-and GC dry-runs. Current clients require layout 2 for destructive GC and
-repository deletion. Older clients can still write layout 1 directly. If a first layout 1 push
-stopped after creating the config but before uploading the key files,
-retry `tidepack push SOURCE` from the original initialized checkout.
-This restores the wrapped keys and publishes the ref in layout 1. A
-recipient with only that incomplete remote cannot reconstruct the missing
-keys. In layout 2 the initial config includes all wrapped keys atomically.
-A source push can publish a ref after an interrupted initialization.
+Turn on **versioning** and **Object Lock**, in governance mode with a retention of at least 24 hours, the cleanup grace period. Then stolen credentials can't erase your history for good. `tidepack doctor --remote store` prints the two `aws s3api` commands that check both settings.
 
-1. Choose an empty destination prefix outside the prefix accessible to any
-   legacy cleanup process. Use a separate bucket if the old repository is at
-   the bucket root. Restrict legacy credentials to the source.
-2. Stop writers on the source for the final copy. From a checkout with the
-   keys, list the source refs with `tidepack refs SOURCE --json`. Pull each
-   ref and check that its local snapshot ID matches the source head.
-3. Add the destination with `tidepack remote add DEST s3://bucket/prefix`.
-   From an upgraded client run `tidepack push DEST --ref REF` for each ref.
-   The first successful initializer chooses the layout. Keep legacy clients
-   away from the destination even during initialization.
-4. Check all destination head IDs against the source. Pull and restore from
-   the destination in a fresh checkout with the keys before switching writers.
-   The destination has its own ref versions, leases and rollback history.
-   Retain the source for history outside the copied refs.
-5. Layout 1 has no online retirement protocol. To retire the source, the
-   storage administrator must independently exclude and drain **all** source
-   writers and cleanup processes, including already-issued requests. Retain
-   the source if that exclusion or exact object ownership is uncertain.
-
-On file and SSH remotes, upgrade all serving executables that can reach the
-same store. Exit old server processes before allowing concurrent cleanup,
-including processes started from another path to the same directory.
+The [S3 bucket layout](../formats/s3-layout.md) describes the original layout and the coordinated layout used for new repositories.
 
 ## Push and pull
 
-- `tidepack push [<remote>] [--ref R]` sends the ref's new snapshots (the workspace's own ref by default). The remote name may be left out when there's only one. A second push sends only what changed. Before anything is sent, the push scans what's new for credential shapes (API keys, private keys, passwords in URLs) and refuses with exit code 5 if it finds one that's not allowed; see [secret scan](../formats/secret-scan.md). Allow a path for one push with `--allow-secret <glob>`, or for good under `[secrets] allow` in `.tidepack.toml`.
-- `tidepack pull [<remote>] [--ref R]` fetches the remote's snapshots and moves the local ref. It never changes the folder: run `tidepack restore main` to put the files there.
-- If both machines took snapshots since they last synced, `pull` keeps this machine's line under a side ref such as `main@laptop-1` and moves `main` to the remote's. Nothing is lost; `tidepack log --all-refs` shows both. `push` refuses with "pull first" (exit code 3) when the remote is ahead.
-- When another machine has taken the workspace (`tidepack take`), this machine's pushes are fenced off and kept under a side ref; see [two machines, one workspace](two-machines.md).
-- A push that's interrupted (a dropped connection, a closed laptop) resumes: run it again, and what already landed isn't sent twice.
+| Command | What it does |
+|---|---|
+| `tidepack push [REMOTE] [--ref REF]` | Sends the ref's new snapshots. The default ref is the workspace's own. You can leave out the remote name when there is only one. |
+| `tidepack pull [REMOTE] [--ref REF]` | Fetches the remote's snapshots and moves the local ref. It never changes the folder. Run `tidepack restore main` to put the files there. |
 
-## SSH settings
-
-Tidepack runs `ssh` with `BatchMode=yes`, so it never stops to ask anything. Your `~/.ssh/config` applies as usual (host aliases, keys, ports, jump hosts). To use a different command, set `TIDEPACK_SSH_COMMAND`, as with git's `GIT_SSH_COMMAND`:
-
-```sh
-TIDEPACK_SSH_COMMAND="ssh -i ~/.ssh/storage_key" tidepack push nas
-```
-
-Host-key checking is never turned off. The first time you use a host, `ssh devbox` once by hand and check the fingerprint.
+- **A second push sends only what changed.**
+- **An interrupted push continues.** If the connection drops or you close the laptop, run it again. What already arrived isn't sent twice.
+- **Pushes stop on secrets.** Before anything is sent, `push` scans the new data for credentials, such as API keys, private keys, and passwords in URLs. If it finds one that isn't allowed, it sends nothing and exits with code 5. Allow a path for one push with `--allow-secret <glob>`, or for good under `[secrets] allow` in `.tidepack.toml`. See [secret scan](../formats/secret-scan.md).
+- **Nothing is lost when both machines saved work.** `pull` keeps this machine's line under a separate ref such as `main@laptop-1` and moves `main` to the remote's line. `tidepack log --all-refs` shows both. `push` refuses with "pull first" (exit code 3) when the remote is ahead.
+- **Ownership is respected.** When another machine has taken the workspace with `tidepack take`, this machine's pushes are kept under a separate ref. See [two machines, one workspace](two-machines.md).
 
 ## When something goes wrong
 
 | Message | What to do |
 |---|---|
-| could not connect to devbox over ssh | Run `ssh devbox` by hand and fix what it says. |
-| tidepack is not installed on devbox | Install it there, or set `--remote-bin`. |
-| something on devbox prints text on login | Make your shell startup files print nothing for non-interactive shells. |
-| devbox runs tidepack X with protocol P | Upgrade the older side. |
-| devbox stopped responding / the connection broke | Push again; it resumes. |
-| the remote's ref … was tampered with / was rolled back | Exit code 4. Nothing from that remote was kept; treat it as untrustworthy. |
+| `could not connect to devbox over ssh` | Run `ssh devbox` by hand and fix what it reports. |
+| `tidepack is not installed on devbox` | Install it there, or set `--remote-bin`. |
+| `something on devbox prints text on login` | Make the shell startup files on the devbox print nothing for non-interactive shells. |
+| `devbox runs tidepack X with protocol P` | Upgrade the older side. |
+| `devbox stopped responding` or `the connection broke` | Push again. It continues where it stopped. |
+| `the remote's ref … was tampered with` or `was rolled back` | Exit code 4. Nothing from that remote was kept. Stop trusting that remote. |
 
-To lock down a machine used only as storage, see [storage box](storage-box.md).
+## Advanced: move a layout 1 bucket remote
+
+Buckets first used by an older Tidepack use layout 1. They still support push, pull, ownership changes, resume, and cleanup dry runs. Current clients need layout 2 for destructive cleanup and for deleting a repository. Older clients can still write layout 1 directly.
+
+If the first push to a layout 1 bucket stopped after it created the config but before it uploaded the key files, run `tidepack push SOURCE` again from the original checkout. That restores the wrapped keys and publishes the ref in layout 1. A machine that has only that incomplete remote can't rebuild the missing keys. In layout 2, the first config includes all wrapped keys in one write, and a source push can publish a ref after an interrupted setup.
+
+To copy a layout 1 bucket to a new layout 2 prefix:
+
+1. Choose an empty destination prefix outside the prefix that any old cleanup process can reach. Use a separate bucket if the old repository is at the bucket root. Limit the old credentials to the source.
+2. Stop writers on the source for the final copy. From a checkout with the keys, list the source refs with `tidepack refs SOURCE --json`. Pull each ref, and check that its local snapshot id matches the source head.
+3. Add the destination with `tidepack remote add DEST s3://bucket/prefix`. From an upgraded client, run `tidepack push DEST --ref REF` for each ref. The first client to set up the prefix chooses the layout, so keep older clients away from the destination, even during setup.
+4. Check every destination head id against the source. In a fresh checkout with the keys, pull and restore from the destination before you switch writers over. The destination has its own ref versions, leases, and rollback history. Keep the source for history outside the copied refs.
+5. Layout 1 has no online way to retire a bucket. To retire the source, the storage administrator must shut out and drain **all** source writers and cleanup processes, including requests already sent. Keep the source if you can't be sure of that, or of exactly which objects it owns.
+
+On file and SSH remotes, upgrade every serving program that can reach the same store. Stop old server processes before you allow cleanup to run at the same time, including processes started from another path to the same folder.
