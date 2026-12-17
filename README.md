@@ -52,7 +52,7 @@
 
 It works with Claude Code and Codex, and with other agents through a setup prompt.
 
-**Status: pre-alpha.** Version 0.3.2 runs on Linux (x86_64 and arm64) and macOS (arm64). Read [what was tested](docs/testing.md) and the [limitations](#limitations) before you rely on it.
+**Status: alpha.** Version 0.3.2 runs on Linux (x86_64 and arm64) and macOS (arm64), and was tested end to end with Claude Code over SSH and S3. Expect rough edges, and please [report anything that breaks](https://github.com/prawesh-12/tidepack/issues). Read [what was tested](docs/testing.md) and the [limitations](#limitations) before you rely on it.
 
 ## Install
 
