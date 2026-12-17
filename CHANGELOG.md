@@ -11,6 +11,8 @@ version interoperate.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-17
+
 ### Added
 
 - `tidepack update`: upgrade through the tool that installed Tidepack
