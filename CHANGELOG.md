@@ -11,6 +11,8 @@ version interoperate.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-18
+
 ### Fixed
 
 - `resume` with no `--from`, in a workspace with more than one remote
