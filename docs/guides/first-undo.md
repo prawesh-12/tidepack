@@ -59,7 +59,7 @@ tidepack undo --dry-run
 
 ```text
 going back to 35f0728c006b (2m ago, "initial snapshot")
-restoring 35f0728c006b would write 31 files (27.8 KB) and delete 1 path
+restoring 35f0728c006b would write 1 file (412 B) and delete 1 path
 M  src/main.rs
 D  src/cache.rs
 ```
@@ -73,7 +73,7 @@ tidepack undo
 ```text
 going back to 35f0728c006b (2m ago, "initial snapshot")
 saved the folder as 9e0869428d24; undo this restore with `tidepack restore 9e0869428d24`
-restored 35f0728c006b: 31 files written, 0 fixed, 1 deleted
+restored 35f0728c006b: 1 file written, 0 fixed, 1 deleted
 ```
 
 The folder is back as it was. Tidepack saved it first, so `tidepack restore 9e0869428d24` brings your changes back if you change your mind.

@@ -312,11 +312,11 @@ tidepack show @-1            # details of one snapshot
 ```
 
 ```text
-c319757bfddd    2m ago  laptop  hook         turn end (claude, session 3b5f9abc)
-6a6d476fa684   10m ago  laptop  double_scan  before the agent
+c319757bfddd    2m ago  laptop  hook   turn end (claude, session 3b5f9abc)
+6a6d476fa684   10m ago  laptop  snap   before the agent
 ```
 
-The columns are the snapshot id, its age, the machine that took it, how the files were read, and the message.
+The columns are the snapshot id, its age, the machine that took it, what took it (`hook` for an agent turn, `snap` for a command), and the message.
 
 ### Go back
 
@@ -411,7 +411,7 @@ Check these points before the first handoff:
 
 - `ssh devbox` works from this machine without a password prompt. Tidepack runs `ssh` in batch mode, so it never stops to ask.
 - You have connected once by hand and accepted the host key.
-- Tidepack is installed on the devbox and is on its `PATH` for non-interactive logins. If it is not, add `--remote-bin /path/to/tidepack` to `pair` or `remote add`.
+- Tidepack is installed on the devbox. Tidepack finds it on the `PATH` or in the usual install folders (`~/.cargo/bin`, `~/.local/bin`, Homebrew, `/usr/local/bin`). If it is somewhere else, add `--remote-bin /path/to/tidepack` to `pair` or `remote add`.
 - The devbox's shell startup files print nothing for non-interactive shells. Extra text breaks the connection.
 
 `devbox` is used twice below. It is the SSH host name and also the remote name. They can differ: `tidepack pair gpu --ssh me@10.0.0.5:2222` makes a remote called `gpu`.
@@ -471,7 +471,7 @@ If you skip `handoff --here`, the devbox still owns the work and the laptop's `r
 
 ### Through a bucket
 
-1. On both machines, give Tidepack access to the bucket. Tidepack reads the usual AWS settings: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, and `AWS_ENDPOINT` for services other than AWS, such as Cloudflare R2.
+1. On both machines, give Tidepack access to the bucket. Tidepack uses what the AWS CLI uses (`aws configure`, `aws login`, `aws sso login`), an EC2 instance role, or `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. It finds the bucket's region itself. For services other than AWS, such as Cloudflare R2, also set `AWS_ENDPOINT`.
 
 2. On the other machine, print its key:
 
@@ -483,8 +483,10 @@ If you skip `handoff --here`, the devbox still owns the work and the laptop's `r
 
    ```sh
    tidepack key add age1pq1…                          # the whole output of key show
-   tidepack remote add bucket s3://my-bucket/workspaces
+   tidepack remote add bucket s3://my-bucket/shop-api
    ```
+
+   A bucket folder holds one project, so give each project its own, such as `s3://my-bucket/shop-api` and `s3://my-bucket/web-app`.
 
 4. Hand off:
 
@@ -495,7 +497,7 @@ If you skip `handoff --here`, the devbox still owns the work and the laptop's `r
 5. On the other machine, run the printed command. It includes `--from s3://…`:
 
    ```sh
-   tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main --from s3://my-bucket/workspaces
+   tidepack resume 3a89925809f80f5207a732bc3f343d3c --ref main --from s3://my-bucket/shop-api
    ```
 
 To come back, run `tidepack handoff bucket` on the other machine, then the command it prints on this machine.
@@ -612,7 +614,7 @@ Remote URL forms:
 | `ssh://devbox` | The devbox's own Tidepack store |
 | `ssh://me@devbox:2222/srv/tidepack` | A chosen folder on the devbox. `/~/stores` means `stores` in your home folder there. |
 | `file:///mnt/backup/tidepack` | A folder on this machine, such as a mounted disk |
-| `s3://my-bucket/workspaces` | An S3-compatible bucket and prefix |
+| `s3://my-bucket/shop-api` | An S3-compatible bucket and a folder in it, one per project |
 
 The scp form `devbox:/srv/x` is not accepted. Write `ssh://devbox/srv/x`.
 
@@ -936,7 +938,7 @@ The full specification is in [workspace config](formats/workspace-config.md).
 | `TIDEPACK_STATE_DIR` | `~/.local/state/tidepack` | The hook log (`hook.log`), handoff, pairing, and undo records |
 | `TIDEPACK_SSH_COMMAND` | `ssh` | The SSH command, as with Git's `GIT_SSH_COMMAND` |
 | `TIDEPACK_ALLOW_HTTP` | not set | Set to `1` to allow plain HTTP to a local S3 server |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT` | AWS defaults | Bucket access. Tidepack never reads credentials from `.tidepack.toml`. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`, `AWS_REGION`, `AWS_ENDPOINT` | the AWS CLI's settings, then the EC2 instance role; the region is asked of S3 | Bucket access. See [credentials](guides/remotes.md#credentials). Tidepack never reads credentials from `.tidepack.toml`. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where Claude Code keeps conversations and settings |
 | `CODEX_HOME` | `~/.codex` | Where Codex keeps conversations and settings |
 
@@ -952,7 +954,7 @@ The defaults also follow `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and `XDG_STATE_HOME
 | The hook takes no snapshots | Run `tidepack hooks status`. Restart Claude Code after installing. In Codex, trust the hook with `/hooks`. Read `~/.local/state/tidepack/hook.log`. |
 | `tidepack: snapshot skipped (see …)` after an agent turn | The store was busy or an error happened. The log file named in the message says which. The next turn tries again. |
 | `could not connect to devbox over ssh` | Run `ssh devbox` by hand and fix what it reports. |
-| `tidepack is not installed on devbox` | Install it there, or pass `--remote-bin /path/to/tidepack`. |
+| `tidepack is not installed on devbox` | Install it there. If it is installed somewhere unusual, pass `--remote-bin /path/to/tidepack`. |
 | `something on devbox prints text on login` | Make the devbox's shell startup files print nothing for non-interactive shells. |
 | `this machine's identity … cannot open the store` | This machine's key was never added. On it, run `tidepack key show`. On a machine that can open the store, run `tidepack key add` with that output, then `tidepack push`. Or use `--unlock-file` with the recovery key. |
 | `… is owned by …, whose lease has not run out` (exit 3) | The other machine still owns the work. Run `tidepack handoff` there (`--here` if it is the SSH machine itself). Use `--force` only for a machine that is gone. |
