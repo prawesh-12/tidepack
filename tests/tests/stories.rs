@@ -2980,6 +2980,14 @@ fn ssh_with_edit(host: &TestEnv, name: &str, at: EditAt, edit: &str) -> PathBuf 
         EditAt::BeforePull => (edit, ":"),
         EditAt::AfterClaim => (":", edit),
     };
+    // A real `tidepack` on PATH, as on a server: the remote command
+    // runs in its own `sh`, which a shell function would not reach.
+    let bin_dir = dir.join("remote-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let link = bin_dir.join("tidepack");
+    if !link.exists() {
+        std::os::unix::fs::symlink(tidepack_binary(), &link).unwrap();
+    }
     let paths = host.paths();
     let script = format!(
         "#!/bin/sh\n\
@@ -2988,14 +2996,14 @@ fn ssh_with_edit(host: &TestEnv, name: &str, at: EditAt, edit: &str) -> PathBuf 
          if [ \"$n\" -eq 2 ]; then\n{before}\nfi\n\
          (\nexport HOME='{root}' TIDEPACK_HOME='{home}' TIDEPACK_CONFIG_DIR='{config}' \
          TIDEPACK_STATE_DIR='{state}'\n\
-         tidepack() {{ '{binary}' \"$@\"; }}\neval \"$1\"\n)\nstatus=$?\n\
+         PATH='{bin_dir}':/usr/bin:/bin\neval \"$1\"\n)\nstatus=$?\n\
          if [ \"$n\" -eq 3 ]; then\n{after}\nfi\nexit \"$status\"\n",
         count = count.display(),
         root = host.root().display(),
         home = paths.home().display(),
         config = paths.config_dir().display(),
         state = paths.state_dir().display(),
-        binary = tidepack_binary().display(),
+        bin_dir = bin_dir.display(),
     );
     let path = dir.join(name);
     fs::write(&path, script).unwrap();
