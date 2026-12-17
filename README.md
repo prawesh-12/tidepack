@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/prawesh-12/tidepack/releases/tag/v0.3.1"><img src="https://img.shields.io/github/v/release/prawesh-12/tidepack?label=release" alt="Release" /></a>
+  <a href="https://github.com/prawesh-12/tidepack/releases/tag/v0.3.2"><img src="https://img.shields.io/github/v/release/prawesh-12/tidepack?label=release" alt="Release" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey" alt="Platform: Linux and macOS" />
   <img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg" alt="License: Apache 2.0 or MIT" />
 </p>
@@ -52,7 +52,7 @@
 
 It works with Claude Code and Codex, and with other agents through a setup prompt.
 
-**Status: pre-alpha.** Version 0.3.1 runs on Linux (x86_64 and arm64) and macOS (arm64). Read [what was tested](docs/testing.md) and the [limitations](#limitations) before you rely on it.
+**Status: pre-alpha.** Version 0.3.2 runs on Linux (x86_64 and arm64) and macOS (arm64). Read [what was tested](docs/testing.md) and the [limitations](#limitations) before you rely on it.
 
 ## Install
 
